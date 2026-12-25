@@ -10,6 +10,8 @@ vi.mock('next-intl', () => ({
 const info = vi.fn();
 const warning = vi.fn();
 vi.mock('@/stores/toast-store', () => ({ toast: { info: (...a: unknown[]) => info(...a), warning: (...a: unknown[]) => warning(...a) } }));
+const recorded = vi.fn();
+vi.mock('@/stores/notification-center-store', () => ({ recordNotification: (...a: unknown[]) => recorded(...a) }));
 
 const { useCalendarEventNotificationStore } = await import('@/stores/calendar-event-notification-store');
 const { CalendarEventNotificationToaster } = await import('../calendar-event-notification-toaster');
@@ -39,6 +41,7 @@ function show(pending: CalendarEventNotification[]) {
 beforeEach(() => {
   info.mockClear();
   warning.mockClear();
+  recorded.mockClear();
   useCalendarEventNotificationStore.setState({ pending: [] });
 });
 
@@ -47,6 +50,12 @@ describe('CalendarEventNotificationToaster', () => {
     show([note('1'), note('2'), note('3', { type: 'destroyed' })]);
     expect(info).toHaveBeenCalledTimes(2);
     expect(warning).toHaveBeenCalledTimes(1);
+  });
+
+  it('lists invitations with a link to the event, and cancellations with one too', () => {
+    show([note('1'), note('3', { type: 'destroyed' })]);
+    expect(recorded).toHaveBeenCalledWith(expect.objectContaining({ level: 'info', path: '/calendar/event/e-1' }));
+    expect(warning).toHaveBeenCalledWith(expect.stringContaining('cancelled'), expect.objectContaining({ path: '/calendar/event/e-3' }));
   });
 
   it('sums up many at once in one toast (a script filled the calendars)', () => {
@@ -61,4 +70,19 @@ describe('CalendarEventNotificationToaster', () => {
     expect(info).toHaveBeenCalledTimes(3);
     expect(info).not.toHaveBeenCalledWith(expect.stringContaining('summary'));
   });
+});
+
+it('shows a notice of the next login whose id the last one used too', async () => {
+  const login = (title: string) => ({
+    ...client,
+    getCalendarEventNotifications: async () => [note('1', { event: { title } } as Partial<CalendarEventNotification>)],
+    destroyCalendarEventNotifications: vi.fn(async () => {}),
+  } as unknown as IJMAPClient);
+  const [a, b] = [login('Of A'), login('Of B')];
+  const view = render(<CalendarEventNotificationToaster client={a} />);
+  await vi.waitFor(() => expect(info).toHaveBeenCalledWith(expect.stringContaining('Of A'), expect.anything()));
+  view.rerender(<CalendarEventNotificationToaster client={b} />);
+  await vi.waitFor(() => expect(info).toHaveBeenCalledWith(expect.stringContaining('Of B'), expect.anything()));
+  expect(b.destroyCalendarEventNotifications).toHaveBeenCalledWith(['1']);
+  expect(info).toHaveBeenCalledTimes(2);
 });

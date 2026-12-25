@@ -31,7 +31,7 @@ export type LineSpacing = 'normal' | 'relaxed' | 'loose';
 export type LetterSpacing = 'normal' | 'wide' | 'wider';
 export type WordSpacing = 'normal' | 'wide';
 export type ParagraphSpacing = 'normal' | 'wide';
-export type ReadingWidth = 'full' | 'comfortable';
+export type ReadingWidth = 'full' | 'centered' | 'comfortable';
 export type UnreadCountStyle = 'count' | 'dot' | 'hidden';
 export type MailOverrideStyles = 'never' | 'high-contrast' | 'always';
 export type MailViewMode = 'html' | 'plain';
@@ -151,6 +151,11 @@ export const ACCESSIBILITY_DEFAULTS: AccessibilitySettings = {
   showAccessibilityButton: false,
 };
 
+/** Whether the message list comes in pages (simple mode), one row after the other without section headings. */
+export function usesPagedList(s: Pick<AccessibilitySettings, 'simpleMode' | 'simpleModePagedList'>): boolean {
+  return s.simpleMode && s.simpleModePagedList;
+}
+
 export const ACCESSIBILITY_KEYS = Object.keys(ACCESSIBILITY_DEFAULTS) as (keyof AccessibilitySettings)[];
 
 const SYSTEM_TOGGLE = ['system', 'on', 'off'] as const;
@@ -169,7 +174,7 @@ export const ACCESSIBILITY_ALLOWED: Partial<Record<string, readonly unknown[]>> 
   letterSpacing: ['normal', 'wide', 'wider'],
   wordSpacing: ['normal', 'wide'],
   paragraphSpacing: ['normal', 'wide'],
-  readingWidth: ['full', 'comfortable'],
+  readingWidth: ['full', 'centered', 'comfortable'],
   reduceMotion: SYSTEM_TOGGLE,
   pauseAnimatedImages: SYSTEM_TOGGLE,
   focusRing: ['off', 'normal', 'thick', 'extra'],
@@ -212,11 +217,16 @@ export function toastDurationAtLeast(value: number, min: number): boolean {
   return value === 0 || value >= min;
 }
 
+/** Whether a preset may set `key` to `value` under the admin's toast minimum, if there is one. */
+export function withinToastMinimum(key: string, value: unknown, min: number | undefined): boolean {
+  return key !== 'toastDuration' || typeof min !== 'number' || toastDurationAtLeast(value as number, min);
+}
+
 /** What applyAccessibilityTo() reads. */
 export type AccessibilityDomState = Pick<AccessibilitySettings,
   'contrast' | 'reduceTransparency' | 'underlineLinks' | 'appFont' | 'lineSpacing' | 'letterSpacing' | 'wordSpacing'
   | 'paragraphSpacing' | 'readingWidth' | 'reduceMotion' | 'focusRing' | 'focusAlwaysVisible' | 'largeTargets'
-  | 'largeCursor' | 'nativeScrollbars' | 'simpleMode' | 'unreadCountStyle' | 'colorBlindPalette' | 'showColorNames'
+  | 'largeCursor' | 'nativeScrollbars' | 'simpleMode' | 'colorBlindPalette'
 > & {
   fontSize: FontSize;
   /** The settings the user chose (the settings store's), to tell a chosen focus outline from the default. */
@@ -247,15 +257,13 @@ export function applyAccessibilityTo(root: HTMLElement, s: Partial<Accessibility
   set('contrast', s.contrast === 'more' || s.contrast === 'normal' ? s.contrast : null);
   set('transparency', s.reduceTransparency === 'on' ? 'reduce' : s.reduceTransparency === 'off' ? 'full' : null);
   set('motion', s.reduceMotion === 'on' ? 'reduce' : s.reduceMotion === 'off' ? 'full' : null);
-  // The older attribute other code and plugins may still look for.
-  set('animations', s.reduceMotion === 'on' ? 'off' : null);
   set('underline-links', s.underlineLinks ? 'on' : null);
   set('app-font', s.appFont && s.appFont !== 'default' ? s.appFont : null);
   set('line-spacing', s.lineSpacing && s.lineSpacing !== 'normal' ? s.lineSpacing : null);
   set('letter-spacing', s.letterSpacing && s.letterSpacing !== 'normal' ? s.letterSpacing : null);
   set('word-spacing', s.wordSpacing && s.wordSpacing !== 'normal' ? s.wordSpacing : null);
   set('paragraph-spacing', s.paragraphSpacing && s.paragraphSpacing !== 'normal' ? s.paragraphSpacing : null);
-  set('reading-width', s.readingWidth === 'comfortable' ? 'comfortable' : null);
+  set('reading-width', s.readingWidth === 'centered' || s.readingWidth === 'comfortable' ? s.readingWidth : null);
   set('focus-ring', s.focusRing && s.focusRing !== 'normal' ? s.focusRing : null);
   // Off is the default, and a Windows contrast theme (forced colours) keeps
   // the outline unless the user chose Off themselves (app/accessibility.css).
@@ -265,9 +273,7 @@ export function applyAccessibilityTo(root: HTMLElement, s: Partial<Accessibility
   set('large-cursor', s.largeCursor ? 'on' : null);
   set('native-scrollbars', s.nativeScrollbars ? 'on' : null);
   set('simple-mode', s.simpleMode ? 'on' : null);
-  set('unread-counts', s.unreadCountStyle && s.unreadCountStyle !== 'count' ? s.unreadCountStyle : null);
   set('cvd-palette', s.colorBlindPalette ? 'on' : null);
-  set('color-names', s.showColorNames ? 'on' : null);
 }
 
 /**

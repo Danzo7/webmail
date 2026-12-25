@@ -1,3 +1,4 @@
+import { processState } from '@/lib/process-state';
 import { logger } from '@/lib/logger';
 import { getStore, isSharedMode, setBootState } from './index';
 
@@ -31,7 +32,6 @@ interface ChangeGlobals {
   seen: Map<string, number>;
   poller?: NodeJS.Timeout;
   polling?: Promise<void>;
-  lastPollOk: number;
   storeLost: boolean;
   /** Areas whose epoch bump failed (store unreachable after the write). */
   pendingBumps: Set<string>;
@@ -39,10 +39,7 @@ interface ChangeGlobals {
 
 const KEY = Symbol.for('bulwark.sharedStore.changes');
 
-function globals(): ChangeGlobals {
-  const g = globalThis as typeof globalThis & { [KEY]?: ChangeGlobals };
-  return (g[KEY] ??= { listeners: new Map(), seen: new Map(), lastPollOk: 0, storeLost: false, pendingBumps: new Set() });
-}
+const globals = () => processState<ChangeGlobals>(KEY, () => ({ listeners: new Map(), seen: new Map(), storeLost: false, pendingBumps: new Set() }));
 
 /**
  * Run `fn` when `area` changes: at once for a write in this process
@@ -128,7 +125,6 @@ export async function pollChanges(): Promise<void> {
       }
       return;
     }
-    g.lastPollOk = Date.now();
     if (g.storeLost) {
       // Restored from a backup: reload everything from it.
       g.storeLost = false;
@@ -174,24 +170,13 @@ export function startChangePoller(intervalMs = POLL_INTERVAL_MS): void {
   g.poller.unref();
 }
 
-export function stopChangePoller(): void {
-  const g = globals();
-  if (g.poller) clearInterval(g.poller);
-  g.poller = undefined;
-}
-
-/** When the epochs were last read successfully (ms), 0 if never. */
-export function lastSuccessfulPoll(): number {
-  return globals().lastPollOk;
-}
-
 export function storeLostItsData(): boolean {
   return globals().storeLost;
 }
 
 /** Forget listeners and epochs (tests). */
 export function resetChangesForTests(): void {
-  stopChangePoller();
+  clearInterval(globals().poller);
   const g = globalThis as typeof globalThis & { [KEY]?: ChangeGlobals };
   delete g[KEY];
 }

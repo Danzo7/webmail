@@ -8,59 +8,36 @@ import { createConfig } from '@/lib/__tests__/fixtures/config';
 // refresh on its own: without a cross-window lock a stale refresh can end in
 // `Replay` on Stalwart 1.0, which revokes the grant.
 
-// Going on without a main window waits out its answer, 3 s on a timer that a busy machine stretches.
-vi.setConfig({ testTimeout: 30_000 });
-
 const made: Array<{ header: string; refresh?: () => Promise<string | null> }> = [];
 
-vi.mock('@/lib/jmap/client', () => {
-  class JMAPClient {
-    authHeader = '';
+vi.mock('@/lib/jmap/client', async () => {
+  const { JMAPClient } = await import('./helpers/login-client');
+  class Client extends JMAPClient {
+    authHeader = `Basic ${this.password}`;
     onTokenRefresh?: () => Promise<string | null>;
-    constructor(public serverUrl: string, public username: string, public password: string) {
-      this.authHeader = `Basic ${password}`;
-    }
     static withBearer(serverUrl: string, token: string, username: string, refresh?: () => Promise<string | null>) {
-      const client = new JMAPClient(serverUrl, username, '');
-      client.authHeader = `Bearer ${token}`;
-      client.onTokenRefresh = refresh;
-      made.push({ header: client.authHeader, refresh });
-      return client;
+      return this.withSharedAuth(serverUrl, username, `Bearer ${token}`, refresh);
     }
     static withSharedAuth(serverUrl: string, username: string, header: string, refresh?: () => Promise<string | null>) {
-      const client = new JMAPClient(serverUrl, username, '');
+      const client = new this(serverUrl, username);
       client.authHeader = header;
       client.onTokenRefresh = refresh;
       made.push({ header, refresh });
       return client;
     }
-    async connect() {}
-    getSessionUsername() { return this.username; }
-    getUsername() { return this.username; }
-    async getIdentities() { return [{ id: 'i', email: this.username, name: this.username, mayDelete: false }]; }
     getAuthHeader() { return this.authHeader; }
     updateAccessToken(token: string) { this.authHeader = `Bearer ${token}`; }
-    onConnectionChange() {}
-    onRateLimit() {}
-    getRateLimitRemainingMs() { return 0; }
-    supportsContacts() { return false; }
-    supportsPrincipals() { return false; }
-    supportsVacationResponse() { return false; }
-    supportsCalendars() { return false; }
-    supportsSieve() { return false; }
-    disconnect() {}
-    getAccountId() { return 'acct'; }
     isOfflineOnly() { return false; }
   }
-  class RateLimitError extends Error {}
-  return { JMAPClient, RateLimitError };
+  return { JMAPClient: Client };
 });
 vi.mock('@/lib/stalwart/principal', () => ({ fetchPrincipalDisplayName: async () => null }));
 
 import { openPopoutChannel, type PopoutChannel } from '@/lib/popout/channel';
 import { credentialFingerprint, sealFor } from '@/lib/popout/sealed';
 import { useAccountStore } from '@/stores/account-store';
-import { SHARED_SESSION_ENDED_EVENT, useAuthStore } from '@/stores/auth-store';
+import { useAuthStore } from '@/stores/auth-store';
+import { SHARED_SESSION_ENDED_EVENT } from '@/stores/auth/token-refresh';
 import { SIGNED_OUT_KEY } from '@/lib/sign-out-cleanup';
 
 const account = (id: string, slot: number, over: Record<string, unknown> = {}) => ({
@@ -74,18 +51,34 @@ let tokenAnswers: Response[];
 let main: PopoutChannel | null;
 let requests: Array<{ accountId?: string; rejectedFingerprint?: string }>;
 
+/** Web locks this window always gets at once. */
+function grantedLocks() {
+  const locks = { request: vi.fn((_name: string, _options: object, callback: (lock: unknown) => Promise<unknown>) => callback({})) };
+  Object.defineProperty(navigator, 'locks', { value: locks, configurable: true });
+  return locks;
+}
+const clearLocks = () => Object.defineProperty(navigator, 'locks', { value: undefined, configurable: true });
+
 function startMainWindow(answer: (request: { accountId?: string; rejectedFingerprint?: string }) => { activeAccountId: string; sessions: unknown[] } | null) {
   main = openPopoutChannel((message) => {
     if (message.type !== 'session-request') return;
     requests.push({ accountId: message.accountId, rejectedFingerprint: message.rejectedFingerprint });
     const result = answer(message);
-    if (result) void sealFor(message.publicKey, result).then((sealed) => main?.post({ type: 'session-answer', requestId: message.requestId, sealed }));
+    if (result) void sealFor(message.publicKey, result).then((sealed) => main?.post({ type: 'session-answer', requestId: message.requestId, sealed: sealed! }));
   });
 }
 
 const session = (id: string, authHeader = 'Bearer main-token', authMode = 'oauth') => ({
   accountId: id, serverUrl: 'https://mail.example.test', username: `${id}@example.test`, authMode, authHeader,
 });
+
+/** Without a main window to answer, runs the clock past the wait for its answer. */
+async function noMainWindowAnswers<T>(pending: Promise<T>): Promise<T> {
+  let settled = false;
+  void pending.then(() => { settled = true; }, () => { settled = true; });
+  while (!settled) await vi.advanceTimersByTimeAsync(500);
+  return pending;
+}
 
 const tokenCalls = () => fetched.filter((call) => call.url.includes('/api/auth/token'));
 const sessionCalls = () => fetched.filter((call) => call.url.includes('/api/auth/session'));
@@ -156,7 +149,7 @@ describe('startSharedSession', () => {
 
   it('never evicts: a login without "remember me" and no main window stays in the list', async () => {
     useAccountStore.setState({ accounts: [account('alice', 0, { rememberMe: false, authMode: 'basic' })] });
-    await expect(useAuthStore.getState().startSharedSession()).resolves.toBe('no-session');
+    await expect(noMainWindowAnswers(useAuthStore.getState().startSharedSession())).resolves.toBe('no-session');
     expect(useAccountStore.getState().accounts.map((a) => a.id)).toEqual(['alice']);
     expect(sessionCalls().filter((call) => call.method === 'DELETE')).toEqual([]);
     expect(tokenCalls().filter((call) => call.method === 'DELETE')).toEqual([]);
@@ -164,12 +157,12 @@ describe('startSharedSession', () => {
 
   it('never evicts on a refused cookie either', async () => {
     tokenAnswers.push(new Response('{}', { status: 401 }));
-    await expect(useAuthStore.getState().startSharedSession()).resolves.toBe('no-session');
+    await expect(noMainWindowAnswers(useAuthStore.getState().startSharedSession())).resolves.toBe('no-session');
     expect(useAccountStore.getState().accounts.map((a) => a.id)).toEqual(['alice']);
   });
 
   it('restores from the cookies when no main window is open, without forcing a renewal', async () => {
-    await expect(useAuthStore.getState().startSharedSession()).resolves.toBe('ready');
+    await expect(noMainWindowAnswers(useAuthStore.getState().startSharedSession())).resolves.toBe('ready');
     expect(useAuthStore.getState().client?.getAuthHeader()).toBe('Bearer cookie-token');
     const [call] = tokenCalls();
     expect(call.url).not.toContain('force=true');
@@ -224,12 +217,11 @@ describe('a token the server refused in a pop-out', () => {
     const refresh = await started();
     main?.close();
     main = null;
-    const locks = { request: vi.fn((_name: string, _options: object, callback: (lock: unknown) => Promise<unknown>) => callback({})) };
-    Object.defineProperty(navigator, 'locks', { value: locks, configurable: true });
+    const locks = grantedLocks();
     try {
-      await expect(refresh()).resolves.toBe('cookie-token');
+      await expect(noMainWindowAnswers(refresh())).resolves.toBe('cookie-token');
     } finally {
-      Object.defineProperty(navigator, 'locks', { value: undefined, configurable: true });
+      clearLocks();
     }
     expect(locks.request.mock.calls[0][0]).toBe('bulwark-token-refresh:0');
     expect(tokenCalls()).toHaveLength(1);
@@ -240,7 +232,7 @@ describe('a token the server refused in a pop-out', () => {
     main?.close();
     main = null;
     tokenAnswers.push(new Response(JSON.stringify({ access_token: 'main-token', expires_in: 3600 }), { status: 200 }));
-    await expect(refresh()).resolves.toBe('cookie-token');
+    await expect(noMainWindowAnswers(refresh())).resolves.toBe('cookie-token');
     expect(tokenCalls().map((call) => call.url.includes('force=true'))).toEqual([false, true]);
   });
 
@@ -251,7 +243,7 @@ describe('a token the server refused in a pop-out', () => {
     tokenAnswers.push(new Response('{}', { status: 401 }));
     const ended = vi.fn();
     window.addEventListener(SHARED_SESSION_ENDED_EVENT, ended);
-    await expect(refresh()).resolves.toBeNull();
+    await expect(noMainWindowAnswers(refresh())).resolves.toBeNull();
     window.removeEventListener(SHARED_SESSION_ENDED_EVENT, ended);
     expect(ended).toHaveBeenCalledTimes(1);
     expect(useAccountStore.getState().accounts).toHaveLength(1);
@@ -261,14 +253,8 @@ describe('a token the server refused in a pop-out', () => {
 
 describe('renewals in a main window', () => {
   it('take the same lock, so a main window and a pop-out never race', async () => {
-    window.history.replaceState(null, '', '/mail');
-    const locks = { request: vi.fn((_name: string, _options: object, callback: (lock: unknown) => Promise<unknown>) => callback({})) };
-    Object.defineProperty(navigator, 'locks', { value: locks, configurable: true });
-    try {
-      await useAuthStore.getState().refreshAccessToken({ accountId: 'alice', allowCached: true });
-    } finally {
-      Object.defineProperty(navigator, 'locks', { value: undefined, configurable: true });
-    }
+    const locks = grantedLocks();
+    await useAuthStore.getState().refreshAccessToken({ accountId: 'alice', allowCached: true });
     expect(locks.request.mock.calls.map((call) => call[0])).toContain('bulwark-token-refresh:0');
   });
 
@@ -283,7 +269,6 @@ describe('renewals in a main window', () => {
     Object.defineProperty(navigator, 'locks', { value: locks, configurable: true });
     return { release: () => release() };
   }
-  const clearLocks = () => Object.defineProperty(navigator, 'locks', { value: undefined, configurable: true });
 
   beforeEach(() => {
     window.history.replaceState(null, '', '/mail');
@@ -291,8 +276,7 @@ describe('renewals in a main window', () => {
   afterEach(clearLocks);
 
   it('force a renewal when nobody else was at it', async () => {
-    const locks = { request: vi.fn((_name: string, _options: object, callback: (lock: unknown) => Promise<unknown>) => callback({})) };
-    Object.defineProperty(navigator, 'locks', { value: locks, configurable: true });
+    grantedLocks();
     await useAuthStore.getState().refreshAccessToken({ accountId: 'alice' });
     expect(tokenCalls()[0].url).toContain('force=true');
   });
@@ -337,7 +321,8 @@ describe('renewals in a main window', () => {
     useAuthStore.setState({ activeAccountId: 'bob' });
     release();
     await renewal;
-    expect(removeAccount).toHaveBeenCalledWith('alice', 'evicted');
+    expect(useAccountStore.getState().getAccountById('alice')).toMatchObject({ awaitingSignIn: true, isConnected: false });
+    expect(useAccountStore.getState().getAccountById('bob')?.awaitingSignIn).not.toBe(true);
     expect(logout).not.toHaveBeenCalled();
   });
 });

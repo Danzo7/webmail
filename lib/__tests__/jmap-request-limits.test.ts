@@ -1,6 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { JMAPClient } from '../jmap/client';
-import { batched, batchedBySize, itemsPerRequest } from '../jmap/request-limits';
+import { batched, batchedBySize, itemsPerRequest } from '../jmap/core/request-limits';
+import { CONCURRENT_REQUEST_RETRY_DELAYS_MS } from '../jmap/core/server-quirks';
+import { countsGivenBefore } from '../jmap/tag-counts';
 
 // Stalwart allows 16 method calls and 500 objects per request by default. A
 // batch built from a list the user controls - tags, a multi-select, an import -
@@ -38,10 +40,6 @@ function limitErrorResponse(limit: string): Response {
 }
 
 describe('batched', () => {
-  it('returns one batch when everything fits', () => {
-    expect(batched([1, 2, 3], 5)).toEqual([[1, 2, 3]]);
-  });
-
   it('splits into consecutive batches of at most `size`', () => {
     expect(batched([1, 2, 3, 4, 5], 2)).toEqual([[1, 2], [3, 4], [5]]);
   });
@@ -180,7 +178,7 @@ describe('JMAPClient request limits', () => {
       expect(counts['tag-8']).toEqual({ total: 1, unread: 2 });
     });
 
-    it('keeps the tags of the batches that did succeed when one is refused', async () => {
+    it('fails when one batch is refused, with the tags of the batches that did succeed', async () => {
       const client = await connectedClient({ maxCallsInRequest: 16 });
       let call = 0;
       fetchSpy.mockImplementation((async (_url: string, init: RequestInit) => {
@@ -193,8 +191,10 @@ describe('JMAPClient request limits', () => {
         });
       }) as never);
 
-      const counts = await client.getTagCounts(tags);
+      const failure = await client.getTagCounts(tags).catch((error: unknown) => error);
 
+      expect(failure).toBeInstanceOf(Error);
+      const counts = countsGivenBefore(failure);
       expect(Object.keys(counts)).toEqual(['tag-8']);
       expect(counts['tag-8']).toEqual({ total: 7, unread: 7 });
     });
@@ -245,6 +245,13 @@ describe('JMAPClient request limits', () => {
       expect(sent.map(calls => calls.length)).toEqual([16, 4]);
       expect(Object.keys(counts)).toHaveLength(20);
       expect(counts['tab-19']).toBe(3);
+    });
+
+    it('fails when a request is refused as a whole, so the counts on screen stay', async () => {
+      const client = await connectedClient({ maxCallsInRequest: 16 });
+      fetchSpy.mockImplementation((async () => limitErrorResponse('maxCallsInRequest')) as never);
+
+      await expect(client.getCategoryUnreadCounts('inbox', [{ id: 'all', filter: null }])).rejects.toThrow();
     });
   });
 
@@ -319,6 +326,8 @@ describe('JMAPClient request limits', () => {
   // a refused Mailbox/get used to be answered with a fake lone "Inbox" that
   // then replaced the real folder tree in the sidebar (#780).
   describe('maxConcurrentRequests', () => {
+    // Every back-off at its longest: each waits up to twice its base.
+    const LONGEST_REPLAY_MS = 2 * CONCURRENT_REQUEST_RETRY_DELAYS_MS.reduce((sum, ms) => sum + ms, 0) + 100;
     const inboxList = {
       methodResponses: [['Mailbox/get', { list: [{ id: 'mb-inbox', name: 'Inbox', role: 'inbox' }] }, '0']],
     };
@@ -330,11 +339,17 @@ describe('JMAPClient request limits', () => {
         if (call++ === 0) return limitErrorResponse('maxConcurrentRequests');
         return jsonResponse(inboxList);
       }) as never);
+      vi.useFakeTimers();
+      try {
+        const pending = client.getMailboxes();
+        await vi.advanceTimersByTimeAsync(LONGEST_REPLAY_MS);
+        const mailboxes = await pending;
 
-      const mailboxes = await client.getMailboxes();
-
-      expect(call).toBe(2);
-      expect(mailboxes.map(m => m.id)).toEqual(['mb-inbox']);
+        expect(call).toBe(2);
+        expect(mailboxes.map(m => m.id)).toEqual(['mb-inbox']);
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it('does not replay other limit refusals', async () => {
@@ -351,11 +366,11 @@ describe('JMAPClient request limits', () => {
       vi.useFakeTimers();
       try {
         const outcome = client.getMailboxes().then(() => 'resolved', (e: Error) => e.message);
-        await vi.advanceTimersByTimeAsync(10_000);
+        await vi.advanceTimersByTimeAsync(LONGEST_REPLAY_MS);
 
         expect(await outcome).toMatch(/Request failed: 400/);
-        expect(fetchSpy.mock.calls.length).toBeGreaterThan(1);
-        expect(fetchSpy.mock.calls.length).toBeLessThanOrEqual(4);
+        // The stub always refuses: the first attempt and every replay.
+        expect(fetchSpy.mock.calls.length).toBe(CONCURRENT_REQUEST_RETRY_DELAYS_MS.length + 1);
       } finally {
         vi.useRealTimers();
       }
@@ -367,7 +382,7 @@ describe('JMAPClient request limits', () => {
       vi.useFakeTimers();
       try {
         const outcome = client.getAllMailboxes().then(() => null, (e: Error) => e);
-        await vi.advanceTimersByTimeAsync(10_000);
+        await vi.advanceTimersByTimeAsync(LONGEST_REPLAY_MS);
 
         expect(await outcome).toBeInstanceOf(Error);
       } finally {

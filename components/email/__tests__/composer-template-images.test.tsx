@@ -3,6 +3,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
 import React from 'react';
 import type { Editor } from '@tiptap/core';
 import { EmailComposer } from '../email-composer';
+import { stubEditorLayout } from './helpers/editor-layout';
 import { useAuthStore } from '@/stores/auth-store';
 
 // The real composer around the real editor: a template's data: image goes
@@ -122,7 +123,7 @@ vi.mock('@/stores/settings-store', () => {
     typeof sel === 'function' ? sel(state) : state;
   hook.getState = () => state;
   hook.setState = (p: Partial<typeof state>) => Object.assign(state, p);
-  return { useSettingsStore: hook, registerTemplateSyncBridge: () => {} };
+  return { useSettingsStore: hook };
 });
 
 vi.mock('@/stores/contact-store', () => {
@@ -161,7 +162,7 @@ vi.mock('@/lib/plugin-hooks', () => ({
     onRecipientChipsChange: { transform: async (chips: unknown) => chips },
     onDraftChange: { emit: () => {} },
     onBeforeDraftAutoSave: { transform: async (draft: unknown) => draft },
-    onBeforeEmailSend: { intercept: async () => true, interceptOutcome: async () => 'allowed' },
+    onBeforeEmailSend: { intercept: async () => true, interceptOutcome: async () => 'allowed', interceptOutcomeTogether: async () => 'allowed' },
     onComposeSend: { takeOver: async () => 'default' },
     onTransformOutgoingEmail: { transform: async (email: unknown) => email },
   },
@@ -195,23 +196,16 @@ const DRAFT = {
 const nextFrame = () => act(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
 
 describe('applying a template with a data: image (#1490)', () => {
-  const range = Range.prototype as unknown as Record<string, unknown>;
-  const doc = document as unknown as Record<string, unknown>;
+  stubEditorLayout();
   const client = {
     uploadBlob: vi.fn(async (_file: File) => ({ blobId: 'blob-plan' })),
     hasDelayedSend: () => false,
     getMaxDelayedSend: () => 0,
   };
   beforeAll(() => {
-    range.getClientRects = () => [];
-    range.getBoundingClientRect = () => ({ x: 0, y: 0, width: 0, height: 0, top: 0, right: 0, bottom: 0, left: 0 });
-    doc.elementFromPoint = () => null;
     useAuthStore.setState({ client: client as never });
   });
   afterAll(() => {
-    delete range.getClientRects;
-    delete range.getBoundingClientRect;
-    delete doc.elementFromPoint;
     useAuthStore.setState({ client: null });
   });
   afterEach(() => {

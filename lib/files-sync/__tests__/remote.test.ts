@@ -1,5 +1,5 @@
 // @vitest-environment node
-/** The Files side over JMAP, against the fake server's 0.16 and 1.0 behaviours, and names on disk. */
+/** The Files side over JMAP, against the fake server, and names on disk. */
 import { describe, expect, it } from 'vitest';
 import { conflictName, diskName, freeLocalName, namingFor, nameKey } from '../names';
 import { RemoteTree } from '../remote';
@@ -15,15 +15,8 @@ describe('listing the whole tree', () => {
     return server;
   }
 
-  it('finds every folder past the /get ceiling where the query leaves folders out (0.16 before 0.16.6)', async () => {
-    const server = big({ queryOmitsFolders: true, style: 'blob' });
-    const { nodes } = await server.remote().listAll();
-    expect(nodes.length).toBe(6 + 720);
-    expect(nodes.filter((node) => node.kind === 'directory').length).toBe(6);
-  });
-
-  it('lists everything where the return-all /get is refused (1.0)', async () => {
-    const server = big({ getAll: 'refuse', style: 'draft' });
+  it('lists everything where the return-all /get is refused', async () => {
+    const server = big({});
     const { nodes, state } = await server.remote().listAll();
     expect(nodes.length).toBe(726);
     expect(nodes.filter((node) => node.kind === 'directory').length).toBe(6);
@@ -42,10 +35,8 @@ describe('listing the whole tree', () => {
 });
 
 describe('writes', () => {
-  it('creates in the draft Stalwart 1.0 wants, and folders without content', async () => {
+  it('creates in the draft Stalwart wants, and folders without content', async () => {
     const server = new FakeServer();
-    const accountCaps = server.session.accounts.acc1.accountCapabilities as Record<string, Record<string, unknown>>;
-    accountCaps['urn:ietf:params:jmap:filenode'].supportedNodeTypes = ['File', 'Directory'];
     const remote = server.remote();
     const folder = await remote.createFolder('Docs', null);
     const blob = await remote.upload(new TextEncoder().encode('hi'), 'text/plain; charset=utf-8');
@@ -63,6 +54,25 @@ describe('writes', () => {
     expect(server.nodes.get(trashId)?.name).toBe('.Trash');
     expect(server.nodes.get(batchId)?.name).toBe('1790000000000~');
     expect(server.nodes.get(a.id)?.parentId).toBe(batchId);
+  });
+
+  it('trashes more files than one request may change, and leaves no empty trash folder when that is refused', async () => {
+    const server = new FakeServer();
+    const remote = server.remote();
+    const ids = Array.from({ length: 1100 }, (_, i) => server.file(`f${i}.txt`, null, `${i}`).id);
+    const { trashId, batchId } = await remote.trash(ids, null, null, 1_790_000_000_000);
+    expect(ids.every((id) => server.nodes.get(id)?.parentId === batchId)).toBe(true);
+    expect(server.sets.map((set) => Object.keys((set.update ?? {}) as object).length)).toEqual([0, 0, 500, 500, 100]);
+
+    const next = server.file('next.txt', null, 'next');
+    // The folder is created and read back, then the move is refused.
+    let requests = 0;
+    server.beforeRequest = () => {
+      requests += 1;
+      if (requests === 3) throw new Error('requestTooLarge');
+    };
+    await expect(remote.trash([next.id], null, trashId, 1_790_000_000_001)).rejects.toThrow('requestTooLarge');
+    expect([...server.nodes.values()].filter((node) => node.parentId === trashId).map((node) => node.id)).toEqual([batchId]);
   });
 
   it('keeps the tree in order as changes come', () => {

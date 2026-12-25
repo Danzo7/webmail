@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { InstalledPlugin } from '../plugin-types';
-import { HIGH_RISK_PERMISSIONS } from '../plugin-sandbox/permission-text';
 import { registerComposer, resetComposers, type ComposerHandle } from '../plugin-sandbox/composer-registry';
 import { plainOwnRange, replaceInputText, replaceTextareaRange } from '../plugin-sandbox/composer-edit';
 import { resetPluginRateLimits } from '../plugin-sandbox/host-api-input';
+import { makePlugin } from './helpers/plugin';
 
 vi.mock('@/stores/toast-store', () => ({ toast: { success: vi.fn(), error: vi.fn(), info: vi.fn(), warning: vi.fn() } }));
 
@@ -12,13 +12,7 @@ const { dispatchApiCall } = await import('../plugin-sandbox/host-api');
 // api.composer on the host: which permission each call needs, what it
 // accepts, and that a plugin reaches only a composer whose id it was given.
 
-function plugin(perms: string[]): InstalledPlugin {
-  return {
-    id: 'text-tools', name: 'Text tools', version: '1.0.0', author: 'test', description: '',
-    type: 'hook', permissions: perms, grantedPermissions: perms, entrypoint: 'index.js',
-    enabled: true, status: 'running', settings: {},
-  };
-}
+const plugin = (perms: string[]) => makePlugin('text-tools', perms);
 
 function fakeHandle(): ComposerHandle & { calls: unknown[][] } {
   const calls: unknown[][] = [];
@@ -147,6 +141,18 @@ describe('api.composer', () => {
     expect(handle.calls[1][1]).toContain('Hi');
   });
 
+  it('hands the editor no style that loads from another origin', async () => {
+    const handle = fakeHandle();
+    const { id } = registerComposer(handle);
+    const html = '<p style="color:red;background:url(https://elsewhere.example/a.png)">Hi</p>';
+    await call(WRITE, 'composer.replaceBody', id, { html });
+    await call(WRITE, 'composer.replaceSelection', id, { html });
+    for (const [, sent] of handle.calls) {
+      expect(sent).not.toContain('elsewhere.example');
+      expect(sent).toContain('color:red');
+    }
+  });
+
   it('keeps lists, quotes and headings a plugin sends as HTML', async () => {
     const handle = fakeHandle();
     const { id } = registerComposer(handle);
@@ -226,19 +232,6 @@ describe('api.composer', () => {
     const { id: quick } = registerComposer(fakeHandle());
     await expect(call(WRITE, 'composer.setSubject', quick, 'x')).rejects.toThrow(/has no subject/);
   });
-
-  it('counts a subject change against the 60 edits a minute', async () => {
-    const handle = fakeHandle();
-    handle.setSubject = () => true;
-    const { id } = registerComposer(handle);
-    for (let i = 0; i < 60; i++) await call(WRITE, 'composer.setSubject', id, `${i}`);
-    await expect(call(WRITE, 'composer.setSubject', id, 'one more')).rejects.toThrow(/at most 60 edits a minute/);
-  });
-
-  it('counts reading the draft as ordinary, not high-risk; the plugin still needs a composer id', () => {
-    expect(HIGH_RISK_PERMISSIONS.has('compose:read')).toBe(false);
-    expect(HIGH_RISK_PERMISSIONS.has('compose:write')).toBe(false);
-  });
 });
 
 describe('plain-text composer', () => {
@@ -252,6 +245,14 @@ describe('plain-text composer', () => {
     expect(sig.slice(0, plainOwnRange(sig, { signature: 'Alice Example\nACME' }).to)).toBe('Hello');
     const fwd = 'FYI\n\n---------- Forwarded message ----------\nFrom: Bob';
     expect(fwd.slice(0, plainOwnRange(fwd, { forwardedSeparator: '---------- Forwarded message ----------' }).to)).toBe('FYI');
+  });
+
+  it('reads on past a word that is also the signature', () => {
+    const own = (body: string, opts = {}) => body.slice(0, plainOwnRange(body, { signature: 'Anna', ...opts }).to);
+    expect(own('Hi Anna, see you.\n\nAnna')).toBe('Hi Anna, see you.');
+    expect(own('Hi Anna, see you.')).toBe('Hi Anna, see you.');
+    expect(own('See you.\nAnna\n\n-- \nAnna')).toBe('See you.\nAnna');
+    expect(own('Thanks!\n\nAnna\n\nOn Monday, Anna wrote:\n> Anna', { replyLike: true })).toBe('Thanks!');
   });
 
   it('edits the textarea through the browser\'s editing command, so its undo keeps working', () => {

@@ -1,12 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-vi.mock('@/lib/stalwart/jmap-passthrough', () => ({
+vi.mock('@/lib/stalwart/jmap-passthrough', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/stalwart/jmap-passthrough')>()),
   stalwartJmap: vi.fn(),
-  requireResult: <T,>(responses: Array<[string, unknown, string]>, method: string): T => {
-    const match = responses.find(r => r[0] === method);
-    if (!match) throw new Error(`Missing ${method}`);
-    return match[1] as T;
-  },
 }));
 
 vi.mock('@/stores/auth-store', () => ({
@@ -121,11 +117,11 @@ describe('account security plugin hooks', () => {
     const store = useAccountSecurityStore.getState();
 
     jmap.mockResolvedValueOnce(refused('x:AccountSettings/set'));
-    await expect(store.updateEncryptionAtRest({ type: 'Aes256', publicKeyId: 'pk1' })).rejects.toThrow();
+    await expect(store.updateEncryptionAtRest({ type: 'Enabled', publicKeyId: 'pk1' })).rejects.toThrow();
     expect(changed).not.toHaveBeenCalled();
 
     jmap.mockResolvedValue(updated('x:AccountSettings/set'));
-    await store.updateEncryptionAtRest({ type: 'Aes256', publicKeyId: 'pk1' }).catch(() => {});
+    await store.updateEncryptionAtRest({ type: 'Enabled', publicKeyId: 'pk1' }).catch(() => {});
     await store.updateEncryptionAtRest({ type: 'Disabled', publicKeyId: null }).catch(() => {});
 
     expect(changed.mock.calls).toEqual([[{ enabled: true }], [{ enabled: false }]]);

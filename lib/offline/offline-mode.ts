@@ -24,6 +24,9 @@
 
 import { onStoreKeyMissing, storeKeyLayers } from '@/lib/app-lock/controller';
 import { IS_LITE } from '@/lib/lite';
+import type { IJMAPClient } from '@/lib/jmap/client-interface';
+import type { ReplyAnswer } from '@/lib/outgoing/composer-send-options';
+import { debug } from '@/lib/debug';
 import { desktopJmapBase } from '@/lib/desktop/jmap-route';
 import { devicesForAccount, devicesForNoOne, signedInAccountIds } from '@/lib/device-policy';
 import { useAccountSubjects } from '@/lib/org/account-subjects';
@@ -35,6 +38,7 @@ import { emitStoreEvent } from '@/lib/offline/store-events';
 import { STORAGE_ERROR_AREA, type StoreScope, type StoreUsage } from '@/lib/store/area';
 import type { DraftError } from '@/lib/store/drafts/pending';
 import { configureStore, getStore, type StorePageHooks } from '@/lib/store/client/api';
+import { headerValue, type RawHeader } from '@/lib/store/mail/headers';
 import { purgeStoreFiles } from '@/lib/store/client/purge';
 import type { StoreSession } from '@/lib/store/engine/transport';
 import { onAccountRemoved, useAccountStore } from '@/stores/account-store';
@@ -43,22 +47,23 @@ import { useEmailStore } from '@/stores/email-store';
 import { usePolicyStore, whenPolicySettled } from '@/stores/policy-store';
 import { onBeforeSignOut, onFullSignOut } from '@/lib/sign-out-cleanup';
 import { accountRefusedByDesktopPolicy } from '@/lib/desktop/refused-accounts';
-import { generateMessageId } from '@/lib/jmap/client';
-import { isNetworkFailure, SendNotStartedError, setOfflineHooks, type OfflineClientRef, type OfflineHooks, type OfflineMethodCall, type OfflineResponse } from '@/lib/jmap/offline-hooks';
+import { generateMessageId } from '@/lib/jmap/email-submission';
+import { setOfflineHooks } from '@/lib/jmap/offline-hooks';
+import { isNetworkFailure } from '@/lib/jmap/core/interceptor';
+import { SendNotStartedError, type OfflineClientRef, type OfflineHooks } from '@/lib/jmap/offline-hooks';
+import type { JmapMethodCall as OfflineMethodCall, JmapResponse as OfflineResponse } from '@/lib/jmap/core/protocol';
 import type { SendEmailResult } from '@/lib/jmap/types';
 import { setOutboxHooks, type OutboxHooks } from './outbox-hooks';
 import {
   heldFile,
   holdFile,
-  isLocalBlobId,
   queueSend,
   readLocalDrafts,
   readQueue,
   type OutboxEntry,
-  type OutboxError,
-  type OutboxSummary,
-  type PolicyFingerprint,
 } from './queue';
+import { isLocalBlobId, type OutboxError, type OutboxSummary, type PolicyFingerprint, type SendItem } from '@/lib/store/outbox/items';
+import { rulesGotStricter, rulesInForce } from './outgoing-rules';
 import { clearHandoffs } from '@/lib/launch-handoff';
 import {
   clearEvicted,
@@ -88,13 +93,14 @@ import {
   type UserChoice,
 } from './state';
 import { effectiveScope, offlineDefaultOn, olderThanCap, platformDefault, userChoiceFor, type EffectiveScope } from './scope';
-export { offlineActive, offlineAllowed, offlineSupported, scopeDecided } from './availability';
-import { hasIndexedDb, offlineActive, offlineAllowed, offlineSupported, policyDecided, scopeDecided } from './availability';
+import { keptCopyUsable, offlineActive, offlineAllowed, offlineSupported, policyDecided, scopeDecided } from './availability';
+import { deleteDatabase, hasIndexedDb } from '@/lib/idb';
 import { isStandaloneDisplayMode } from '@/lib/standalone-display';
-import { readPersistence, requestPersistence, safariMayDelete } from './storage-health';
+import { readPersistence, requestPersistence } from './storage-health';
 import { nextProgress } from './sync-progress';
 import { flushQueue, LOOKUP_WAIT_MS, SENDING_STALE_MS, settleStaleSends } from './flush';
-import { LEGACY_DB_NAME, moveLegacyOutbox, strandedLegacyMessages } from './migrate-legacy';
+import { moveLegacyOutbox, strandedLegacyMessages } from './migrate-legacy';
+import { LEGACY_DB_NAME } from './legacy-db-name';
 import { deleteShellCaches, tellServiceWorker } from './shell';
 import { rememberLost } from './lost';
 import { forgetEvictedSecrets } from './evicted-secrets';
@@ -130,7 +136,7 @@ let notifier: ((notice: OfflineNotice) => void) | null = null;
 const earlyNotices: OfflineNotice[] = [];
 const MOST_EARLY_NOTICES = 10;
 
-function notify(notice: OfflineNotice): void {
+export function notify(notice: OfflineNotice): void {
   if (notifier) notifier(notice);
   else if (earlyNotices.length < MOST_EARLY_NOTICES) earlyNotices.push(notice);
 }
@@ -139,10 +145,6 @@ function notify(notice: OfflineNotice): void {
 export function setOfflineNotifier(fn: ((notice: OfflineNotice) => void) | null): void {
   notifier = fn;
   if (fn) for (const notice of earlyNotices.splice(0)) fn(notice);
-}
-
-export function offlineNotify(notice: OfflineNotice): void {
-  notify(notice);
 }
 
 // ---- Who may use it ----
@@ -161,11 +163,7 @@ export function scopeForAccount(account: string): EffectiveScope {
 export function accountForClient(client: OfflineClientRef): string | null {
   const auth = useAuthStore.getState();
   if (client === (auth.client as unknown) && auth.activeAccountId) return auth.activeAccountId;
-  try {
-    for (const [id, c] of auth.getAllConnectedClients()) if ((c as unknown) === client) return id;
-  } catch {
-    // A stand-in auth store in tests.
-  }
+  for (const [id, c] of auth.getAllConnectedClients()) if ((c as unknown) === client) return id;
   const server = client.getServerUrl().replace(/\/+$/, '');
   const user = client.getUsername();
   const entry = useAccountStore.getState().accounts.find((a) => a.serverUrl.replace(/\/+$/, '') === server && a.username === user);
@@ -179,8 +177,8 @@ function onlineClientFor(account: string) {
 }
 
 /** The demo's client: no JMAP session behind it, so nothing to keep a copy of. */
-function withoutSession(client: object): boolean {
-  return typeof (client as { getSessionSnapshot?: unknown }).getSessionSnapshot !== 'function';
+function withoutSession(client: IJMAPClient): boolean {
+  return client.getClientKind() === 'demo';
 }
 
 // ---- The store's way to this tab ----
@@ -358,11 +356,11 @@ export function probeServer(serverUrl: string): Promise<boolean> {
 const hooks: OfflineHooks = {
   skipNetwork(client) {
     if (typeof navigator === 'undefined' || navigator.onLine !== false) return false;
-    return offlineActive(accountForClient(client));
+    return keptCopyUsable(accountForClient(client));
   },
   async answer(client, methodCalls, options) {
     const account = accountForClient(client);
-    if (!offlineActive(account) || !account) return null;
+    if (!keptCopyUsable(account) || !account) return null;
     let answered: OfflineResponse | null = null;
     try {
       // A draft whose connection broke may be on the server already.
@@ -382,7 +380,7 @@ const hooks: OfflineHooks = {
   },
   async resolveStandIns(client, ids) {
     const account = accountForClient(client);
-    if (!offlineActive(account) || !account) return {};
+    if (!keptCopyUsable(account) || !account) return {};
     const ask = (call: string) => getStore().area<Record<string, string | null>>(account, call, { ids }).catch(() => ({} as Record<string, string | null>));
     const [drafts, events] = await Promise.all([ask('drafts.resolveStandIns'), ask('calendar.resolveStandIns')]);
     return Object.fromEntries(ids.map((id) => [id, events[id] ?? drafts[id] ?? null]));
@@ -397,7 +395,7 @@ const hooks: OfflineHooks = {
   },
   async searchLocal(client, methodCalls) {
     const account = accountForClient(client);
-    if (!offlineActive(account) || !account) return null;
+    if (!keptCopyUsable(account) || !account) return null;
     try {
       return await getStore().answer(account, methodCalls);
     } catch {
@@ -432,7 +430,7 @@ const hooks: OfflineHooks = {
     }
   },
   async serverGone(client, error) {
-    if (!offlineActive(accountForClient(client))) return false;
+    if (!keptCopyUsable(accountForClient(client))) return false;
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return true;
     // The proxy answered, so a probe would pass; the server behind it is what's gone.
     if (error instanceof Error && error.name === 'GatewayError') {
@@ -448,7 +446,7 @@ const hooks: OfflineHooks = {
   },
   async blob(client, blobId, jmap) {
     const account = accountForClient(client);
-    if (!account || !offlineActive(account)) return null;
+    if (!account || !keptCopyUsable(account)) return null;
     if (isLocalBlobId(blobId)) return heldFile(account, blobId);
     // An attachment, or a file from the Files area.
     const kept = await getStore().area<KeptBlob | null>(account, 'mail.getBlob', { jmap, blobId }).catch(() => null)
@@ -467,7 +465,7 @@ const hooks: OfflineHooks = {
   },
   async holdUpload(client, file, accountId) {
     const account = accountForClient(client);
-    if (!account || !offlineActive(account)) return null;
+    if (!account || !keptCopyUsable(account)) return null;
     return holdFile(account, file, file.name, accountId);
   },
 };
@@ -538,9 +536,12 @@ function requiredGuards(): string[] {
   return [...new Set(plugins.filter((plugin) => forced(plugin) && guardsSending(plugin)).map((plugin) => plugin.id))].sort();
 }
 
-export function policyFingerprint(account: string, hasLabel: boolean): PolicyFingerprint {
+export function policyFingerprint(account: string, hasLabel: boolean, item?: SendItem): PolicyFingerprint {
   const labels = labelsPolicyFor({ accountId: account });
-  return { labelRequired: labels.required && labels.list.length > 0, hasLabel, guards: requiredGuards() };
+  return {
+    labelRequired: labels.required && labels.list.length > 0, hasLabel, guards: requiredGuards(),
+    ...(item ? { rules: rulesInForce(account, item) } : {}),
+  };
 }
 
 /** The organisation's rules got stricter since the message was finished. */
@@ -549,7 +550,8 @@ export function stricterNow(entry: OutboxEntry): boolean {
   if (!then) return false;
   const now = policyFingerprint(entry.account, then.hasLabel);
   if (now.labelRequired && !then.hasLabel) return true;
-  return now.guards.some((id) => !then.guards.includes(id));
+  if (now.guards.some((id) => !then.guards.includes(id))) return true;
+  return rulesGotStricter(entry.account, entry.item, then.rules);
 }
 
 function queuedResult(outboxId: number): SendEmailResult {
@@ -559,7 +561,7 @@ function queuedResult(outboxId: number): SendEmailResult {
 const outbox: OutboxHooks = {
   shouldQueue(client) {
     const account = accountForClient(client);
-    if (!account || !offlineActive(account)) return false;
+    if (!account || !keptCopyUsable(account)) return false;
     // A local copy has no way to the server, whatever the probes last said.
     if (client.isOfflineOnly?.()) return true;
     return isOfflineNow(client.getServerUrl()) || (typeof navigator !== 'undefined' && navigator.onLine === false);
@@ -577,7 +579,8 @@ const outbox: OutboxHooks = {
     // Only its domain is used, and the sender may be written "Name <address>".
     const sender = ((args[6] as string | undefined) || client.getUsername()).replace(/>.*$/, '');
     const messageId = generateMessageId(sender);
-    const id = await queueSend(account, summary, { kind: 'email', args: stored }, policyFingerprint(account, labelled), messageId);
+    const item: SendItem = { kind: 'email', args: stored };
+    const id = await queueSend(account, summary, item, policyFingerprint(account, labelled, item), messageId);
     await refreshQueueState();
     notify({ kind: 'queued', subject: summary.subject });
     return queuedResult(id);
@@ -588,7 +591,8 @@ const outbox: OutboxHooks = {
     if (pluginsNotRunning()) throw new OfflinePluginsDownError();
     const held = await holdFile(account, raw, 'message.eml');
     const { summary, labelled, messageId } = await rawSummary(raw);
-    const id = await queueSend(account, summary, { kind: 'raw', blobId: held.blobId, ...options }, policyFingerprint(account, labelled), messageId);
+    const item: SendItem = { kind: 'raw', blobId: held.blobId, ...options };
+    const id = await queueSend(account, summary, item, policyFingerprint(account, labelled, item), messageId);
     await refreshQueueState();
     notify({ kind: 'queued', subject: summary.subject });
     return queuedResult(id);
@@ -602,27 +606,18 @@ const outbox: OutboxHooks = {
 async function rawSummary(raw: Blob): Promise<{ summary: OutboxSummary; labelled: boolean; messageId?: string }> {
   const head = await raw.slice(0, 64 * 1024).text();
   const end = head.search(/\r?\n\r?\n/);
-  const block = (end >= 0 ? head.slice(0, end) : head).replace(/\r?\n[ \t]+/g, ' ');
-  const header = (name: string) => block.split(/\r?\n/).find((line) => line.toLowerCase().startsWith(`${name}:`))?.slice(name.length + 1).trim() ?? '';
-  const to = ['to', 'cc'].flatMap((name) => header(name).split(',')).map((s) => s.trim()).filter(Boolean);
-  return {
-    summary: { subject: decodeMimeWords(header('subject')), to },
-    labelled: header('sio-label') !== '',
-    messageId: header('message-id').match(/<([^>\s]+)>/)?.[1],
-  };
-}
-
-function decodeMimeWords(value: string): string {
-  return value.replace(/=\?([^?]+)\?([bBqQ])\?([^?]*)\?=/g, (whole, charset: string, encoding: string, text: string) => {
-    try {
-      const bytes = encoding.toUpperCase() === 'B'
-        ? Uint8Array.from(atob(text), (c) => c.charCodeAt(0))
-        : Uint8Array.from(text.replace(/_/g, ' ').replace(/=([0-9A-Fa-f]{2})/g, (_, h: string) => String.fromCharCode(parseInt(h, 16))), (c) => c.charCodeAt(0));
-      return new TextDecoder(charset).decode(bytes);
-    } catch {
-      return whole;
-    }
+  const headers: RawHeader[] = (end >= 0 ? head.slice(0, end) : head).split(/\r?\n(?![ \t])/).map((field) => {
+    const colon = field.indexOf(':');
+    return { name: field.slice(0, colon).trim(), value: field.slice(colon + 1) };
   });
+  const text = (name: string) => (headerValue({ name, form: 'asText', all: false }, headers) as string | null) ?? '';
+  const to = ['to', 'cc'].flatMap((name) => (headerValue({ name, form: 'asAddresses', all: false }, headers) as Array<{ name: string | null; email: string }> | null) ?? [])
+    .map((address) => (address.name ? `${address.name} <${address.email}>` : address.email));
+  return {
+    summary: { subject: text('subject'), to },
+    labelled: text('sio-label') !== '',
+    messageId: text('message-id').match(/<([^>\s]+)>/)?.[1],
+  };
 }
 
 /** Reads the queue into the store, for the outbox view and the banner. */
@@ -734,7 +729,7 @@ export async function refreshUsage(): Promise<void> {
         const result = settled[index];
         if (result.status === 'fulfilled' && result.value) usage[account] = result.value;
       });
-      return { usage, usageBytes: accounts.reduce((sum, account) => sum + (usage[account]?.bytes ?? 0), 0) };
+      return { usage };
     });
   } catch {
     /* deleted meanwhile */
@@ -840,6 +835,17 @@ async function flushAreas(account: string, client: NonNullable<ReturnType<typeof
   }
 }
 
+/** Flags the message a delivered reply or forward answers, in its own login and account. Best effort. */
+async function markAnswered(client: IJMAPClient, answer: ReplyAnswer): Promise<void> {
+  try {
+    await useEmailStore.getState().markEmailKeyword(client, answer.emailId, answer.keyword, {
+      clientAccountId: answer.login, accountId: answer.accountId,
+    });
+  } catch (error) {
+    debug.error(`Failed to set ${answer.keyword} after the outbox sent the reply:`, error);
+  }
+}
+
 export async function flushAll(): Promise<void> {
   if (useOfflineStore.getState().startedOffline) {
     void leaveOfflineStart();
@@ -851,8 +857,10 @@ export async function flushAll(): Promise<void> {
   // The organisation's current word before anything goes: a label now
   // required, a send check now required or offline mode now forbidden must
   // stop what waited under the old rules.
+  const asked = Date.now();
   await usePolicyStore.getState().fetchPolicy();
-  if (usePolicyStore.getState().source !== 'server') {
+  // An answer with the public part alone leaves the rules this browser kept: it goes by those.
+  if (usePolicyStore.getState().source !== 'server' && !usePolicyStore.getState().answeredSince(asked)) {
     scheduleFlushAll(POLICY_RETRY_MS);
     return;
   }
@@ -868,6 +876,7 @@ export async function flushAll(): Promise<void> {
       onScheduled: offerUndo,
       retryLater: () => scheduleFlushAll(LOOKUP_AGAIN_MS),
       onDraftSent: () => emitTypesChanged(client, ['Email', 'Mailbox', 'Thread']),
+      onAnswered: (answer) => void markAnswered(client, answer),
     }).catch(() => {});
     await flushAreas(account, client);
   }
@@ -904,6 +913,8 @@ export async function disableOffline(account: string): Promise<void> {
     // Remembered where the app would turn it on by itself.
     if (offlineDefaultOn()) writeChoice(account, { on: false });
   } finally {
+    // Agreed for this once, also when nothing was waiting.
+    confirmed.delete(account);
     disabling.delete(account);
   }
 }
@@ -922,6 +933,7 @@ export async function clearAccount(account: string): Promise<void> {
   syncTimers.delete(account);
   await nameLost(account, false);
   named.delete(account);
+  confirmed.delete(account);
   try {
     await getStore().remove(account);
   } catch {
@@ -998,7 +1010,6 @@ export function dismissStoreReset(account: string): void {
   writeHealth(account, { reset: undefined });
 }
 
-export { readPersistence, requestPersistence, safariMayDelete };
 
 // ---- Unsent mail a wipe deletes ----
 
@@ -1152,23 +1163,20 @@ export async function wipeEverything(): Promise<void> {
   forgetAllAccountState(signedInAccountIds());
   getStore().stop();
   await purgeStoreFiles();
-  try {
-    indexedDB.deleteDatabase(LEGACY_DB_NAME);
-  } catch {
-    /* no IndexedDB */
-  }
+  void deleteDatabase(LEGACY_DB_NAME);
   await tellServiceWorker(false);
   await deleteShellCaches();
   clearHandoffs();
   confirmed.clear();
   named.clear();
-  useOfflineStore.setState({ outbox: [], pendingChanges: 0, conflicts: [], areaConflicts: [], localDrafts: [], usageBytes: 0, syncing: [], lastSyncedAt: {} });
+  useOfflineStore.setState({ outbox: [], pendingChanges: 0, conflicts: [], areaConflicts: [], localDrafts: [], syncing: [], lastSyncedAt: {} });
 }
 
 /** The organisation forbids it for an account that has it on: wipe that account. */
 export function enforcePolicy(): void {
-  const { loaded } = usePolicyStore.getState();
-  if (!loaded) return;
+  const { loaded, missing } = usePolicyStore.getState();
+  // With no policy at all nobody has forbidden anything: what's here stays.
+  if (!loaded || missing) return;
   for (const account of useOfflineStore.getState().enabled) {
     if (!policyDecided(account)) continue;
     // What the organisation says, not whether this window can open the store:
@@ -1241,13 +1249,8 @@ export function registerOfflineHooks(): void {
   void moveLegacyOutbox();
 }
 
-/** Runs offline mode in this tab. Safe to call more than once. */
-export function startOfflineMode(): () => void {
-  if (!started && !offlineSupported()) void noteStrandedMail();
-  if (started || !offlineSupported()) return () => {};
-  started = true;
-  registerOfflineHooks();
-
+/** The browser and the desktop app going offline and online, and the tab coming back to front. */
+function listenForConnectivity(): void {
   const onOnline = () => {
     useOfflineStore.setState({ browserOffline: false });
     void getStore().setOnline(true).catch(() => {});
@@ -1276,52 +1279,65 @@ export function startOfflineMode(): () => void {
   };
   document.addEventListener('visibilitychange', onVisible);
   cleanups.push(() => document.removeEventListener('visibilitychange', onVisible));
+}
 
-  // Another tab switched it off for an account (or everyone signed out
-  // there): stop here too, and don't write anything for that account. One
-  // switched on there has to be opened here if this tab owns the store.
-  const onStorage = (event: StorageEvent) => {
-    if (event.key === OFFLINE_SCOPE_KEY || event.key === null) useOfflineStore.setState({ choices: readStoredChoices() });
-    if (event.key === OFFLINE_HEALTH_KEY || event.key === null) {
-      const before = useOfflineStore.getState().health;
-      const health = readStoredHealth();
-      useOfflineStore.setState({ health });
-      // Another tab cleared an account that stays on: if this tab owns the store, it opens the new one.
-      for (const id of useOfflineStore.getState().enabled) {
-        if (health[id]?.clearedAt && health[id].clearedAt !== before[id]?.clearedAt) {
-          void getStore().ensureOpen(id).catch(() => {});
-          void refreshQueueState();
-          void refreshUsage();
-        }
+/**
+ * Another tab switched it off for an account (or everyone signed out
+ * there): stop here too, and don't write anything for that account. One
+ * switched on there has to be opened here if this tab owns the store.
+ */
+function followOtherTabs(event: StorageEvent): void {
+  if (event.key === OFFLINE_SCOPE_KEY || event.key === null) useOfflineStore.setState({ choices: readStoredChoices() });
+  if (event.key === OFFLINE_HEALTH_KEY || event.key === null) {
+    const before = useOfflineStore.getState().health;
+    const health = readStoredHealth();
+    useOfflineStore.setState({ health });
+    // Another tab cleared an account that stays on: if this tab owns the store, it opens the new one.
+    for (const id of useOfflineStore.getState().enabled) {
+      if (health[id]?.clearedAt && health[id].clearedAt !== before[id]?.clearedAt) {
+        void getStore().ensureOpen(id).catch(() => {});
+        void refreshQueueState();
+        void refreshUsage();
       }
     }
-    if (event.key !== OFFLINE_ACCOUNTS_KEY && event.key !== null) return;
-    const next = readEnabledFrom(event.key === null ? null : event.newValue);
-    const before = useOfflineStore.getState().enabled;
-    const removed = before.filter((id) => !next.includes(id));
-    for (const id of removed) {
-      const timer = syncTimers.get(id);
-      if (timer) clearTimeout(timer);
-      syncTimers.delete(id);
-    }
-    useOfflineStore.setState({ enabled: next });
-    for (const id of next) if (!before.includes(id)) void getStore().ensureOpen(id).catch(() => {});
-    void refreshQueueState();
-  };
-  window.addEventListener('storage', onStorage);
-  cleanups.push(() => window.removeEventListener('storage', onStorage));
+  }
+  if (event.key !== OFFLINE_ACCOUNTS_KEY && event.key !== null) return;
+  const next = readEnabledFrom(event.key === null ? null : event.newValue);
+  const before = useOfflineStore.getState().enabled;
+  const removed = before.filter((id) => !next.includes(id));
+  for (const id of removed) {
+    const timer = syncTimers.get(id);
+    if (timer) clearTimeout(timer);
+    syncTimers.delete(id);
+  }
+  useOfflineStore.setState({ enabled: next });
+  for (const id of next) if (!before.includes(id)) void getStore().ensureOpen(id).catch(() => {});
+  void refreshQueueState();
+}
 
-  // The organisation's word, on every policy fetch (and the cached copy at
-  // an offline start), and once another account's groups are known.
+/**
+ * The organisation's word, on every policy fetch (and the cached copy at an
+ * offline start), and once another account's groups are known.
+ */
+function followPolicy(): void {
   cleanups.push(usePolicyStore.subscribe((state, prev) => {
     if (state.rawPolicy !== prev.rawPolicy || state.loaded !== prev.loaded || state.subject !== prev.subject || state.subjectPending !== prev.subjectPending) enforcePolicy();
+    // Copying stood still without a policy, and the outbox waits for the server's word.
+    if (prev.missing && !state.missing && state.source !== 'fallback') {
+      for (const account of useOfflineStore.getState().enabled) scheduleSync(account, 3_000);
+      scheduleFlushAll(1_000);
+    }
   }));
   cleanups.push(useAccountSubjects.subscribe(() => enforcePolicy()));
   enforcePolicy();
+}
 
-  // An account signed out or removed takes its data with it. One the app
-  // dropped by itself doesn't: its session ran out, or the server can't
-  // confirm it right now, and that says nothing against the mail on this device.
+/**
+ * An account signed out or removed takes its data with it. One the app
+ * dropped by itself doesn't: its session ran out, or the server can't
+ * confirm it right now, and that says nothing against the mail on this device.
+ */
+function followAccountsGone(): void {
   cleanups.push(onAccountRemoved((id, reason) => {
     if (reason === 'explicit') void wipeAccount(id);
   }));
@@ -1330,10 +1346,14 @@ export function startOfflineMode(): () => void {
   const sweeping = setInterval(() => void sweepAccountsGone(), EVICTED_SWEEP_MS);
   cleanups.push(() => clearInterval(sweeping));
   void checkStorageAccess();
+}
 
-  // Session, then a sync, for every account signed in with offline mode on.
-  // A client that just became real is what the waiting mail was waiting for:
-  // the flush at the start may have run before it was connected.
+/**
+ * Session, then a sync, for every account signed in with offline mode on.
+ * A client that just became real is what the waiting mail was waiting for:
+ * the flush at the start may have run before it was connected.
+ */
+function followSignIns(): void {
   const flushedFor = new WeakSet<object>();
   const syncSignedIn = () => {
     applyDefaultOn();
@@ -1354,7 +1374,10 @@ export function startOfflineMode(): () => void {
     if (state.client !== prev.client || state.connectedAccountsRevision !== prev.connectedAccountsRevision) syncSignedIn();
   }));
   syncSignedIn();
+}
 
+/** The regular sync and the reconnect probe. */
+function startTimers(): void {
   const interval = setInterval(() => {
     for (const account of useOfflineStore.getState().enabled) scheduleSync(account, 0);
   }, SYNC_INTERVAL_MS);
@@ -1370,7 +1393,10 @@ export function startOfflineMode(): () => void {
     if (staleCheck) clearTimeout(staleCheck);
     staleCheck = null;
   });
+}
 
+/** Asking the browser to keep the local copy, where offline mode is on. */
+function askForPersistence(): void {
   if (useOfflineStore.getState().enabled.length > 0) {
     void tellServiceWorker(true);
     void readPersistence().then((state) => {
@@ -1381,6 +1407,23 @@ export function startOfflineMode(): () => void {
   const onInstalled = () => { if (useOfflineStore.getState().enabled.length > 0) void requestPersistence(); };
   window.addEventListener('appinstalled', onInstalled);
   cleanups.push(() => window.removeEventListener('appinstalled', onInstalled));
+}
+
+/** Runs offline mode in this tab. Safe to call more than once. */
+export function startOfflineMode(): () => void {
+  if (!started && !offlineSupported()) void noteStrandedMail();
+  if (started || !offlineSupported()) return () => {};
+  started = true;
+  registerOfflineHooks();
+
+  listenForConnectivity();
+  window.addEventListener('storage', followOtherTabs);
+  cleanups.push(() => window.removeEventListener('storage', followOtherTabs));
+  followPolicy();
+  followAccountsGone();
+  followSignIns();
+  startTimers();
+  askForPersistence();
   void (async () => {
     await moveLegacyOutbox();
     await refreshQueueState();
@@ -1460,7 +1503,7 @@ onFullSignOut(({ keepLocalStore }) => {
     enabled: keepLocalStore ? s.enabled : [],
     choices: keepLocalStore ? s.choices : {},
     health: keepLocalStore ? s.health : {},
-    outbox: [], pendingChanges: 0, conflicts: [], areaConflicts: [], localDrafts: [], usageBytes: 0, usage: {},
+    outbox: [], pendingChanges: 0, conflicts: [], areaConflicts: [], localDrafts: [], usage: {},
     storageFull: {}, progress: {}, syncing: [], lastSyncedAt: {}, startedOffline: false,
     keyUnprotected: false, rekey: {},
   }));
@@ -1498,7 +1541,7 @@ export async function offlineSessionFor(account: string, options: { withFolders?
   const policy = usePolicyStore.getState();
   await withinBootWait(!policy.loaded && !policy.fetching ? policy.fetchPolicy() : whenPolicySettled(BOOT_WAIT_MS));
   // Still nothing to go on: the usual start, which has its own errors.
-  if (!usePolicyStore.getState().loaded || !offlineActive(account)) return null;
+  if (!usePolicyStore.getState().loaded || !keptCopyUsable(account)) return null;
   registerOfflineHooks();
   try {
     // What's in the old database goes on moving behind the start.

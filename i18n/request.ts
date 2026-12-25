@@ -98,6 +98,12 @@ export default getRequestConfig(async ({ requestLocale }) => {
     case 'sk':
       messages = (await import('../locales/sk/common.json')).default;
       break;
+    case 'sl':
+      messages = (await import('../locales/sl/common.json')).default;
+      break;
+    case 'sv':
+      messages = (await import('../locales/sv/common.json')).default;
+      break;
     case 'th':
       messages = (await import('../locales/th/common.json')).default;
       break;

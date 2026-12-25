@@ -25,6 +25,7 @@
 import type { DesktopOsNotification, FilesControls, FilesDriveState, FilesDriveStatus, FilesRescued, FilesResult, FilesRoot } from '@/lib/desktop/types';
 import { debug } from '@/lib/debug';
 import type { StorageQuota } from '@/lib/quota';
+import type { ClientKind } from '@/lib/jmap/client-interface';
 import { FetchTransport, type StoreSession } from '@/lib/store/engine/transport';
 import type { ActivityStore } from './activity-store';
 import { driveStatusFor, filesQuotaOf, type DriveStatusText } from './drive-status';
@@ -38,6 +39,7 @@ import type { FilesQuota, FilesSyncActivity, FilesSyncController, FilesSyncSnaps
 
 /** What the host needs of the app's JMAP client. */
 export interface SessionClient {
+  getClientKind(): ClientKind;
   getSessionSnapshot(): unknown;
   getAuthHeader(): string;
   isOfflineOnly?(): boolean;
@@ -106,7 +108,7 @@ const DEVICE: Record<string, string> = { win32: 'Windows', darwin: 'Mac', linux:
  * Null for a client with no JMAP session behind it (the demo's) and a server without Files.
  */
 export function remoteForClient(client: SessionClient): FilesRemote | null {
-  if (typeof client.getSessionSnapshot !== 'function' || typeof client.getAuthHeader !== 'function') return null;
+  if (client.getClientKind() !== 'server') return null;
   if (client.isOfflineOnly?.()) return null;
   const session = client.getSessionSnapshot() as StoreSession | undefined;
   if (!session?.apiUrl || !session.uploadUrl || !session.downloadUrl) return null;
@@ -164,10 +166,6 @@ export class FilesSyncHost {
       onUpdate: () => this.schedulePublish(),
       onActivity: (entry) => this.announce(entry),
     });
-  }
-
-  get controls(): FilesControls {
-    return this.deps.controls;
   }
 
   start(): void {
@@ -491,10 +489,10 @@ export class FilesSyncHost {
   }
 
   /**
-   * A wipe or a refused login the server was sure of: the drive goes with everything in it,
-   * the folders are forgotten and their files stay. `null`: every account.
+   * A wipe: the drive goes with everything in it, the folders are forgotten and their files
+   * stay. `null`: every account.
    */
-  async removeAccountData(account: string | null, reason: 'wipe' | 'refused'): Promise<void> {
+  async removeAccountData(account: string | null, reason: 'wipe'): Promise<void> {
     await removeAccountData(this.deps.controls, account, reason, [...this.accounts.keys(), ...this.engine.roots.map((root) => root.account)]);
     for (const id of account === null ? [...new Set([...this.accounts.keys(), ...this.activityRestored])] : [account]) {
       this.accounts.delete(id);
@@ -655,11 +653,11 @@ function signatureOf(lines: { id: string }[]): string {
 }
 
 /**
- * For a wipe or a refused login, with or without a running host: the drive goes with
+ * For a wipe, with or without a running host: the drive goes with
  * everything in it, the folders are forgotten (their files stay). Bridge calls only: a wipe
  * often runs because the server said no.
  */
-export async function removeAccountData(controls: FilesControls, account: string | null, reason: 'wipe' | 'refused', known: string[] = []): Promise<void> {
+export async function removeAccountData(controls: FilesControls, account: string | null, reason: 'wipe', known: string[] = []): Promise<void> {
   const roots = await controls.roots().catch(() => [] as FilesRoot[]);
   const drive = controls.drive;
   const wanted = drive ? await drive.state().then((state) => state.wanted, () => [] as string[]) : [];

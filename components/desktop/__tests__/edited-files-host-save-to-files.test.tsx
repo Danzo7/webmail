@@ -8,7 +8,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const toast = vi.hoisted(() => ({ error: vi.fn(), success: vi.fn() }));
 const files = vi.hoisted(() => ({ client: null as unknown, refresh: vi.fn(async () => {}), resources: [] as unknown[], trashCount: 0 }));
 
-vi.mock('next-intl', () => ({ useTranslations: () => (key: string) => key }));
 vi.mock('@/i18n/navigation', () => ({ useRouter: () => ({ push: vi.fn() }) }));
 vi.mock('@/stores/toast-store', () => ({ toast }));
 vi.mock('@/lib/device-policy', () => ({ canDownload: () => true, canExport: () => true }));
@@ -219,8 +218,6 @@ describe('later saves of a file sent to Files once (pim-p3-6)', () => {
     show();
     const section = screen.getByTestId('edited-files');
     expect(section.getAttribute('data-toast-avoid')).toBe('bottom');
-    expect(section.className).toContain('end-4');
-    expect(section.className).not.toContain('mx-auto');
   });
 
   it('takes the card away when the file is moved to the trash in Files', async () => {

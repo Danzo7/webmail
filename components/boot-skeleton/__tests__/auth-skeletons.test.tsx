@@ -4,7 +4,8 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { RouteSkeleton } from '../route-skeleton';
 import { BottomBarSkeleton, RailSkeleton } from '../shell';
-import { AdminSkeleton } from '../admin-skeleton';
+import { AdminSkeleton, type AdminSkeletonNames } from '../admin-skeleton';
+import en from '@/locales/en/common.json';
 import type { BootSurface } from '@/lib/boot-skeleton/surfaces';
 
 function dom(html: string) {
@@ -12,6 +13,13 @@ function dom(html: string) {
   container.innerHTML = html;
   return container;
 }
+
+/** The names the admin shell hands the skeleton, in English. */
+const NAMES: AdminSkeletonNames = {
+  page: (id) => (en.admin.nav.labels as Record<string, string>)[id],
+  description: (id) => (en.admin.nav.descriptions as Record<string, string>)[id],
+  group: (group) => (group === 'top' ? null : en.admin.nav.groups[group]),
+};
 
 const css = readFileSync(join(process.cwd(), 'app/boot-skeleton.css'), 'utf8');
 
@@ -50,13 +58,30 @@ describe('login skeleton', () => {
 
 describe('admin skeleton', () => {
   it('draws the page list with its real names and the open page current', () => {
-    const container = dom(renderToString(<AdminSkeleton page="branding" label="Loading" />));
+    const container = dom(renderToString(<AdminSkeleton page="branding" label="Loading" names={NAMES} />));
     const text = container.textContent ?? '';
-    for (const name of ['Overview', 'Server', 'Branding', 'Users', 'Features and settings', 'Extensions', 'System', 'Audit log']) {
+    for (const name of ['Server', 'Branding', 'Users', 'Features and settings', 'Extensions', 'System', 'Audit log']) {
       expect(text).toContain(name);
     }
     const current = [...container.querySelectorAll('.bg-accent')].map((el) => el.textContent);
     expect(current).toEqual(['Branding']);
+  });
+
+  // The panel has no overview: the sidebar starts with Server, and /admin
+  // marks no entry until the shell knows which page to open.
+  it('has no overview entry and marks nothing current at /admin', () => {
+    const container = dom(renderToString(<AdminSkeleton page={null} label="Loading" names={NAMES} />));
+    expect(container.textContent).not.toContain('Overview');
+    const desktop = container.querySelector('.desk\\:flex')!;
+    expect(desktop.querySelectorAll('.bg-accent')).toHaveLength(0);
+    expect(desktop.textContent).not.toContain(en.admin.nav.descriptions.settings);
+  });
+
+  it('draws bars for the names before a catalog is there', () => {
+    const container = dom(renderToString(<AdminSkeleton page="branding" label="Loading" />));
+    const text = container.textContent ?? '';
+    for (const name of ['Server', 'Branding', 'Users', 'Audit log']) expect(text).not.toContain(name);
+    expect(container.querySelector('.bg-accent .sk-shape')).not.toBeNull();
   });
 
   it('shows the phone list at /admin and the page below it', () => {
@@ -83,10 +108,23 @@ describe('rail with the admin panel current', () => {
     expect(plain.innerHTML).toContain('boot-rail-admin:flex');
   });
 
-  it('has no account or quota circle: the admin panel has no mailbox', () => {
-    const circles = (html: string) => dom(html).querySelectorAll('.rounded-full.w-8.h-8').length;
-    expect(circles(renderToString(<RailSkeleton active="admin" />))).toBe(0);
-    expect(circles(renderToString(<RailSkeleton active="mail" />))).toBe(2);
+  it('gates compose, quota, and account placeholders on rail hints for admin', () => {
+    expect(css).toMatch(/@custom-variant boot-has-rail \(&:where\(\[data-boot-rail\] \*\)\);/);
+
+    const adminRail = dom(renderToString(<RailSkeleton active="admin" />));
+    const adminCompose = adminRail.querySelector('.bg-primary.text-primary-foreground')!;
+    expect(adminCompose.className.split(/\s+/)).toEqual(expect.arrayContaining(['hidden', 'boot-has-rail:flex']));
+    const adminCircles = [...adminRail.querySelectorAll('.rounded-full.w-8.h-8')];
+    expect(adminCircles).toHaveLength(2);
+    expect(adminCircles[0].className.split(/\s+/)).toEqual(expect.arrayContaining(['hidden', 'boot-rail-quota:block']));
+    expect(adminCircles[1].closest('.items-center')!.className.split(/\s+/)).toEqual(expect.arrayContaining(['hidden', 'boot-has-rail:flex']));
+
+    const mailRail = dom(renderToString(<RailSkeleton active="mail" />));
+    const mailCompose = mailRail.querySelector('.bg-primary.text-primary-foreground')!;
+    expect(mailCompose.className.split(/\s+/)).not.toContain('hidden');
+    const mailCircles = [...mailRail.querySelectorAll('.rounded-full.w-8.h-8')];
+    expect(mailCircles).toHaveLength(2);
+    expect(mailCircles[1].closest('.items-center')!.className.split(/\s+/)).not.toContain('hidden');
   });
 
   it('adds Admin to the bottom bar before Settings', () => {

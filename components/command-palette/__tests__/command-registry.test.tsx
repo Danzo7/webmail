@@ -1,6 +1,6 @@
 import React from 'react';
 import { act, fireEvent, render, screen } from '@testing-library/react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const nav = vi.hoisted(() => ({ pathname: '/', push: vi.fn() }));
 
@@ -16,9 +16,6 @@ vi.mock('@/i18n/navigation', () => ({
 }));
 vi.mock('@/components/keyboard-shortcuts-modal', () => ({
   KeyboardShortcutsModal: ({ isOpen }: { isOpen: boolean }) => (isOpen ? <div>shortcuts help</div> : null),
-}));
-vi.mock('@/components/global-search/global-search-palette', () => ({
-  GlobalSearchPalette: () => null,
 }));
 
 const { CommandPaletteHost } = await import('../command-palette');
@@ -42,6 +39,16 @@ function CalendarApp({ newEvent = () => {}, todayVisible = true }: { newEvent?: 
   return null;
 }
 
+// The palette's code loads the first time it opens (lazyComponent). Open it
+// once up front, so every test below finds it drawn as soon as it opens.
+beforeAll(async () => {
+  useAuthStore.setState({ isAuthenticated: true, client: null } as never);
+  const view = render(<CommandPaletteHost />);
+  pressCtrlK();
+  await screen.findByRole('dialog', undefined, { timeout: 10_000 });
+  view.unmount();
+}, 15_000);
+
 beforeEach(() => {
   nav.pathname = '/calendar';
   nav.push.mockClear();
@@ -52,19 +59,20 @@ beforeEach(() => {
 });
 
 describe('commands an app registers', () => {
-  it('are listed above the global ones while the app is mounted, and go when it unmounts', () => {
+  it("lead the actions outside Mail while the app is mounted, and go when it unmounts", () => {
     const { rerender } = render(<><CalendarApp /><CommandPaletteHost /></>);
     pressCtrlK();
     const ids = optionIds();
-    expect(ids.slice(0, 2)).toEqual(['app:Calendar:new-event', 'app:Calendar:today']);
-    expect(ids.indexOf('app:Calendar:today')).toBeLessThan(ids.indexOf('go-mail'));
-    expect(screen.getByText('Calendar')).toBeInTheDocument();
+    expect(ids.slice(0, 4)).toEqual(['app:Calendar:new-event', 'app:Calendar:today', 'compose', 'search']);
+    expect(ids.indexOf('search')).toBeLessThan(ids.indexOf('go-mail'));
+    // One Actions heading over the app's and the global actions.
+    expect(screen.getAllByText('group_actions')).toHaveLength(1);
     act(() => { fireEvent.keyDown(screen.getByRole('combobox'), { key: 'Escape' }); });
 
     rerender(<CommandPaletteHost />);
     pressCtrlK();
     expect(optionIds()).not.toContain('app:Calendar:new-event');
-    expect(screen.queryByText('Calendar')).toBeNull();
+    expect(optionIds()[0]).toBe('compose');
   });
 
   it('are found by label and keywords and run from the palette', () => {
@@ -94,14 +102,49 @@ describe('commands an app registers', () => {
   });
 });
 
-describe('global commands', () => {
-  it('opens the global search from "Search everything"', () => {
-    render(<CommandPaletteHost />);
+function MailApp() {
+  useRegisterCommands('Mail', [
+    { id: 'reply', label: 'Reply', shortcut: 'r', run: () => {} },
+    { id: 'go-archive', kind: 'place', label: 'Archive', keywords: ['Go to Archive'], run: () => {} },
+    { id: 'go-2025', kind: 'place', label: '2025', detail: 'in Archive', keywords: ['Go to 2025'], run: () => {} },
+  ], true, 'Folders');
+  useRegisterCommands('Accessibility', [
+    { id: 'panel', kind: 'general', label: 'Accessibility options', run: () => {} },
+  ]);
+  return null;
+}
+
+describe('the order in Mail', () => {
+  beforeEach(() => { nav.pathname = '/'; });
+
+  it('puts New message and Search first, then the apps by name, then the folders, then the general entries', () => {
+    render(<><MailApp /><CommandPaletteHost /></>);
     pressCtrlK();
-    act(() => { fireEvent.click(screen.getByRole('option', { name: 'title' })); });
-    expect(useGlobalSearchStore.getState().isOpen).toBe(true);
+    const ids = optionIds();
+    expect(ids.slice(0, 3)).toEqual(['compose', 'search', 'app:Mail:reply']);
+    expect(screen.getAllByRole('option')[0]).toHaveAttribute('aria-selected', 'true');
+    // Registered after the folders' app, listed after them all the same.
+    expect(ids.indexOf('app:Accessibility:panel')).toBeGreaterThan(ids.indexOf('app:Mail:go-2025'));
+    expect(ids.indexOf('go-settings')).toBeLessThan(ids.indexOf('app:Mail:go-archive'));
+    expect(ids.indexOf('go-mail')).toBeGreaterThan(ids.indexOf('app:Mail:reply'));
+    const headings = [...document.querySelectorAll('[role="listbox"] div[aria-hidden="true"]')].map((h) => h.textContent);
+    expect(headings.slice(0, 4)).toEqual(['group_actions', 'group_navigation', 'Folders', 'group_general']);
+    // An app by its name; a subfolder with its parent after it.
+    expect(screen.getByRole('option', { name: 'mail' })).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: '2025 in Archive' })).toBeInTheDocument();
   });
 
+  it('still finds apps and folders by "go to" and a folder by its parent', () => {
+    render(<><MailApp /><CommandPaletteHost /></>);
+    pressCtrlK();
+    search('go to sett');
+    expect(optionIds()).toEqual(['go-settings']);
+    search('2025 archive');
+    expect(optionIds()).toEqual(['app:Mail:go-2025']);
+  });
+});
+
+describe('global commands', () => {
   it('switches to another account and signs out', () => {
     const switchAccount = vi.fn().mockResolvedValue(undefined);
     const logout = vi.fn().mockResolvedValue(undefined);

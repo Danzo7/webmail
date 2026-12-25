@@ -1,14 +1,16 @@
 'use client';
 
 import { useId, type KeyboardEvent } from 'react';
+import { unconfirmedWithoutCopy } from '@/lib/outgoing/unconfirmed';
+import { displayText } from '@/lib/bidi';
 import { useTranslations } from 'next-intl';
-import { Loader2, ShieldAlert } from '@/components/icons';
+import { Loader2, FishHook } from '@/components/icons';
+import { ModalShell } from '@/components/ui/modal-shell';
 import { Button } from '@/components/ui/button';
-import { useFocusTrap } from '@/hooks/use-focus-trap';
 import { reportEmailsAsPhishing, undoPhishingReports, type PhishingReportOutcome } from '@/lib/phishing-report-flow';
 import { usePhishingReportStore } from '@/stores/phishing-report-store';
 import { toast } from '@/stores/toast-store';
-import { ModalWindow } from '@/components/ui/dialog-surface';
+import { useEmailStoreApi } from '@/hooks/use-email-store-api';
 
 /**
  * "Report phishing?" with the address the report goes to, then the
@@ -16,11 +18,13 @@ import { ModalWindow } from '@/components/ui/dialog-surface';
  * layout; every menu asks through usePhishingReportStore.
  */
 export function PhishingReportHost() {
+  const emailStore = useEmailStoreApi();
   const t = useTranslations('phishing_report');
+  const tViewer = useTranslations('email_viewer');
   const pending = usePhishingReportStore((s) => s.pending);
   const busy = usePhishingReportStore((s) => s.busy);
   const id = useId();
-  const dialogRef = useFocusTrap({ isActive: !!pending, restoreFocus: false });
+
 
   const cancel = () => {
     if (!busy) usePhishingReportStore.getState().close();
@@ -34,7 +38,7 @@ export function PhishingReportHost() {
         ? {
             label: t('undo'),
             onClick: () => {
-              void undoPhishingReports(outcome).then((back) => {
+              void undoPhishingReports(emailStore.getState, outcome).then((back) => {
                 if (back > 0) toast.info(t('undone', { count: back }));
                 else toast.error(t('undo_failed'));
               });
@@ -47,9 +51,14 @@ export function PhishingReportHost() {
         toast.success(t('done', { address, count: reported.length }), { action: undo });
       }
     }
+    if (outcome.unconfirmed.length) {
+      toast.warning(unconfirmedWithoutCopy(tViewer('undo_send_failed')), {
+        message: outcome.unconfirmed.map(email => displayText(email.subject) || t('no_subject')).join(', '),
+      });
+    }
     if (failed.length > 0) {
       toast.error(t('failed', { count: failed.length }), {
-        message: failed.map((email) => email.subject || t('no_subject')).join(', '),
+        message: failed.map((email) => displayText(email.subject) || t('no_subject')).join(', '),
       });
     }
   };
@@ -60,7 +69,7 @@ export function PhishingReportHost() {
     state.setBusy(true);
     let outcome: PhishingReportOutcome | null = null;
     try {
-      outcome = await reportEmailsAsPhishing(state.pending.emails);
+      outcome = await reportEmailsAsPhishing(emailStore.getState, state.pending.emails);
     } catch {
       outcome = null;
     }
@@ -89,48 +98,44 @@ export function PhishingReportHost() {
   const count = pending.emails.length;
 
   return (
-    <ModalWindow title={t('confirm_title')} onClose={cancel}>
-      <div
-        data-modal-backdrop="" className="fixed inset-0 z-[100000] flex items-center justify-center bg-black/50 p-4 backdrop-blur-[1px] animate-in fade-in duration-150"
-        onMouseDown={(e) => {
-          if (e.target === e.currentTarget) cancel();
-        }}
-        onKeyDown={onKeyDown}
-      >
-        <div
-          ref={dialogRef}
-          role="alertdialog"
-          aria-modal="true"
-          aria-labelledby={`${id}-title`}
-          aria-describedby={`${id}-message`}
-          aria-busy={busy || undefined}
-          data-testid="phishing-report-dialog"
-          className="w-full max-w-md overflow-hidden rounded-lg border border-border bg-background text-foreground shadow-xl animate-in zoom-in-95 duration-200"
-        >
-          <div className="px-5 pt-5 sm:px-6 sm:pt-6">
-            <div className="flex items-start gap-3">
-              <div className="flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-full bg-destructive/10 text-destructive">
-                <ShieldAlert className="h-5 w-5" aria-hidden="true" />
-              </div>
-              <div className="min-w-0 flex-1">
-                <h2 id={`${id}-title`} className="text-lg font-semibold text-foreground">{t('confirm_title')}</h2>
-                <p id={`${id}-message`} className="mt-1 text-sm text-muted-foreground [overflow-wrap:anywhere]">
-                  {t('confirm_message', { address: pending.addresses.join(', '), count })}
-                </p>
-              </div>
-            </div>
+    <ModalShell
+      title={t('confirm_title')}
+      onClose={cancel}
+      // Escape is handled with the other keys below.
+      escape={false}
+      closeOnBackdrop
+      // The store gives the focus back on close: to the button of the menu it came from.
+      restoreFocus={false}
+      role="alertdialog"
+      labelledBy={`${id}-title`}
+      describedBy={`${id}-message`}
+      backdropClassName="fixed inset-0 z-[100000] flex items-center justify-center bg-black/50 p-4 backdrop-blur-[1px] animate-in fade-in duration-150"
+      backdropProps={{ onKeyDown }}
+      className="w-full max-w-md overflow-hidden rounded-lg border border-border bg-background text-foreground shadow-xl animate-in zoom-in-95 duration-200"
+      panelProps={{ "aria-busy": busy || undefined, "data-testid": "phishing-report-dialog" }}
+    >
+      <div className="px-5 pt-5 sm:px-6 sm:pt-6">
+        <div className="flex items-start gap-3">
+          <div className="flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-full bg-destructive/10 text-destructive">
+            <FishHook className="h-5 w-5" aria-hidden="true" />
           </div>
-          <div className="flex flex-wrap items-center justify-end gap-2 px-5 py-4 sm:px-6">
-            <Button variant="outline" onClick={cancel} disabled={busy} data-testid="phishing-report-cancel">
-              {t('cancel')}
-            </Button>
-            <Button variant="destructive" onClick={() => void confirm()} disabled={busy} data-testid="phishing-report-confirm">
-              {busy && <Loader2 className="me-2 h-4 w-4 animate-spin" aria-hidden="true" />}
-              {busy ? t('sending') : t('confirm')}
-            </Button>
+          <div className="min-w-0 flex-1">
+            <h2 id={`${id}-title`} className="text-lg font-semibold text-foreground">{t('confirm_title')}</h2>
+            <p id={`${id}-message`} className="mt-1 text-sm text-muted-foreground [overflow-wrap:anywhere]">
+              {t('confirm_message', { address: pending.addresses.join(', '), count })}
+            </p>
           </div>
         </div>
       </div>
-    </ModalWindow>
+      <div className="flex flex-wrap items-center justify-end gap-2 px-5 py-4 sm:px-6">
+        <Button variant="outline" onClick={cancel} disabled={busy} data-testid="phishing-report-cancel">
+          {t('cancel')}
+        </Button>
+        <Button variant="destructive" onClick={() => void confirm()} disabled={busy} data-testid="phishing-report-confirm">
+          {busy && <Loader2 className="me-2 h-4 w-4 animate-spin" aria-hidden="true" />}
+          {busy ? t('sending') : t('confirm')}
+        </Button>
+      </div>
+    </ModalShell>
   );
 }

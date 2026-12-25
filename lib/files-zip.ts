@@ -1,5 +1,6 @@
 import type { FileNode } from '@/lib/jmap/types';
 import { fileNodeKind } from '@/lib/jmap/filenode-kind';
+import { uniqueName } from '@/lib/files-sync/names';
 import { saveBlobAs, type DownloadKind, type DownloadSubject } from '@/lib/download-guard';
 
 /*
@@ -34,21 +35,12 @@ export function planZip(nodes: FileNode[], ids: string[]): ZipPlan {
   const plan: ZipPlan = { files: [], emptyFolders: [], totalBytes: 0 };
   const used = new Set<string>();
   const unique = (path: string) => {
-    if (!used.has(path)) {
-      used.add(path);
-      return path;
-    }
-    const slash = path.lastIndexOf('/');
-    const dir = path.slice(0, slash + 1);
-    const name = path.slice(slash + 1);
-    const dot = name.lastIndexOf('.');
-    const base = dot > 0 ? name.slice(0, dot) : name;
-    const ext = dot > 0 ? name.slice(dot) : '';
-    let n = 1;
-    while (used.has(`${dir}${base} (${n})${ext}`)) n++;
-    const next = `${dir}${base} (${n})${ext}`;
-    used.add(next);
-    return next;
+    const nameAt = path.lastIndexOf('/') + 1;
+    const dir = path.slice(0, nameAt);
+    // Windows and macOS take "A.txt" and "a.txt" for the same file.
+    const free = dir + uniqueName(path.slice(nameAt), (name) => used.has((dir + name).toLowerCase()));
+    used.add(free.toLowerCase());
+    return free;
   };
   const seen = new Set<string>();
   const add = (node: FileNode, prefix: string) => {
@@ -57,7 +49,8 @@ export function planZip(nodes: FileNode[], ids: string[]): ZipPlan {
     const kind = fileNodeKind(node);
     // A symlink (Stalwart 1.0) has no content to pack.
     if (kind === 'symlink') return;
-    const path = unique(prefix + node.name.replace(/[\\/]/g, '_'));
+    // One part of a path each: no separators, and no ".." that leads out of the folder.
+    const path = unique(prefix + node.name.replace(/[\\/]/g, '_').replace(/^\.{0,2}$/, '_'));
     if (kind === 'directory') {
       const children = byParent.get(node.id) ?? [];
       if (children.length === 0) plan.emptyFolders.push(path);
@@ -73,6 +66,22 @@ export function planZip(nodes: FileNode[], ids: string[]): ZipPlan {
     if (node) add(node, '');
   }
   return plan;
+}
+
+/** Types whose content is compressed already: packing them again only costs time. */
+const COMPRESSED_TYPES = /^(image\/(jpeg|png|gif|webp|heic|heif|avif)|video\/|audio\/(?!wav|x-wav|aiff|x-aiff)|application\/(zip|x-zip-compressed|gzip|x-gzip|x-7z-compressed|x-rar-compressed|vnd\.rar|x-bzip2|x-xz|zstd|pdf|epub\+zip|vnd\.openxmlformats-officedocument\.|vnd\.oasis\.opendocument\.))/i;
+const COMPRESSED_EXTENSIONS = new Set([
+  'jpg', 'jpeg', 'png', 'gif', 'webp', 'heic', 'heif', 'avif',
+  'mp4', 'm4v', 'mov', 'mkv', 'webm', 'avi', 'mp3', 'm4a', 'aac', 'ogg', 'opus', 'flac',
+  'zip', 'gz', 'tgz', '7z', 'rar', 'bz2', 'xz', 'zst', 'pdf', 'epub',
+  'docx', 'xlsx', 'pptx', 'odt', 'ods', 'odp',
+]);
+
+/** Whether a file's content is compressed already (photos, videos, archives, office files). */
+export function isCompressedAlready(node: Pick<FileNode, 'name' | 'type'>): boolean {
+  if (node.type && COMPRESSED_TYPES.test(node.type)) return true;
+  const dot = node.name.lastIndexOf('.');
+  return dot > 0 && COMPRESSED_EXTENSIONS.has(node.name.slice(dot + 1).toLowerCase());
 }
 
 export interface ZipProgress {
@@ -100,13 +109,21 @@ export async function buildZip(
   for (const entry of plan.files) {
     abortIfAsked();
     onProgress?.({ progress: plan.totalBytes > 0 ? (fetched / plan.totalBytes) * 0.9 : 0, current: entry.path });
-    zip.file(entry.path, await fetchFile(entry.node), { date: entry.node.modified ? new Date(entry.node.modified) : undefined });
+    const content = await fetchFile(entry.node).catch((error: unknown) => {
+      abortIfAsked();
+      throw error;
+    });
+    zip.file(entry.path, content, {
+      date: entry.node.modified ? new Date(entry.node.modified) : undefined,
+      // Photos, videos and archives are stored as they are: packing them
+      // again saves next to nothing and takes most of the time (#1810).
+      compression: isCompressedAlready(entry.node) ? 'STORE' : 'DEFLATE',
+    });
     fetched += entry.node.size || 0;
   }
   abortIfAsked();
   const blob = await zip.generateAsync(
-    // Photos, videos and office files are compressed already; a light level
-    // keeps big folders quick.
+    // A light level for the rest keeps big folders quick.
     { type: 'blob', compression: 'DEFLATE', compressionOptions: { level: 1 } },
     (meta) => onProgress?.({ progress: 0.9 + (meta.percent / 100) * 0.1 }),
   );

@@ -2,7 +2,8 @@ import 'fake-indexeddb/auto';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { setStoreBackend } from '@/lib/store/client/api';
 import { InProcessStore } from '@/lib/store/__tests__/helpers/in-process-store';
-import { forgetLegacyMove, LEGACY_DB_NAME, moveLegacyOutbox } from '../migrate-legacy';
+import { forgetLegacyMove, moveLegacyOutbox } from '../migrate-legacy';
+import { LEGACY_DB_NAME } from '../legacy-db-name';
 import { readQueue } from '../queue';
 import { DEFAULT_ORGANISATION_POLICY } from '@/lib/admin/organisation-policy';
 import { effectiveScope, platformDefault, userChoiceFor } from '../scope';
@@ -89,10 +90,7 @@ afterEach(() => {
 describe('moving the old outbox into the store', () => {
   it('gives a sender written "Name <address>" a Message-ID with a clean domain', async () => {
     await seedOld();
-    const db = await new Promise<IDBDatabase>((resolve) => {
-      const request = indexedDB.open(LEGACY_DB_NAME);
-      request.onsuccess = () => resolve(request.result);
-    });
+    const db = await openOld();
     await put(db, 'queue', {
       id: 20, account: 'acc', kind: 'send', createdAt: 20, status: 'waiting',
       ...(await seal({ summary: { subject: 'Named', to: [] }, item: { kind: 'email', args: [[], 'Named', 'x', null, null, 'i', 'Alice <a@example.org>'] } })),

@@ -2,28 +2,35 @@ import { NextRequest, NextResponse } from 'next/server';
 import { randomBytes } from 'node:crypto';
 import { requireAdminAuth, getClientIP } from '@/lib/admin/session';
 import { getStalwartCredentials, type StalwartCredentials } from '@/lib/stalwart/credentials';
-import { fetchJmapServer } from '@/lib/stalwart/server-fetch';
+import { fetchJmapServerWithin } from '@/lib/stalwart/timed-fetch';
 import { isStalwartApiKey } from '@/lib/stalwart/api-key';
 import { configManager } from '@/lib/admin/config-manager';
-import { parseJmapServers, resolveTrustedJmapUrl } from '@/lib/admin/jmap-servers';
+import { resolveTrustedJmapUrl } from '@/lib/admin/jmap-servers';
 import { isConfigReadOnly, ConfigReadOnlyError } from '@/lib/admin/paths';
 import { auditLog } from '@/lib/admin/audit';
 import { logger } from '@/lib/logger';
 import { configWriteErrorResponse } from '@/lib/admin/config-read-only-response';
 import { forwardedClientHeaders } from '@/lib/auth/client-address';
-import { getPostLogoutRedirectUri } from '@/lib/oauth/end-session';
+import { getPostLogoutRedirectUri, isLoopbackHost } from '@/lib/oauth/end-session';
 import {
   LOGIN_BUDGET_RETRY_AFTER_SECONDS,
   reserveAdminSignInAttempt,
   type BudgetRefund,
 } from '@/lib/auth/verify-budget';
 import { locales as ALL_LOCALES } from '@/i18n/routing';
+import { oauthCallbackUri } from '@/lib/oauth/callback-uri';
+import type { JmapInvocation } from '@/lib/stalwart/jmap-api';
 import {
   STALWART_SCOPE_FULL,
   STALWART_SCOPE_SECURITY,
   STALWART_SCOPE_SETTINGS,
   withStalwartScopes,
 } from '@/lib/oauth/scopes';
+import { configuredJmapServerUrl, configuredJmapServers } from '@/lib/stalwart/upstream';
+import { discoveredStalwartFloor } from '@/lib/oauth/stalwart-floor';
+import { readJsonBody } from '@/lib/api/json-body';
+import { invalidJsonBody } from '@/lib/api/responses';
+import { noStore } from '@/lib/api/no-store';
 
 const CLIENT_ID = 'bulwark-webmail';
 const CLIENT_DESCRIPTION = 'Bulwark Webmail (auto-configured)';
@@ -39,11 +46,11 @@ const STALWART_USING = ['urn:ietf:params:jmap:core', 'urn:stalwart:jmap'];
 
 interface JmapMethodCall {
   using: string[];
-  methodCalls: Array<[string, Record<string, unknown>, string]>;
+  methodCalls: JmapInvocation[];
 }
 
 interface JmapMethodResponse {
-  methodResponses?: Array<[string, Record<string, unknown>, string]>;
+  methodResponses?: JmapInvocation[];
 }
 
 type ServerCreds = Pick<StalwartCredentials, 'serverUrl' | 'authHeader' | 'trusted'> & {
@@ -61,15 +68,7 @@ async function fetchWithTimeout(
   init: Parameters<typeof fetch>[1],
   creds: Pick<ServerCreds, 'trusted' | 'typedIn'>,
 ): Promise<Response> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), JMAP_TIMEOUT_MS);
-  try {
-    return await fetchJmapServer(url, { ...init, signal: controller.signal }, creds.trusted, {
-      storedCredential: !creds.typedIn,
-    });
-  } finally {
-    clearTimeout(timer);
-  }
+  return fetchJmapServerWithin(JMAP_TIMEOUT_MS, url, init ?? {}, creds.trusted, { storedCredential: !creds.typedIn });
 }
 
 async function jmapCall(
@@ -132,14 +131,11 @@ async function getStalwartAccount(creds: ServerCreds): Promise<JmapSessionAccoun
  */
 async function adminCredentialServer(session: StalwartCredentials | null): Promise<string | null> {
   await configManager.ensureLoaded();
-  const configured = configManager.get<string>('jmapServerUrl', '')
-    || process.env.JMAP_SERVER_URL
-    || process.env.NEXT_PUBLIC_JMAP_SERVER_URL
-    || '';
+  const configured = configuredJmapServerUrl();
   if (session?.trusted) {
-    const servers = parseJmapServers(configManager.get<unknown>('jmapServers', []));
+    const servers = configuredJmapServers();
     const resolved = resolveTrustedJmapUrl(session.serverUrl, configured, servers);
-    if (resolved) return resolved.trim().replace(/\/+$/, '');
+    if (resolved) return resolved;
   }
   return configured ? configured.trim().replace(/\/+$/, '') : null;
 }
@@ -149,7 +145,7 @@ async function adminCredentialServer(session: StalwartCredentials | null): Promi
  * key ("API_...") is a bearer token; a password or app password goes with the
  * username as Basic auth. Stalwart limits neither to OAuth scopes, so they
  * reach the OAuthClient objects that a webmail session token, which carries
- * only the data scopes, can't since 1.0.3. Basic auth has no field for a
+ * only the data scopes, can't. Basic auth has no field for a
  * TOTP code: an account with two-step verification needs an app password or
  * an API key.
  */
@@ -158,15 +154,11 @@ function adminCredentialHeader(username: string, secret: string): string {
   return `Basic ${Buffer.from(`${username}:${secret}`, 'utf8').toString('base64')}`;
 }
 
-/**
- * The callback URIs the sign-in sends, one per locale. A build with
- * NEXT_PUBLIC_BASE_PATH serves them under that path (#1551).
- */
-function buildRedirectUris(origin: string, localeList: readonly string[]): Record<string, true> {
-  const basePath = (process.env.NEXT_PUBLIC_BASE_PATH ?? '').replace(/\/+$/, '');
+/** The callback URIs the sign-in sends, one per locale. */
+function buildRedirectUris(origin: string): Record<string, true> {
   const out: Record<string, true> = {};
-  for (const loc of localeList) {
-    out[`${origin}${basePath}/${loc}/auth/callback`] = true;
+  for (const loc of ALL_LOCALES) {
+    out[oauthCallbackUri(origin, loc)] = true;
   }
   return out;
 }
@@ -191,10 +183,6 @@ async function discoverIssuer(serverUrl: string): Promise<string | null> {
   }
 }
 
-function isLoopbackHost(hostname: string): boolean {
-  return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]';
-}
-
 /**
  * Where Stalwart sends the browser after an SSO sign-out: the login page.
  * Without a locale, so it works in every NEXT_PUBLIC_LOCALE_PREFIX mode.
@@ -210,8 +198,13 @@ function buildPostLogoutRedirectUri(origin: string): string | null {
 interface SetupRequestBody {
   origin?: string;
   issuerUrl?: string;
-  locales?: string[];
   oauthOnly?: boolean;
+  /**
+   * Allow the clients Stalwart's `full` scope. Off by
+   * default: every user's webmail token could then do everything their
+   * account can, the whole server for a superuser (#1611).
+   */
+  fullAccess?: boolean;
   /**
    * A Stalwart admin's own sign-in, used for this setup instead of the
    * webmail session and never stored or logged (#1611).
@@ -227,8 +220,8 @@ interface SetError {
 }
 
 /**
- * Stalwart refused the set over `property`: 0.16 answers a field it doesn't
- * know (firstParty) with invalidPatch, 1.0.3 a scope the account may not
+ * Stalwart refused the set over `property`: a field it doesn't know
+ * (postLogoutRedirectUris) with invalidPatch, a scope the account may not
  * allow (full) with invalidProperties.
  */
 function refusedProperty(res: JmapMethodResponse, property: string): boolean {
@@ -247,14 +240,12 @@ function refusedProperty(res: JmapMethodResponse, property: string): boolean {
 /**
  * How the clients get at the account beyond mail, contacts, calendars and
  * files, and the Stalwart scopes the webmail then has to ask for.
- * - Stalwart 1.0.3 dropped firstParty (#1527): a token is unrestricted only
- *   with the `full` scope, which the client must allow and the sign-in must
- *   request. Only a superuser may allow it, so an admin who isn't one gets
- *   `security` and `settings` (Settings > Security works, the admin panel
- *   doesn't). The data scopes are allowed explicitly too: the webmail asks
- *   for them, and a scope the client doesn't allow fails the sign-in.
- * - Stalwart 1.0.0 to 1.0.2 give a first-party client everything.
- * - 0.16 has neither and gives every client everything.
+ * Stalwart dropped firstParty (#1527): the clients get `security` and
+ * `settings` (Settings > Security works), and `full` (unrestricted, for the
+ * admin dashboard through SSO) only when the admin asks for it (#1611).
+ * Only a superuser may allow `full`, so an admin who isn't one gets the
+ * other two. The data scopes are allowed explicitly too: the webmail asks
+ * for them, and a scope the client doesn't allow fails the sign-in.
  */
 interface ClientAccess {
   fields: Record<string, unknown>;
@@ -269,25 +260,27 @@ const ACCOUNT_SCOPES: ClientAccess = {
   fields: { scopes: { ...DATA_SCOPES, security: true, settings: true } },
   request: [STALWART_SCOPE_SECURITY, STALWART_SCOPE_SETTINGS],
 };
-const FIRST_PARTY: ClientAccess = { fields: { firstParty: true }, request: [] };
-const NO_EXTRA_ACCESS: ClientAccess = { fields: {}, request: [] };
 
 /**
- * Whether the server has Stalwart 1.0.3's scopes. Stalwart publishes no
- * version, but it lists the scopes in its discovery document from 1.0.3 on.
+ * Whether the server's own discovery document shows a Stalwart with the
+ * scopes the clients need (1.0.3 and later; see discoveredStalwartFloor).
+ * `unknown`: the document couldn't be read, or isn't Stalwart's own.
  */
-async function hasStalwartScopes(creds: ServerCreds): Promise<boolean> {
+async function stalwartFloor(creds: ServerCreds): Promise<'supported' | 'too_old' | 'unknown'> {
   try {
     const res = await fetchWithTimeout(`${creds.serverUrl}/.well-known/oauth-authorization-server`, {
       method: 'GET',
     }, creds);
-    if (!res.ok) return false;
-    const metadata = await res.json() as { scopes_supported?: unknown };
-    return Array.isArray(metadata.scopes_supported) && metadata.scopes_supported.includes(STALWART_SCOPE_FULL);
+    if (!res.ok) return 'unknown';
+    return discoveredStalwartFloor(await res.json());
   } catch {
-    return false;
+    return 'unknown';
   }
 }
+
+const STALWART_TOO_OLD =
+  'Bulwark needs Stalwart 1.0.3 or later. '
+  + 'Update Stalwart, or use Bulwark 1.22 until then.';
 
 /**
  * A public client for Bulwark Mobile with the webmail's access, so the app's
@@ -348,7 +341,7 @@ const NOT_SIGNED_IN =
   'Sign in to this webmail with a Stalwart admin account in this browser, or enter a Stalwart admin sign-in below, then retry. '
   + 'A login to the Stalwart web admin does not count.';
 
-// Stalwart 1.0.3 lets a token manage OAuth clients only with the full scope,
+// Stalwart lets a token manage OAuth clients only with the full scope,
 // which no webmail sign-in asks for until this setup has run.
 const SESSION_REFUSED =
   'Stalwart refused the token of your webmail session for managing OAuth clients. '
@@ -370,7 +363,7 @@ const TOO_MANY_SIGN_INS =
  * starts. With `?discover=issuer`, also the issuer the configured Stalwart
  * names, to pre-fill the dialog with.
  */
-export async function GET(request: NextRequest) {
+export const GET = noStore(async function GET(request: NextRequest) {
   const auth = await requireAdminAuth(request);
   if ('error' in auth) return auth.error;
   const creds = await getStalwartCredentials(request);
@@ -381,9 +374,9 @@ export async function GET(request: NextRequest) {
     if (issuerUrl) answer.issuerUrl = issuerUrl;
   }
   return NextResponse.json(answer);
-}
+});
 
-export async function POST(request: NextRequest) {
+export const POST = noStore(async function POST(request: NextRequest) {
   try {
     const auth = await requireAdminAuth(request);
     if ('error' in auth) return auth.error;
@@ -401,7 +394,9 @@ export async function POST(request: NextRequest) {
     const ip = getClientIP(request);
     const session = await getStalwartCredentials(request);
 
-    const body = await request.json() as SetupRequestBody;
+    const json = await readJsonBody(request);
+    if (json == null) return invalidJsonBody();
+    const body = json as SetupRequestBody;
     const origin = (body.origin ?? '').trim().replace(/\/+$/, '');
     if (!isValidOriginUrl(origin)) {
       return NextResponse.json(
@@ -416,13 +411,8 @@ export async function POST(request: NextRequest) {
         { status: 400 },
       );
     }
-    const localeList = Array.isArray(body.locales) && body.locales.length > 0
-      ? body.locales.filter(l => typeof l === 'string' && /^[a-z]{2,5}(-[A-Za-z0-9]+)*$/.test(l))
-      : Array.from(ALL_LOCALES);
-    if (localeList.length === 0) {
-      return NextResponse.json({ error: 'No valid locales supplied.' }, { status: 400 });
-    }
     const oauthOnly = body.oauthOnly === true;
+    const fullAccess = body.fullAccess === true;
 
     // The admin's own sign-in, when the dialog sent one: for this request
     // only, to the configured Stalwart only, never stored or logged.
@@ -491,6 +481,10 @@ export async function POST(request: NextRequest) {
       );
     }
     const { accountId } = account;
+    // The clients set up below need Stalwart's scopes.
+    if (await stalwartFloor(creds) === 'too_old') {
+      return NextResponse.json({ error: STALWART_TOO_OLD }, { status: 409 });
+    }
     // Named as a contact of the clients it creates.
     const owner = adminSecret ? (account.username || adminUsername) : (session?.username ?? '');
 
@@ -505,11 +499,11 @@ export async function POST(request: NextRequest) {
 
     const queryEntry = queryRes.methodResponses?.[0];
     if (!queryEntry || queryEntry[0] === 'error') {
-      // A session token on Stalwart 1.0.3 or later is refused even for a
-      // superuser (#1611); the admin's own sign-in is not limited that way.
+      // A session token is refused even for a superuser (#1611); the admin's
+      // own sign-in is not limited that way.
       const error = adminSecret
         ? 'Stalwart denied OAuthClient/query - this Stalwart account lacks admin permissions.'
-        : await hasStalwartScopes(creds)
+        : await stalwartFloor(creds) === 'supported'
           ? SESSION_REFUSED
           : 'Stalwart denied OAuthClient/query - your Stalwart account likely lacks admin permissions. '
             + 'Enter a Stalwart admin sign-in below to run the setup as that account.';
@@ -518,7 +512,7 @@ export async function POST(request: NextRequest) {
     const existingIds = (queryEntry[1].ids as string[] | undefined) ?? [];
 
     const secret = randomBytes(32).toString('base64url');
-    const redirectUris = buildRedirectUris(origin, localeList);
+    const redirectUris = buildRedirectUris(origin);
     // Sign-out ends on the login page instead of Stalwart's "You have been
     // signed out" page. A post-logout redirect the admin set already keeps
     // working: an update replaces the client's whole list.
@@ -530,9 +524,8 @@ export async function POST(request: NextRequest) {
       : null;
 
     const action: 'created' | 'updated' = existingIds.length > 0 ? 'updated' : 'created';
-    // See ClientAccess. 0.16 refuses firstParty as an invalid patch, and a
-    // 1.0.3 admin who isn't a superuser the full scope, so the setup retries
-    // with less there.
+    // See ClientAccess. Stalwart refuses an admin who isn't a superuser the
+    // full scope, so the setup retries with less there.
     const buildSetArgs = (access: ClientAccess): Record<string, unknown> => {
       const extra = postLogoutRedirectUris ? { ...access.fields, postLogoutRedirectUris } : access.fields;
       return action === 'updated'
@@ -574,12 +567,12 @@ export async function POST(request: NextRequest) {
       return call();
     };
 
-    const [preferred, fallback, refusable]: [ClientAccess, ClientAccess, string] = await hasStalwartScopes(creds)
-      ? [FULL_SCOPES, ACCOUNT_SCOPES, 'scopes']
-      : [FIRST_PARTY, NO_EXTRA_ACCESS, 'firstParty'];
+    const [preferred, fallback]: [ClientAccess, ClientAccess | null] = fullAccess
+      ? [FULL_SCOPES, ACCOUNT_SCOPES]
+      : [ACCOUNT_SCOPES, null];
     let access = preferred;
     let setRes = await callSet(access);
-    if (refusedProperty(setRes, refusable)) {
+    if (fallback && refusedProperty(setRes, 'scopes')) {
       access = fallback;
       setRes = await callSet(access);
     }
@@ -617,6 +610,13 @@ export async function POST(request: NextRequest) {
       oauthIssuerUrl: issuerUrl,
     };
     if (oauthOnly) updates.oauthOnly = true;
+    // Revoking a token on Stalwart deletes the whole grant, consent included,
+    // so every sign-in after a sign-out would ask for consent again. Stalwart
+    // asks clients not to revoke on sign-out (#1611). A choice the admin made
+    // stays.
+    const revokeSetBy = configManager.getAllWithSources().oauthRevokeOnSignOut?.source ?? 'default';
+    const keepsConsent = revokeSetBy === 'default';
+    if (keepsConsent) updates.oauthRevokeOnSignOut = false;
     // Only when none is set: the admin's own goes to the same client above.
     const postLogoutRedirectUri = postLogoutRedirectUris
       ? configuredLogoutRedirect ?? derivedLogoutRedirect
@@ -626,13 +626,11 @@ export async function POST(request: NextRequest) {
     }
     // Ask for the Stalwart scopes the client now allows, and none it doesn't.
     // An explicit scope list replaces the extra scopes, so they go there.
-    if (access.request.length > 0) {
-      const explicit = configManager.get<string>('oauthScopes', '');
-      if (explicit) {
-        updates.oauthScopes = withStalwartScopes(explicit, access.request);
-      } else {
-        updates.oauthExtraScopes = withStalwartScopes(configManager.get<string>('oauthExtraScopes', ''), access.request);
-      }
+    const explicit = configManager.get<string>('oauthScopes', '');
+    if (explicit) {
+      updates.oauthScopes = withStalwartScopes(explicit, access.request);
+    } else {
+      updates.oauthExtraScopes = withStalwartScopes(configManager.get<string>('oauthExtraScopes', ''), access.request);
     }
     try {
       await configManager.setAdminConfig(updates);
@@ -654,22 +652,21 @@ export async function POST(request: NextRequest) {
       throw error;
     }
 
-    // Only Stalwart 1.0 restricts clients, so 0.16 needs no mobile client. The
-    // webmail is set up by now, so a refused mobile client is reported, not
-    // an error.
-    const mobileClient = access !== NO_EXTRA_ACCESS
-      ? await setUpMobileClient(creds, accountId, owner, access)
-      : 'skipped';
+    // The webmail is set up by now, so a refused mobile client is reported,
+    // not an error.
+    const mobileClient = await setUpMobileClient(creds, accountId, owner, access);
 
     await auditLog('admin.oauth_setup', {
       action,
       clientId: CLIENT_ID,
       origin,
       issuer: issuerUrl,
-      redirectUriCount: localeList.length,
+      redirectUriCount: ALL_LOCALES.length,
       oauthOnly,
       mobileClient,
       stalwartScopes: access.request,
+      fullAccessRequested: fullAccess,
+      revokeOnSignOutTurnedOff: keepsConsent,
       postLogoutRedirect: postLogoutRedirectUri !== null,
       signIn: adminSecret ? (usesApiKey ? 'apiKey' : 'password') : 'session',
     }, ip);
@@ -679,7 +676,7 @@ export async function POST(request: NextRequest) {
       clientId: CLIENT_ID,
       origin,
       issuer: issuerUrl,
-      locales: localeList.length,
+      locales: ALL_LOCALES.length,
       mobileClient,
       stalwartScopes: access.request,
     });
@@ -690,11 +687,13 @@ export async function POST(request: NextRequest) {
       clientId: CLIENT_ID,
       origin,
       issuerUrl,
-      redirectUriCount: localeList.length,
+      redirectUriCount: ALL_LOCALES.length,
       mobileClient,
       mobileClientId: MOBILE_CLIENT_ID,
       mobileRedirectUri: MOBILE_REDIRECT_URI,
       stalwartScopes: access.request,
+      fullAccessRequested: fullAccess,
+      revokeOnSignOutTurnedOff: keepsConsent,
       ...(postLogoutRedirectUri ? { postLogoutRedirectUri } : {}),
     });
   } catch (error) {
@@ -710,4 +709,4 @@ export async function POST(request: NextRequest) {
       { status: 500 },
     );
   }
-}
+});

@@ -28,7 +28,7 @@ import type {
   TransportBooking,
   TransportLeg,
 } from "@/lib/structured-mail/types";
-import { cn } from "@/lib/utils";
+import { cn } from "@/lib/cn";
 import {
   ACTION_CHIP_CLASS,
   BookingStatusPill,
@@ -132,7 +132,7 @@ function Leg({ leg, kind, bookingCancelled }: { leg: TransportLeg; kind: Transpo
             </span>
           )}
           {cancelled && !bookingCancelled && (
-            <span className={cn(PILL_CLASS, "bg-destructive/15 text-destructive")}>{t("status_cancelled")}</span>
+            <span className={cn(PILL_CLASS, "bg-destructive/15 text-foreground")}>{t("status_cancelled")}</span>
           )}
         </div>
       )}

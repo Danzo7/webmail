@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WindowControlsHost } from '@/components/layout/window-controls-host';
 import { WindowMenuBar } from '@/components/layout/window-menu-bar';
+import { setMenuBarSlot } from '@/lib/desktop/menu-bar-slot';
 import { menuKeyText } from '@/lib/desktop/menu-bar';
 import { desktopBootScript } from '@/lib/desktop/boot';
 import { CONTROLS_ATTRIBUTE, CONTROLS_LEFT_ATTRIBUTE, DRAWER_LEFT_ATTRIBUTE, DRAWER_RIGHT_ATTRIBUTE, ROW_ATTRIBUTE, ROW_LEFT_ATTRIBUTE, ROW_LEFT_VAR, ROW_RIGHT_ATTRIBUTE, TITLEBAR_RIGHT_VAR, TITLEBAR_ROW_VAR, markWindowRows, readTitlebarArea, watchWindowRows } from '@/lib/window-controls-overlay';
@@ -37,6 +38,14 @@ afterEach(() => {
   root.removeAttribute(DRAWER_LEFT_ATTRIBUTE);
   root.removeAttribute(DRAWER_RIGHT_ATTRIBUTE);
 });
+
+const css = readFileSync(join(process.cwd(), 'app/globals.css'), 'utf8');
+/** The stylesheet's rule for `selector`. */
+const rule = (selector: string) => {
+  const at = css.indexOf(`${selector} {`);
+  expect(at, selector).toBeGreaterThan(-1);
+  return css.slice(at, css.indexOf('}', at));
+};
 
 describe('the menu bar in the desktop app', () => {
   type BarEvent = { visible: boolean; open?: string; pinned?: boolean };
@@ -129,6 +138,24 @@ describe('the menu bar in the desktop app', () => {
     expect(bar.report).toHaveBeenLastCalledWith({ height: 0, active: false });
     expect(document.activeElement).toBe(before);
     before.remove();
+  });
+
+  it('stands in the bar above the tabs when that is there, takes no row, and leaves the controls their height', async () => {
+    overlayOn();
+    const bar = withBar();
+    const place = document.body.appendChild(document.createElement('div'));
+    // Set by the start script for an always-shown bar.
+    document.documentElement.setAttribute('data-menu-bar', '');
+    act(() => setMenuBarSlot(place));
+    render(<WindowMenuBar />);
+    await bar.send({ visible: true });
+    await screen.findByRole('menuitem', { name: 'File' });
+    expect(place.contains(screen.getByRole('menubar'))).toBe(true);
+    expect(document.documentElement.hasAttribute('data-menu-bar')).toBe(false);
+    expect(bar.report).toHaveBeenLastCalledWith({ height: 0, active: true });
+    act(() => setMenuBarSlot(null));
+    expect(document.documentElement.hasAttribute('data-menu-bar')).toBe(true);
+    place.remove();
   });
 
   it('draws the menu with its keys apart from the names, skips what is off, and runs a line where the keys were', async () => {
@@ -462,12 +489,6 @@ describe('the window controls over the app', () => {
     });
 
     it('the stylesheet: from the top with a band to drag by, below where marked, and the content inset under the traffic lights', () => {
-      const css = readFileSync(join(process.cwd(), 'app/globals.css'), 'utf8');
-      const rule = (selector: string) => {
-        const at = css.indexOf(`${selector} {`);
-        expect(at, selector).toBeGreaterThan(-1);
-        return css.slice(at, css.indexOf('}', at));
-      };
       expect(rule('html[data-window-controls]:not([data-menu-bar])')).toMatch(/--drawer-top:\s*var\(--app-top-inset\);\s*--drawer-band:\s*var\(--titlebar-row-height\)/);
       const below = rule('html[data-window-controls]:not([data-menu-bar])[dir="rtl"][data-right-drawer="below"]');
       expect(css).toContain('html[data-window-controls]:not([data-menu-bar]):not([dir="rtl"])[data-left-drawer="below"],');
@@ -607,6 +628,17 @@ describe('which rows hold the controls', () => {
     stop();
   });
 
+  it('macOS: a row starting at the bottom edge of the top strip (within 1px subpixel tolerance) is not marked under the controls', () => {
+    const sidebar = row('h-14', { left: 56, right: 300, top: 37.5 });
+    const list = row('h-14', { left: 300, right: W, top: 38 });
+    markWindowRows({ x: 78, y: 0, width: W - 78, height: 38 });
+    expect(sidebar.hasAttribute(ROW_ATTRIBUTE)).toBe(false);
+    expect(sidebar.hasAttribute(ROW_LEFT_ATTRIBUTE)).toBe(false);
+    expect(sidebar.style.getPropertyValue(ROW_LEFT_VAR)).toBe('');
+    expect(list.hasAttribute(ROW_ATTRIBUTE)).toBe(false);
+    expect(list.hasAttribute(ROW_LEFT_ATTRIBUTE)).toBe(false);
+  });
+
   it('a mark goes when the row no longer lies there', () => {
     const reader = row('h-14', { left: 700, right: W });
     markWindowRows(AREA);
@@ -640,7 +672,6 @@ describe('which rows hold the controls', () => {
 
 describe('the page roots and the stylesheet', () => {
   const root = process.cwd();
-  const css = readFileSync(join(root, 'app/globals.css'), 'utf8');
 
   it('keeps no row: the inset is 0, and the page roots are on the safe area alone', () => {
     expect(css).toMatch(/--titlebar-inset:\s*0px/);
@@ -682,8 +713,20 @@ describe('the page roots and the stylesheet', () => {
   });
 
   it('gives each skeleton the same top inset as the page it stands in for', () => {
-    for (const file of ['components/boot-skeleton/shell.tsx', 'components/boot-skeleton/pro-skeleton.tsx', 'components/boot-skeleton/admin-skeleton.tsx', 'components/mail/mail-app.tsx']) {
+    for (const file of ['components/boot-skeleton/shell.tsx', 'components/boot-skeleton/pro-frame-skeleton.tsx', 'components/boot-skeleton/admin-skeleton.tsx', 'components/mail/mail-app.tsx']) {
       expect(readFileSync(join(root, file), 'utf8'), file).toContain('pt-[var(--app-top-inset)]');
     }
+  });
+
+  it('reserves the macOS top strip under html[data-window-controls-left] without double drawer/column padding', () => {
+    const leftRoot = rule('html[data-window-controls-left]');
+    expect(leftRoot).toMatch(/--app-top-inset:\s*calc\(env\(safe-area-inset-top, 0px\) \+ var\(--titlebar-row-height\)\);/);
+    expect(leftRoot).toMatch(/--titlebar-inset:\s*var\(--titlebar-row-height\);/);
+    expect(rule('html[data-window-controls-left][data-window-controls]:not([data-menu-bar])')).toMatch(/--drawer-band:\s*0px;/);
+    expect(rule('html[data-window-controls-left][data-window-controls]:not([data-menu-bar])[dir="rtl"][data-right-drawer="inset"]')).toMatch(/--drawer-inset:\s*0px;/);
+    expect(rule('html[data-window-controls-left] [data-window-rail]')).toMatch(/padding-top:\s*0;/);
+    expect(rule('html[data-window-controls-left][data-window-controls]:not([data-interface-layout="mountain-view"]) [data-window-end-column]')).toMatch(/padding-top:\s*0;/);
+    expect(rule('html[data-window-controls-left][data-window-controls]:not([data-interface-layout="mountain-view"]) [data-window-only]')).toMatch(/display:\s*none !important;/);
+    expect(rule('html[data-window-controls-left][data-window-controls]:not([dir="rtl"]) [data-window-beside-controls]')).toMatch(/top:\s*calc\(var\(--app-top-inset\) \+ 1\.25rem\);/);
   });
 });

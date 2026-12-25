@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { metadataValueBytes } from '@/lib/jmap/bulwark-metadata';
 import { mergeStoredSettingStamps } from '@/lib/settings-sync-stamps';
 import { shardKey, shardOf } from '@/lib/settings-metadata-sync';
@@ -96,6 +96,10 @@ type Modules = {
   errors: typeof import('@/lib/jmap/bulwark-metadata');
 };
 
+const emitPush: typeof import('@/lib/push-events').emitPushStateChange = (...args) => push.emitPushStateChange(...args);
+let push: typeof import('@/lib/push-events');
+
+/** A fresh module graph over the same localStorage, as a page load gets. */
 async function load(): Promise<Modules> {
   vi.resetModules();
   const settings = await import('../settings-store');
@@ -103,12 +107,29 @@ async function load(): Promise<Modules> {
   const theme = await import('../theme-store');
   const policy = await import('../policy-store');
   const errors = await import('@/lib/jmap/bulwark-metadata');
-  sync.startSettingsMetadataSync();
-  policy.usePolicyStore.setState({ loaded: true });
   return { settings, sync, theme, policy, errors };
 }
 
+function start(modules: Modules) {
+  modules.sync.startSettingsMetadataSync();
+  modules.policy.usePolicyStore.setState({ loaded: true });
+}
+
 let m: Modules;
+// One graph for the file, put back to its start state before each test; a
+// test that reloads the page gets a graph of its own.
+let base: Modules;
+let initial: { settings: object; theme: object; policy: object };
+
+beforeAll(async () => {
+  base = await load();
+  push = await import('@/lib/push-events');
+  initial = {
+    settings: base.settings.useSettingsStore.getState(),
+    theme: base.theme.useThemeStore.getState(),
+    policy: base.policy.usePolicyStore.getState(),
+  };
+});
 
 /** Sign-in as auth-store does it, then one metadata round. */
 async function signIn() {
@@ -124,7 +145,7 @@ async function round() {
 const shard = (name: string) => (entries[shardKey(shardOf(name))] ?? {}) as Record<string, { v?: unknown; at: number }>;
 const stamps = () => JSON.parse(localStorage.getItem('settings-sync-stamps') ?? '{}') as { stamps?: Record<string, number>; dirty?: Record<string, number> };
 
-beforeEach(async () => {
+beforeEach(() => {
   localStorage.clear();
   entries = {};
   mailboxState = 0;
@@ -136,7 +157,13 @@ beforeEach(async () => {
   posts = [];
   client.getBulwarkMetadata.mockClear();
   client.updateBulwarkMetadata.mockClear();
-  m = await load();
+  m = base;
+  m.settings.useSettingsStore.setState(initial.settings as never, true);
+  m.theme.useThemeStore.setState(initial.theme as never, true);
+  m.policy.usePolicyStore.setState(initial.policy as never, true);
+  // Putting the state back stamps what it changes; the test starts unstamped.
+  localStorage.clear();
+  start(m);
 });
 
 afterEach(() => {
@@ -173,6 +200,7 @@ describe('settings in the account metadata', () => {
     m.settings.useSettingsStore.getState().disableSync();
     m.sync.resetSettingsMetadataSyncForTests();
     m = await load();
+    start(m);
     await m.settings.useSettingsStore.getState().loadFromServer(USER, SERVER);
     expect(m.settings.useSettingsStore.getState().showPreview).toBe(false);
   });
@@ -191,6 +219,25 @@ describe('settings in the account metadata', () => {
     expect(at).toBeGreaterThan(0);
     expect(shard('showPreview')).toEqual({ firstDayOfWeek: { v: 0, at: 1000 }, showPreview: { v: false, at } });
     expect(writes).toContainEqual({ key: shardKey(0), member: 'showPreview', value: { v: false, at } });
+  });
+
+  it.each([
+    ['the page is shown again', () => document.dispatchEvent(new Event('visibilitychange'))],
+    ['the account reports a change', () => emitPush({ changed: { [ACCOUNT]: { Mailbox: 'elsewhere' } } } as never, client as never, 'active')],
+  ])('syncs after a failed round as soon as %s, not ten minutes later', async (_when, event) => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+    await signIn();
+    await vi.advanceTimersByTimeAsync(5000);
+    client.getBulwarkMetadata.mockResolvedValueOnce(null as never);
+    await round();
+    expect(m.sync.useSettingsMetadataSyncStore.getState().status).toBe('unreachable');
+    await vi.advanceTimersByTimeAsync(3 * 60_000);
+    expect(m.sync.useSettingsMetadataSyncStore.getState().status).toBe('unreachable');
+    event();
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(m.sync.useSettingsMetadataSyncStore.getState().status).toBe('synced');
+    vi.restoreAllMocks();
   });
 
   it('keeps a change made here that is newer than the account’s', async () => {

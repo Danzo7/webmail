@@ -1,17 +1,19 @@
 import { test, expect, type Page } from '@playwright/test';
 import { ACCOUNTS } from './helpers/config';
-import { sendMail } from './helpers/smtp';
+import { deliverIntoSharedFolder } from './helpers/smtp';
 import { JmapClient } from './helpers/jmap';
 import {
   login,
   addAccount,
   seedSettings,
+  openAllAccounts,
   folderRow,
   openFolder,
   expectFolderCountsSynced,
   expectEmailVisible,
   emailItem,
   forceSync,
+  subj,
 } from './helpers/app';
 
 /**
@@ -30,9 +32,6 @@ const { alice, bob, carol } = ACCOUNTS;
 const SHARED = 'DupShared';
 const ALL_MAIL = '__cross_all__';
 const UNREAD = '__cross_unread__';
-
-let seq = 0;
-const subj = (l: string) => `IT ${l} ${Date.now()}-${seq++}`;
 
 async function seedCrossViews(page: Page): Promise<void> {
   await seedSettings(page, {
@@ -67,21 +66,16 @@ test.describe('Shared folder reachable via two logged-in accounts', () => {
     await ja.reset();
   });
 
-  async function seedIntoShared(subject: string): Promise<void> {
-    await sendMail({ from: alice.email, authPass: alice.password, to: alice.email, subject, body: 'x' });
-    const m = await ja.waitForEmail(subject);
-    await ja.moveEmail(m.id, sharedId);
-  }
-
   test('owner + grantee logged in: shared message listed and counted once', async ({ page }) => {
     sharedId = await ja.createSharedFolder(SHARED, carol.email);
     const s = subj('dup-owner');
-    await seedIntoShared(s);
+    await deliverIntoSharedFolder(ja, sharedId, s);
 
     await seedCrossViews(page);
     await login(page, alice);
     await addAccount(page, carol);
 
+    await openAllAccounts(page);
     await expect(folderRow(page, { name: ALL_MAIL }).first()).toBeVisible();
     await expectSingleInView(page, ALL_MAIL, s);
     await expectSingleInView(page, UNREAD, s);
@@ -94,12 +88,13 @@ test.describe('Shared folder reachable via two logged-in accounts', () => {
     sharedId = await ja.createSharedFolder(SHARED, carol.email);
     await ja.shareMailbox(sharedId, bob.email);
     const s = subj('dup-grantees');
-    await seedIntoShared(s);
+    await deliverIntoSharedFolder(ja, sharedId, s);
 
     await seedCrossViews(page);
     await login(page, bob);
     await addAccount(page, carol);
 
+    await openAllAccounts(page);
     await expect(folderRow(page, { name: ALL_MAIL }).first()).toBeVisible();
     await expectSingleInView(page, ALL_MAIL, s);
     await expectSingleInView(page, UNREAD, s);

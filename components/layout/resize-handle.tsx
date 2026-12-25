@@ -1,14 +1,17 @@
 "use client";
 
-import { useCallback, useEffect, useRef } from "react";
+import { type ReactNode, useCallback, useEffect, useRef } from "react";
 import { useTranslations } from "next-intl";
-import { cn } from "@/lib/utils";
+import { cn } from "@/lib/cn";
 
 interface ResizeHandleProps {
   onResizeStart?: () => void;
+  /** px towards the end of the line (right, or left in a right-to-left layout), down for a horizontal handle. */
   onResize: (delta: number) => void;
   onResizeEnd?: () => void;
   onDoubleClick?: () => void;
+  /** A grip or the like, for a handle that is more than a line; its box is the caller's className. */
+  children?: ReactNode;
   orientation?: "vertical" | "horizontal";
   className?: string;
   /** Stable hook for tests (not user-visible). */
@@ -32,6 +35,11 @@ interface ResizeHandleProps {
 
 const KEYBOARD_STEP = 10;
 
+/** 1, or -1 where the handle's layout runs from right to left. */
+function inlineDirection(handle: Element | null): 1 | -1 {
+  return handle?.closest("[dir]")?.getAttribute("dir") === "rtl" ? -1 : 1;
+}
+
 export type ResizePane = "sidebar" | "messageList" | "contactList" | "sidePanel";
 
 const PANE_LABEL_KEYS: Record<ResizePane, string> = {
@@ -41,7 +49,7 @@ const PANE_LABEL_KEYS: Record<ResizePane, string> = {
   sidePanel: "resize_side_panel",
 };
 
-export function ResizeHandle({ onResizeStart, onResize, onResizeEnd, onDoubleClick, orientation = "vertical", className, testId, pane, label, value, min, max }: ResizeHandleProps) {
+export function ResizeHandle({ onResizeStart, onResize, onResizeEnd, onDoubleClick, children, orientation = "vertical", className, testId, pane, label, value, min, max }: ResizeHandleProps) {
   const t = useTranslations("shell");
   const handleRef = useRef<HTMLDivElement>(null);
   // Id of the pointer that started the drag, or null when idle. Only that
@@ -98,6 +106,7 @@ export function ResizeHandle({ onResizeStart, onResize, onResizeEnd, onDoubleCli
       if (e.key === "ArrowLeft") delta = -KEYBOARD_STEP;
       else if (e.key === "ArrowRight") delta = KEYBOARD_STEP;
       else return;
+      delta *= inlineDirection(handleRef.current);
     }
     e.preventDefault();
     // The arrows belong to the handle: the mail shortcuts listen on the
@@ -122,7 +131,9 @@ export function ResizeHandle({ onResizeStart, onResize, onResizeEnd, onDoubleCli
         endDrag();
         return;
       }
-      const delta = (isHorizontal ? e.clientY : e.clientX) - startPos.current;
+      const delta = isHorizontal
+        ? e.clientY - startPos.current
+        : (e.clientX - startPos.current) * inlineDirection(handleRef.current);
       callbacks.current.onResize(delta);
     };
 
@@ -176,7 +187,7 @@ export function ResizeHandle({ onResizeStart, onResize, onResizeEnd, onDoubleCli
         className
       )}
     >
-      <div className={cn("absolute", isHorizontal ? "inset-x-0 -top-1 -bottom-1" : "inset-y-0 -left-1 -right-1")} />
+      {children ?? <div className={cn("absolute", isHorizontal ? "inset-x-0 -top-1 -bottom-1" : "inset-y-0 -left-1 -right-1")} />}
     </div>
   );
 }

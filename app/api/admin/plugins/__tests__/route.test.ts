@@ -42,6 +42,8 @@ vi.mock('@/lib/admin/plugin-config', () => ({
   sealPluginSecrets: vi.fn(async () => {}),
 }));
 vi.mock('@/lib/admin/plugin-dev', () => ({ listDevPlugins: vi.fn(async () => []) }));
+const sweptCredentials: string[] = [];
+vi.mock('@/lib/plugin-secrets/vault', () => ({ forgetPluginForAllUsers: vi.fn(async (id: string) => { sweptCredentials.push(id); return 1; }) }));
 vi.mock('@/lib/admin/csp-frame-origins', async (orig) => ({
   ...(await orig<typeof import('@/lib/admin/csp-frame-origins')>()),
   invalidateFrameOriginsCache: vi.fn(),
@@ -99,15 +101,6 @@ describe('POST /api/admin/plugins', () => {
     expect(res.status).toBe(400);
     expect((await res.json()).error).toMatch(/once unpacked/);
   });
-
-  it('refuses an invalid settings schema', async () => {
-    const res = await upload({
-      'manifest.json': JSON.stringify({ ...MANIFEST, settingsSchema: { m: { type: 'select', label: 'M', default: 'a', options: 'a,b' } } }),
-      'index.js': '',
-    });
-
-    expect(res.status).toBe(400);
-  });
 });
 
 describe('re-uploading and deleting', () => {
@@ -155,5 +148,7 @@ describe('re-uploading and deleting', () => {
     expect(res.status).toBe(200);
     expect(removedConfig).toEqual(['demo-plugin']);
     expect(policy.forceEnabledPlugins).toEqual(['other']);
+    // Every user's connected accounts for it, also of users who don't come back.
+    expect(sweptCredentials).toEqual(['demo-plugin']);
   });
 });

@@ -4,6 +4,7 @@ import type { Email, Mailbox } from '@/lib/jmap/types';
 import { emailHooks, clearAllHooks } from '@/lib/plugin-hooks';
 import { composerHandle } from '@/lib/plugin-sandbox/composer-registry';
 import { resetActions, setActionDispatcher, setPluginActions } from '@/lib/plugin-sandbox/actions';
+import './helpers/noop-resize-observer';
 
 // mail-read hooks fired by the reading pane: onEmailContentRender once the
 // body is on screen and onThreadExpand for the conversation cards. (The link
@@ -19,13 +20,6 @@ vi.mock('@/components/tour/tour-provider', () => ({
 }));
 vi.mock('@/components/plugins/plugin-slot', () => ({ PluginSlot: () => null }));
 vi.mock('@/hooks/use-plugin-slot-offers', () => ({ usePluginSlotOffers: () => [] }));
-
-class NoopResizeObserver {
-  observe() {}
-  unobserve() {}
-  disconnect() {}
-}
-vi.stubGlobal('ResizeObserver', NoopResizeObserver);
 
 const { EmailViewer } = await import('../email-viewer');
 const { ThreadConversationView } = await import('../thread-conversation-view');
@@ -92,9 +86,9 @@ describe('generic quick-reply composer actions', () => {
     expect(input).toHaveValue('First replacement third');
   });
 
-  it('unregisters the handle when quick reply is hidden while loading', async () => {
+  it('unregisters the handle when quick reply is hidden while a body loads', async () => {
     const { id, view } = await quickComposer();
-    view.rerender(viewer(textEmail(), { isLoading: true }));
+    view.rerender(viewer({ ...textEmail(), bodyValues: undefined } as Email, { isLoading: true }));
     expect(screen.queryByRole('textbox')).toBeNull();
     expect(composerHandle(id)).toBeNull();
   });
@@ -111,12 +105,29 @@ describe('generic quick-reply composer actions', () => {
   });
 });
 
+describe('switching messages', () => {
+  it('keeps the loaded message on screen while the next one loads, however long that takes', async () => {
+    const view = render(viewer(textEmail()));
+    expect(await screen.findByText('Hello there')).toBeInTheDocument();
+    vi.useFakeTimers();
+    try {
+      view.rerender(viewer(textEmail(), { isLoading: true }));
+      act(() => { vi.advanceTimersByTime(5000); });
+      expect(screen.getByText('Hello there')).toBeInTheDocument();
+      expect(screen.getByRole('textbox')).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe('onEmailContentRender', () => {
   it('fires once the body is on screen, once per message', async () => {
     const handler = vi.fn();
     emailHooks.onEmailContentRender.register('test', handler);
 
-    const { rerender } = render(viewer(textEmail(), { isLoading: true }));
+    // The list row, before its body is fetched.
+    const { rerender } = render(viewer({ ...textEmail(), bodyValues: undefined } as Email, { isLoading: true }));
     await act(async () => {});
     expect(handler).not.toHaveBeenCalled();
 

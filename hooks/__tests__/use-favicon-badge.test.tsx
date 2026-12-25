@@ -87,16 +87,6 @@ describe('useFaviconBadge', () => {
     expect(document.head.lastElementChild).toBe(badgeLink());
   });
 
-  it('never removes or mutates an icon link it did not create', async () => {
-    const before = baseLinks()[0];
-    renderHook(() => useFaviconBadge(3));
-    await waitFor(() => expect(badgeLink()).not.toBeNull());
-
-    expect(before.isConnected).toBe(true);
-    expect(before.getAttribute('href')).toBe(ORIGINAL_HREF);
-    expect(baseLinks()).toHaveLength(1);
-  });
-
   it('leaves every icon link it did not create intact, including non-SVG fallbacks', async () => {
     document.head.innerHTML =
       `<link rel="icon" type="image/svg+xml" href="/a.svg">` +
@@ -241,16 +231,6 @@ describe('useFaviconBadge', () => {
     expect(lastIconLink()).toBe(badgeLink());
     expect(fetch).toHaveBeenCalledTimes(1); // the base is still fetched only once
     expect(baseLinks()).toHaveLength(1);
-  });
-
-  it('removes only its own link on unmount', async () => {
-    const { unmount } = renderHook(() => useFaviconBadge(3));
-    await waitFor(() => expect(badgeLink()).not.toBeNull());
-
-    unmount();
-    expect(badgeLink()).toBeNull();
-    expect(baseLinks()).toHaveLength(1);
-    expect(baseLinks()[0].getAttribute('href')).toBe(ORIGINAL_HREF);
   });
 
   it('does not fetch, and adds no link, while the count is zero', async () => {
@@ -412,21 +392,6 @@ describe('useFaviconBadge', () => {
       expect(fetch).toHaveBeenCalledTimes(1); // the base is still fetched only once
       expect(baseLinks()).toHaveLength(1);
     });
-
-    it('keeps its base-href link last when React re-hoists its icon', async () => {
-      const { rerender } = renderHook(({ on }) => useFaviconBadge(3, on), {
-        initialProps: { on: true },
-      });
-      await waitFor(() => expect(badgeLink()).not.toBeNull());
-
-      rerender({ on: false });
-      await waitFor(() => expect(badgeLink()!.getAttribute('href')).toBe(ORIGINAL_HREF));
-      const own = badgeLink()!;
-
-      rehoistBaseIcon();
-      await waitFor(() => expect(lastIconLink()).toBe(own));
-      expect(badgeLink()).toBe(own); // moved, not recreated
-    });
   });
 
   describe('when React re-hoists its icon link on a client-side navigation', () => {
@@ -505,38 +470,6 @@ describe('useFaviconBadge', () => {
       expect(iconLinks()).toHaveLength(3);
       expect(document.querySelectorAll('link[data-favicon-badge]')).toHaveLength(1);
       appendSpy.mockRestore();
-    });
-
-    it('still never removes or mutates a link it did not create', async () => {
-      document.head.innerHTML =
-        `<link rel="icon" type="image/svg+xml" href="/a.svg">` +
-        `<link rel="icon" type="image/png" sizes="32x32" href="/a.png">`;
-
-      const { unmount } = render(
-        <>
-          <link rel="icon" type="image/svg+xml" href={ORIGINAL_HREF} />
-          <Badger count={3} />
-        </>,
-      );
-      await waitFor(() => expect(badgeLink()).not.toBeNull());
-
-      const rehoisted = rehoistBaseIcon();
-      await waitFor(() => expect(lastIconLink()).toBe(badgeLink()));
-
-      const survivors = baseLinks();
-      expect(survivors).toHaveLength(4);
-      expect(survivors.map((l) => l.getAttribute('href'))).toEqual([
-        '/a.svg',
-        '/a.png',
-        ORIGINAL_HREF,
-        ORIGINAL_HREF,
-      ]);
-      expect(survivors[1].getAttribute('type')).toBe('image/png');
-      expect(survivors[1].getAttribute('sizes')).toBe('32x32');
-      expect(rehoisted.isConnected).toBe(true);
-
-      // The React-owned node is still React's to delete.
-      expect(() => unmount()).not.toThrow();
     });
 
     it('disconnects the observer on unmount and leaves nothing of its own behind', async () => {

@@ -17,16 +17,15 @@
  *
  * Turning any of this into text for the screen lives in `keyword-format`.
  */
-import type { KeywordDefinition } from "@/stores/settings-store";
+import type { KeywordDefinition } from "@/stores/settings-keywords";
 import { KEYWORD_PREFIX } from "./thread-utils";
 
 /** Separates parent from child inside a tag id. */
 export const KEYWORD_SEPARATOR = "/";
 
 /**
- * Longest keyword Stalwart keeps, in bytes (the RFC allows 255). 1.0 refuses a
- * longer new keyword ("Keywords cannot be longer than 128 bytes.") and 0.16
- * cuts it to 128 characters, which silently detaches it from its tag. Tag
+ * Longest keyword Stalwart keeps, in bytes (the RFC allows 255). It refuses a
+ * longer new keyword ("Keywords cannot be longer than 128 bytes."). Tag
  * keywords are ASCII, so bytes and characters are the same count.
  */
 export const MAX_KEYWORD_LENGTH = 128;
@@ -218,20 +217,28 @@ export function buildKeywordTree(keywords: KeywordDefinition[]): KeywordNode[] {
 }
 
 /**
- * Prunes a tag tree down to the nodes worth showing.
+ * The tags in alphabetical order of their names, as the language sorts them
+ * (numbers by value, case and accents ignored). Ties keep their order. The
+ * tree keeps the list's order within each level, so nested tags end up
+ * sorted inside their parent too.
+ */
+export function sortKeywordsByName(keywords: KeywordDefinition[], locale: string): KeywordDefinition[] {
+  const collator = new Intl.Collator(locale, { sensitivity: "base", numeric: true });
+  return [...keywords].sort((a, b) => collator.compare(a.label || a.id, b.label || b.id));
+}
+
+/**
+ * Prunes a tree of tags or folders down to the nodes worth showing.
  *
  * A node survives when the predicate accepts it or when any of its descendants
  * survives, so hiding a parent never strands the children below it. Depths are
  * left untouched: a kept node keeps the indentation of its original level even
  * when the level above it is only there to carry it.
  */
-export function filterKeywordTree(
-  nodes: KeywordNode[],
-  isVisible: (node: KeywordNode) => boolean,
-): KeywordNode[] {
-  const kept: KeywordNode[] = [];
+export function filterTree<N extends { children: N[] }>(nodes: N[], isVisible: (node: N) => boolean): N[] {
+  const kept: N[] = [];
   for (const node of nodes) {
-    const children = filterKeywordTree(node.children, isVisible);
+    const children = filterTree(node.children, isVisible);
     if (children.length > 0 || isVisible(node)) {
       // A node that keeps all its children stays the same object, so rows
       // memoised on it (the sidebar's tag rows) are not drawn again.

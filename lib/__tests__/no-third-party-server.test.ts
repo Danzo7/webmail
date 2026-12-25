@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -12,12 +13,12 @@ import { NextRequest } from 'next/server';
 vi.hoisted(() => { process.env.NEXT_PUBLIC_APP_VERSION = '1.18.0'; });
 
 vi.mock('@/lib/stalwart/credentials', () => ({
-  getStalwartCredentials: vi.fn(async () => ({ serverUrl: 'https://mail.example.com', authHeader: 'Basic x', username: 'u' })),
+  getLiveStalwartCredentials: vi.fn(async () => ({ serverUrl: 'https://mail.example.com', authHeader: 'Basic x', username: 'u', confirmed: true })),
 }));
 vi.mock('@/lib/security/same-origin', () => ({ rejectCrossOriginRequest: () => null }));
 vi.mock('@/lib/auth/instance-details', () => ({ canSeeInstanceDetails: vi.fn(async () => true) }));
 vi.mock('@/lib/admin/session', () => ({
-  requireAdminAuth: vi.fn(async () => ({ session: { sub: 'admin' } })),
+  requireAdminAuth: vi.fn(async () => ({ payload: { role: 'admin' } })),
   getClientIP: () => '127.0.0.1',
 }));
 vi.mock('@/lib/admin/audit', () => ({ auditLog: vi.fn(async () => {}) }));
@@ -63,7 +64,7 @@ afterAll(() => {
   delete process.env.VERSION_CHECK_DATA_DIR;
 });
 beforeEach(() => {
-  fetchMock.mockClear();
+  fetchMock.mockReset();
   vi.stubGlobal('fetch', fetchMock);
   delete process.env.NO_THIRD_PARTY_TRAFFIC;
   registryPlugins.length = 0;
@@ -71,6 +72,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals();
   delete process.env.NO_THIRD_PARTY_TRAFFIC;
+  delete process.env.LIBRETRANSLATE_URL;
 });
 
 describe('the switch', () => {
@@ -136,29 +138,21 @@ describe('translation', () => {
     return POST(new NextRequest('https://webmail.example/api/translate', { method: 'POST', body: JSON.stringify(body) }));
   };
 
-  it('refuses MyMemory before any request', async () => {
-    await setMode(true);
-    const res = await post({ text: 'Hallo Welt', target: 'en', source: 'de' });
-    expect(res.status).toBe(403);
+  it('sends nothing anywhere without the admin\'s LibreTranslate, with the mode on or off', async () => {
+    for (const on of [true, false]) {
+      await setMode(on);
+      const res = await post({ text: 'Hallo Welt', target: 'en', source: 'de', provider: 'mymemory' });
+      expect(res.status).toBe(503);
+    }
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('still uses MyMemory with the mode off, and the admin\'s LibreTranslate with it on', async () => {
-    fetchMock.mockImplementation(async () => Response.json({ responseData: { translatedText: 'Hello world' }, translatedText: 'Hello world' }));
-    await setMode(false);
-    await post({ text: 'Hallo Welt', target: 'en', source: 'de' });
-    expect(calledHosts()).toContain('api.mymemory.translated.net');
-
-    fetchMock.mockClear();
+  it('uses the admin\'s LibreTranslate with the mode on, also for a plugin that names MyMemory', async () => {
+    fetchMock.mockImplementation(async () => Response.json({ translatedText: 'Hello world' }));
     process.env.LIBRETRANSLATE_URL = 'https://translate.corp.example';
-    try {
-      await setMode(true);
-      await post({ text: 'Hallo Welt', target: 'en', source: 'de', provider: 'libretranslate' });
-      expect(calledHosts()).toEqual(['translate.corp.example']);
-    } finally {
-      delete process.env.LIBRETRANSLATE_URL;
-      fetchMock.mockImplementation(async () => new Response(new Uint8Array(64).fill(1), { headers: { 'content-type': 'image/png' } }));
-    }
+    await setMode(true);
+    await post({ text: 'Hallo Welt', target: 'en', source: 'de', provider: 'mymemory' });
+    expect(calledHosts()).toEqual(['translate.corp.example']);
   });
 });
 
@@ -190,17 +184,13 @@ describe('version check', () => {
   it('asks the version endpoint only with the mode off', async () => {
     const { checkOnce } = await import('@/lib/version-check');
     fetchMock.mockImplementation(async () => Response.json({ latest: '1.18.0', severity: 'none' }));
-    try {
-      await setMode(true);
-      expect(await checkOnce()).toMatchObject({ ok: false, error: 'off: no third-party traffic' });
-      expect(fetchMock).not.toHaveBeenCalled();
+    await setMode(true);
+    expect(await checkOnce()).toMatchObject({ ok: false, error: 'off: no third-party traffic' });
+    expect(fetchMock).not.toHaveBeenCalled();
 
-      await setMode(false);
-      await checkOnce();
-      expect(calledHosts()).toEqual(['version.telemetry.bulwarkmail.org']);
-    } finally {
-      fetchMock.mockImplementation(async () => new Response(new Uint8Array(64).fill(1), { headers: { 'content-type': 'image/png' } }));
-    }
+    await setMode(false);
+    await checkOnce();
+    expect(calledHosts()).toEqual(['version.telemetry.bulwarkmail.org']);
   });
 });
 
@@ -232,6 +222,11 @@ describe('extension directory', () => {
   });
 });
 
+/** Ids of the plugins /api/plugins hands out to run, without those it lists as stopped. */
+function runnable(list: { id: string; stopped?: string }[]): string[] {
+  return list.filter((p) => !p.stopped).map((p) => p.id);
+}
+
 describe('plugins', () => {
   const plugins = [
     { id: 'offline', name: 'Offline', version: '1.0.0', enabled: true, permissions: ['email:read'] },
@@ -248,11 +243,22 @@ describe('plugins', () => {
     expect(off.plugins.map((p: { id: string }) => p.id)).toEqual(['offline', 'fetcher', 'proxied', 'framer']);
     await setMode(true);
     const on = await (await GET(new NextRequest('https://webmail.example/api/plugins'))).json();
-    expect(on.plugins.map((p: { id: string }) => p.id)).toEqual(['offline']);
+    expect(runnable(on.plugins)).toEqual(['offline']);
+    // The others stay listed as stopped, so browsers keep their data, with nothing a browser could run.
+    expect(on.plugins.filter((p: { stopped?: string }) => p.stopped)).toEqual(['fetcher', 'proxied', 'framer'].map((id) => ({
+      id, name: expect.any(String), version: '1.0.0', refused: true, stopped: 'outside-hosts',
+    })));
   });
 
   it('get no outside frames in the CSP', async () => {
-    registryPlugins.push(...plugins);
+    // Signed as an install signs them, so the CSP takes their frame origins.
+    const { signForInstall, storeSignatures } = await import('@/lib/admin/plugin-bundle-signatures');
+    for (const plugin of plugins) {
+      const code = `module.exports = '${plugin.id}';`;
+      const entry = { ...plugin, bundleHash: createHash('sha256').update(code).digest('hex') };
+      await storeSignatures(plugin.id, await signForInstall(entry, code));
+      registryPlugins.push(entry);
+    }
     const { getEnabledPluginFrameOrigins, invalidateFrameOriginsCache } = await import('@/lib/admin/csp-frame-origins');
     await setMode(false);
     invalidateFrameOriginsCache();
@@ -323,7 +329,6 @@ describe('review follow-ups', () => {
       expect(calledHosts()).toEqual(['version.telemetry.bulwarkmail.org']);
     } finally {
       await stopScheduler();
-      fetchMock.mockImplementation(async () => new Response(new Uint8Array(64).fill(1), { headers: { 'content-type': 'image/png' } }));
     }
   });
 
@@ -383,7 +388,8 @@ describe('plugins reaching only servers the admin entered', () => {
     const { GET } = await import('@/app/api/plugins/route');
     await setMode(true);
     const on = await (await GET(new NextRequest('https://webmail.example/api/plugins'))).json();
-    expect(on.plugins.map((p: { id: string }) => p.id)).toEqual(['link-check']);
+    expect(runnable(on.plugins)).toEqual(['link-check']);
+    expect(on.plugins.find((p: { id: string }) => p.id === 'google-only')).toMatchObject({ refused: true, stopped: 'outside-hosts' });
   });
 
   it('get the proxy for the admin-entered server only', async () => {

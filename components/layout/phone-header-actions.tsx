@@ -6,12 +6,13 @@ import { MoreVertical, Terminal, Bell } from "@/components/icons";
 import { IconButton } from "@/components/ui/icon-button";
 import { ContextMenu, ContextMenuItem, ContextMenuSeparator } from "@/components/ui/context-menu";
 import { AccountSwitcher } from "@/components/layout/account-switcher";
-import { PluginActions } from "@/components/plugins/plugin-actions";
+import { PluginMenuSection } from "@/components/plugins/plugin-actions";
 import { AppSidePanelPhoneButton } from "@/components/plugins/app-side-panel";
+import { PluginPhoneMenuEntries } from "@/components/plugins/plugin-phone-view-host";
 import { useContextMenu } from "@/hooks/use-context-menu";
 import { useIsDesktop, useIsMobile } from "@/hooks/use-media-query";
 import { openCommandPalette } from "@/lib/app-commands";
-import { cn } from "@/lib/utils";
+import { cn } from "@/lib/cn";
 import {
   NotificationSheet,
   formatBadgeCount,
@@ -81,7 +82,9 @@ export function PhoneHeaderMenu({ menuItems }: PhoneHeaderMenuProps) {
             label={tPalette("title")}
             onClick={() => { close(); openCommandPalette(); }}
           />
-          <PluginActions surface="top-bar-actions" context={TOP_BAR_CONTEXT} variant="menu" onRan={close} />
+          <PluginMenuSection surface="top-bar-actions" context={TOP_BAR_CONTEXT} onRan={close} />
+          {/* Plugins' side panels and rail frames, which have no place of their own on a phone. */}
+          <PluginPhoneMenuEntries onRan={close} />
       </ContextMenu>
       {showNotifications && <NotificationSheet onClose={() => setShowNotifications(false)} />}
     </div>
@@ -96,10 +99,6 @@ export interface PhoneHeaderActionsProps extends PhoneHeaderMenuProps {
    * rail or the Mountain View top bar holds these controls there.
    */
   below?: "md" | "lg";
-  className?: string;
-  /** Mountain View: opens the merged across-accounts inbox from the avatar's popover. */
-  onSelectAllInboxes?: () => void;
-  allInboxesSelected?: boolean;
 }
 
 /**
@@ -109,10 +108,7 @@ export interface PhoneHeaderActionsProps extends PhoneHeaderMenuProps {
  */
 export function PhoneHeaderActions({
   below = "lg",
-  className,
   menuItems,
-  onSelectAllInboxes,
-  allInboxesSelected = false,
 }: PhoneHeaderActionsProps) {
   const isMobile = useIsMobile();
   const isDesktop = useIsDesktop();
@@ -120,36 +116,29 @@ export function PhoneHeaderActions({
   if (!shown) return null;
 
   return (
-    <div data-phone-header-actions="" className={cn("flex items-center gap-1 flex-shrink-0 ms-auto", className)}>
+    <div data-phone-header-actions="" className="flex items-center gap-1 flex-shrink-0 ms-auto">
       {/* A plugin's side panel of this view, which opens as a dialog on a phone. */}
       <AppSidePanelPhoneButton />
       <PhoneHeaderMenu menuItems={menuItems} />
       {/* Which account you are in is otherwise only visible in Settings.
           Last, so it sits on the far edge, mirrored under RTL by the flex row. */}
-      <AccountSwitcher
-        variant="header"
-        onSelectAllInboxes={onSelectAllInboxes}
-        allInboxesSelected={allInboxesSelected}
-      />
+      <AccountSwitcher variant="header" />
     </div>
   );
 }
 
 export interface PhoneAppHeaderProps extends PhoneHeaderActionsProps {
   title: string;
-  /** Controls drawn before the title, such as a back or menu button. */
-  leading?: ReactNode;
 }
 
 /** A whole phone header for a screen that has none of its own: title, then the shared cluster. */
-export function PhoneAppHeader({ title, leading, ...actions }: PhoneAppHeaderProps) {
+export function PhoneAppHeader({ title, ...actions }: PhoneAppHeaderProps) {
   const isMobile = useIsMobile();
   const isDesktop = useIsDesktop();
   const shown = (actions.below ?? "lg") === "md" ? isMobile : !isDesktop;
   if (!shown) return null;
   return (
     <header className="flex items-center gap-2 h-14 shrink-0 border-b border-border bg-background px-4">
-      {leading}
       <h1 className="font-semibold text-lg truncate min-w-0" title={title}>{title}</h1>
       <PhoneHeaderActions {...actions} />
     </header>

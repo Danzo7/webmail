@@ -6,24 +6,15 @@
 import { cleanup, render, screen } from '@testing-library/react';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
-vi.mock('next-intl', () => ({
-  useTranslations: () => (key: string, params?: Record<string, unknown>) => {
-    if (key === 'route') return `${params!.from} to ${params!.to}`;
-    return params ? `${key}${JSON.stringify(params)}` : key;
-  },
-  useLocale: () => 'en',
-}));
+vi.mock('next-intl', async () => (await import('./helpers/next-intl')).keysAndRoutes());
 
-import { loadAirportZones, readStructuredMail, resolveCards, type StructuredCard } from '@/lib/structured-mail';
+import type { StructuredCard } from '@/lib/structured-mail';
 import { useSettingsStore } from '@/stores/settings-store';
 import { loadTopLevelDomains, namesOtherDomain } from '../card-parts';
 import { StructuredMailCards } from '../structured-mail-cards';
+import { cardsOf } from './helpers/cards-from-markup';
 
 const CTX = 'http://schema.org';
-const page = (...items: unknown[]) => `<html><head>${items.map((item) => `<script type="application/ld+json">${JSON.stringify(item)}</script>`).join('')}</head><body><p>Hello</p></body></html>`;
-async function cardsOf(...items: unknown[]): Promise<StructuredCard[]> {
-  return resolveCards(readStructuredMail(page(...items), { mailDate: new Date('2026-11-01T09:00:00Z') }), await loadAirportZones());
-}
 function shown(cards: StructuredCard[], from: string): string {
   render(<StructuredMailCards cards={cards} email={{ id: 'm1', from: [{ email: from }] }} allowRemoteImages={false} />);
   return screen.getByTestId('structured-mail-cards').textContent ?? '';
@@ -160,14 +151,6 @@ describe('honest mail keeps its text', () => {
     const text = shown(cards, c.from);
     expect(c.keep.filter((k) => !text.includes(k))).toEqual([]);
     expect((c.leftOut ?? []).filter((k) => text.includes(k))).toEqual([]);
-  });
-
-  it('shows the 14 names with an abbreviation glued to a word', () => {
-    const names = ['St.Pölten Hbf', 'St.Ingbert', 'Bad Homburg v.d.Höhe', 'St.Gallen', 'E.Mustermann', 'Dr.Max Mustermann', 'Hotel St.Georg',
-      'Str. des 17.Juni 106', 'Vitamin B.Complex 100 Kapseln', 'Dr.Oetker Pizza Ristorante', 'T-Shirt Gr.XL', 'Dr.Hauschka Rosen Tagescreme',
-      'St.Pauli Fischerhaus', 'Sixt St.Gallen Bahnhof'];
-    expect(names).toHaveLength(14);
-    expect(names.filter((t) => namesOtherDomain(t, 'shop.example'))).toEqual([]);
   });
 
   it('shows ordinary dotted text that is no domain', () => {

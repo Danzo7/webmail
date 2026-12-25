@@ -49,6 +49,8 @@ vi.mock('@/lib/oauth/token-exchange', async (importOriginal) => {
 });
 
 import { encryptPayload } from '@/lib/auth/crypto';
+import { setStoreForTests, type SharedStore } from '@/lib/shared-store';
+import { createLocalStore } from '@/lib/shared-store/local';
 import { openPhoneRefreshToken, sealPhoneRefreshToken, type SealedRefresh } from '@/lib/auth/pair-bundle';
 import { POST } from '@/app/api/auth/pair/token/route';
 
@@ -95,6 +97,8 @@ beforeEach(() => {
   configuredEndpoint = PROVIDER;
   for (const key of Object.keys(config)) delete config[key];
   config.oauthClientSecret = 'webmail-client-secret';
+  config.jmapServerUrl = 'https://mail.example.net';
+  config.oauthIssuerUrl = 'https://idp.example.net/realms/acme';
   vi.stubEnv('OAUTH_CLIENT_SECRET', '');
   vi.stubEnv('OAUTH_CLIENT_SECRET_FILE', '');
   // A fresh Response per call: a body can only be read once.
@@ -104,6 +108,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
 });
@@ -195,7 +200,7 @@ describe('pair/token renewal', () => {
   });
 
   it('uses the secret of the server the grant was minted for', async () => {
-    config.jmapServers = [{ id: 'main', label: 'Main', url: 'https://mail.example.org', oauth: { clientSecret: 'per-server-secret' } }];
+    config.jmapServers = [{ id: 'main', label: 'Main', url: 'https://mail.example.org', oauth: { issuerUrl: 'https://idp.example.net/realms/acme', clientSecret: 'per-server-secret' } }];
     await refreshWith({ ...SEALED, serverId: 'main' });
     expect(upstreamParams().client_secret).toBe('per-server-secret');
   });
@@ -262,6 +267,14 @@ describe('pair/token renewal', () => {
     expect(await refreshWith()).toMatchObject({ status: 503, body: { error: 'temporarily_unavailable' } });
   });
 
+  it('renews at an endpoint the configured provider names on another host through the rebinding-safe fetch', async () => {
+    config.oauthIssuerUrl = 'https://login.example.net';
+    expect((await refreshWith()).status).toBe(200);
+    expect(publicFetch.mock.calls.map(([url]) => url)).toEqual([PROVIDER]);
+    expect(upstreamParams(publicFetch)).toHaveProperty('client_secret');
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
   it('renews a grant from a user-chosen server only through the rebinding-safe fetch', async () => {
     const untrusted = { ...SEALED, tokenEndpoint: 'https://custom.example/auth/token', trusted: false };
     const res = await refreshWith(untrusted);
@@ -278,6 +291,32 @@ describe('pair/token renewal', () => {
     const untrusted = { ...SEALED, tokenEndpoint: 'https://custom.example/auth/token', trusted: false };
     await refreshWith(untrusted);
     expect(upstreamParams(publicFetch)).not.toHaveProperty('client_secret');
+  });
+
+  it('accepts a legacy base64 refresh token sent with unencoded plus signs and re-seals it URL-safely', async () => {
+    const fields = {
+      r: SEALED.refreshToken,
+      s: SEALED.serverId,
+      c: SEALED.clientId,
+      e: SEALED.tokenEndpoint,
+      t: SEALED.trusted,
+    };
+    let legacy = '';
+    for (let i = 0; i < 64 && !legacy.includes('+'); i++) {
+      legacy = encryptPayload(fields, 'pair-refresh');
+    }
+    expect(legacy).toContain('+');
+    const rawBody = `grant_type=refresh_token&refresh_token=${encodeURIComponent(legacy).replace(/%2B/g, '+')}&client_id=${encodeURIComponent(SEALED.clientId)}`;
+    const res = await POST(new NextRequest('https://webmail.example/api/auth/pair/token', {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: rawBody,
+    }));
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(upstreamParams().refresh_token).toBe(SEALED.refreshToken);
+    expect(body.refresh_token).toMatch(/^[A-Za-z0-9_-]+$/);
+    expect(openPhoneRefreshToken(body.refresh_token)).toEqual(SEALED);
   });
 });
 
@@ -298,5 +337,126 @@ describe('pair/token trust at renewal time', () => {
     expect(res.status).toBe(200);
     expect(upstream).toHaveBeenCalledOnce();
     expect(upstreamParams()).toMatchObject({ client_secret: 'webmail-client-secret' });
+  });
+});
+
+describe('pair/token retry after a lost rotation (#1960)', () => {
+  // What the store was given, to check it never holds a token in the clear.
+  let written: Array<[string, string]>;
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-12-01T10:07:56Z'));
+    const local = createLocalStore();
+    written = [];
+    const store: SharedStore = {
+      ...local,
+      kv: {
+        ...local.kv,
+        set: async (key, value, options) => {
+          written.push([key, value]);
+          return local.kv.set(key, value, options);
+        },
+      },
+    };
+    setStoreForTests(store);
+    let n = 1;
+    upstream.mockReset().mockImplementation(async (_url: string, init: RequestInit) => {
+      const presented = new URLSearchParams(String(init.body)).get('refresh_token');
+      // The provider rotates on every renewal and refuses a spent token.
+      if (presented !== `refresh-${n}`) return json({ error: 'invalid_grant' }, 400);
+      n += 1;
+      return json({ access_token: `access-${n}`, refresh_token: `refresh-${n}`, expires_in: 300 });
+    });
+  });
+
+  afterEach(() => setStoreForTests(null));
+
+  async function rotate() {
+    const spent = sealPhoneRefreshToken(SEALED);
+    const first = await refresh({ grant_type: 'refresh_token', refresh_token: spent });
+    expect(first.status).toBe(200);
+    expect(openPhoneRefreshToken(first.body.refresh_token)?.refreshToken).toBe('refresh-2');
+    return { spent, first };
+  }
+
+  it('gives a retry with the spent token the same new tokens once, without asking the provider again', async () => {
+    const { spent, first } = await rotate();
+    vi.advanceTimersByTime(17_000);
+
+    const retry = await refresh({ grant_type: 'refresh_token', refresh_token: spent });
+    expect(retry.status).toBe(200);
+    expect(retry.cacheControl).toBe('no-store');
+    expect(retry.body).toEqual({ ...first.body, expires_in: 283 });
+    expect(upstream).toHaveBeenCalledTimes(1);
+
+    const again = await refresh({ grant_type: 'refresh_token', refresh_token: spent });
+    expect(again.status).toBe(400);
+    expect(again.body).toEqual({ error: 'invalid_grant' });
+
+    // The handed-out tokens work.
+    const next = await refresh({ grant_type: 'refresh_token', refresh_token: retry.body.refresh_token });
+    expect(next.status).toBe(200);
+    expect(openPhoneRefreshToken(next.body.refresh_token)?.refreshToken).toBe('refresh-3');
+  });
+
+  it('finds the kept answer when the phone sends the token with unencoded plus signs', async () => {
+    const { spent, first } = await rotate();
+    const legacy = spent.replace(/-/g, '+');
+    const res = await POST(new NextRequest('https://webmail.example/api/auth/pair/token', {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: `grant_type=refresh_token&refresh_token=${legacy}`,
+    }));
+    expect(res.status).toBe(200);
+    expect((await res.json()).refresh_token).toBe(first.body.refresh_token);
+  });
+
+  it('gives nothing to another sealed token for the same grant', async () => {
+    const { spent } = await rotate();
+    const other = sealPhoneRefreshToken(SEALED);
+    expect(other).not.toBe(spent);
+    const res = await refresh({ grant_type: 'refresh_token', refresh_token: other });
+    expect(res.body).toEqual({ error: 'invalid_grant' });
+    // The real retry still gets it.
+    expect((await refresh({ grant_type: 'refresh_token', refresh_token: spent })).status).toBe(200);
+  });
+
+  it('refuses the retry after two minutes', async () => {
+    const { spent } = await rotate();
+    vi.advanceTimersByTime(2 * 60_000);
+    const res = await refresh({ grant_type: 'refresh_token', refresh_token: spent });
+    expect(res.status).toBe(400);
+    expect(res.body).toEqual({ error: 'invalid_grant' });
+  });
+
+  it('keeps nothing when the provider does not rotate', async () => {
+    upstream.mockReset().mockImplementation(async () => json({ access_token: 'access-2', expires_in: 300 }));
+    await refreshWith();
+    expect(written).toEqual([]);
+  });
+
+  it('keeps no token where the store, a restart or another replica could read it', async () => {
+    const { spent, first } = await rotate();
+    expect(written).toHaveLength(1);
+    const [key, value] = written[0];
+    for (const secret of ['refresh-1', 'refresh-2', 'access-2', spent, first.body.refresh_token]) {
+      expect(key).not.toContain(secret);
+      expect(value).not.toContain(secret);
+      expect(Buffer.from(value, 'base64').toString('latin1')).not.toContain(secret);
+    }
+    // Under another SESSION_SECRET the kept answer doesn't open.
+    sessionSecret = 't'.repeat(64);
+    const { takeRotation } = await import('@/lib/auth/pair-refresh-grace');
+    expect(await takeRotation(spent)).toBeNull();
+  });
+
+  it('still renews when the store is down', async () => {
+    const local = createLocalStore();
+    const down = async () => { throw Object.assign(new Error('down'), { name: 'StoreUnavailableError' }); };
+    setStoreForTests({ ...local, kv: { ...local.kv, set: down, take: down } });
+    const res = await refreshWith();
+    expect(res.status).toBe(200);
+    expect(openPhoneRefreshToken(res.body.refresh_token)?.refreshToken).toBe('refresh-2');
   });
 });

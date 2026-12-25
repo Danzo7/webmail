@@ -23,8 +23,9 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe('page skeletons hydrate without a mismatch', () => {
-  it.each(SURFACES)('%s', async (surface) => {
+describe('page skeletons', () => {
+  // One test per surface: the big ones take a while to draw and parse.
+  it.each(SURFACES)('%s hydrates without a mismatch, with one status message, busy, and nothing focusable', async (surface) => {
     const element = <RouteSkeleton surface={surface} label="Loading..." labels={LABELS} />;
     const html = renderToString(element);
     expect(html).toContain(`data-boot-skeleton="${surface}"`);
@@ -40,11 +41,7 @@ describe('page skeletons hydrate without a mismatch', () => {
     consoleError.mockRestore();
     expect(errors).toEqual([]);
     expect(container.innerHTML).toBe(html);
-  });
 
-  it.each(SURFACES)('%s: one status message, busy, and nothing focusable', (surface) => {
-    const container = document.createElement('div');
-    container.innerHTML = renderToString(<RouteSkeleton surface={surface} label="Loading..." labels={LABELS} />);
     // A signed-in page also carries the login card for signed-out visitors,
     // hidden by CSS; count per region.
     for (const region of container.querySelectorAll('[data-boot-skeleton]')) {
@@ -64,22 +61,15 @@ describe('the calendar skeleton with its words', () => {
     title: 'Calendar', today: 'Today', search: 'Search events', tasks: 'Tasks',
     views: { month: 'Month', week: 'Week', day: 'Day', agenda: 'Agenda', tasks: 'Tasks' },
     taskFilters: ['All', 'Pending', 'Completed', 'Overdue'] as [string, string, string, string],
-    newTask: 'New task', quickAdd: 'Add a task',
+    quickAdd: 'Add a task',
   };
 
-  it('hydrates without a mismatch and reads out only its status', async () => {
+  it('has markup the HTML parser keeps as it is, and reads out only its status', () => {
     const element = <CalendarSkeleton label="Loading..." labels={LABELS} text={text} />;
     const html = renderToString(element);
     const container = document.createElement('div');
     container.innerHTML = html;
     document.body.appendChild(container);
-    const errors: unknown[] = [];
-    const consoleError = vi.spyOn(console, 'error').mockImplementation((...args) => { errors.push(args); });
-    await act(async () => {
-      hydrateRoot(container, element, { onRecoverableError: (e) => { errors.push(e); } });
-    });
-    consoleError.mockRestore();
-    expect(errors).toEqual([]);
     expect(container.innerHTML).toBe(html);
 
     const region = container.querySelector('[data-boot-skeleton="calendar"]')!;

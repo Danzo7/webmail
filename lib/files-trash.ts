@@ -2,10 +2,9 @@ import type { FileNode } from '@/lib/jmap/types';
 import { fileNodeKind } from '@/lib/jmap/filenode-kind';
 
 /*
- * The Files trash. Neither Stalwart 0.16 nor 1.0 keeps deleted FileNodes:
- * FileNode/set destroy removes a node and everything below it for good (1.0
- * can label a folder `role: "trash"`, 0.16 ignores the role, and neither moves
- * anything there). So the trash is a folder the app manages: `.Trash` at the
+ * The Files trash. Stalwart doesn't keep deleted FileNodes: FileNode/set
+ * destroy removes a node and everything below it for good (a folder can be
+ * labelled `role: "trash"`, but nothing is moved there). So the trash is a folder the app manages: `.Trash` at the
  * root, hidden from every listing. Each delete puts its items into a folder
  * of its own inside it, named after when it happened and where the items came
  * from, so Restore can put them back and two deleted files of the same name
@@ -49,13 +48,10 @@ export function parseTrashBatchName(name: string): { deletedAt: number; parentId
   return { deletedAt: Number(match[1]), parentId: match[2] || null };
 }
 
-/** The trash folder and everything in it, to keep out of normal listings. */
-export function trashSubtreeIds(nodes: FileNode[], trashId: string | undefined): Set<string> {
-  const ids = new Set<string>();
-  if (!trashId) return ids;
-  ids.add(trashId);
-  let grew = true;
-  while (grew) {
+/** The nodes `from` and everything below them. */
+export function subtreeIds(nodes: readonly Pick<FileNode, 'id' | 'parentId'>[], from: Iterable<string>): Set<string> {
+  const ids = new Set(from);
+  for (let grew = true; grew;) {
     grew = false;
     for (const n of nodes) {
       if (n.parentId && ids.has(n.parentId) && !ids.has(n.id)) {
@@ -65,6 +61,11 @@ export function trashSubtreeIds(nodes: FileNode[], trashId: string | undefined):
     }
   }
   return ids;
+}
+
+/** The trash folder and everything in it, to keep out of normal listings. */
+export function trashSubtreeIds(nodes: FileNode[], trashId: string | undefined): Set<string> {
+  return subtreeIds(nodes, trashId ? [trashId] : []);
 }
 
 export interface TrashedItem {

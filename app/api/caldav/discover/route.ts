@@ -4,6 +4,9 @@ import { logger } from '@/lib/logger';
 import { getStalwartCredentials } from '@/lib/stalwart/credentials';
 import { forwardedClientHeaders, loginClientAddress } from '@/lib/auth/client-address';
 import { fetchJmapServer } from '@/lib/stalwart/server-fetch';
+import { internalServerError, notAuthenticated } from '@/lib/api/responses';
+import { readJsonBody } from '@/lib/api/json-body';
+import { noStore } from '@/lib/api/no-store';
 
 interface DiscoveryAccountRequest {
   key: string;
@@ -12,7 +15,6 @@ interface DiscoveryAccountRequest {
 
 interface DiscoveryResult {
   url: string | null;
-  resolvedAccount: string | null;
 }
 
 /** Bounds on the fan-out of one request (each candidate is a PROPFIND upstream). */
@@ -64,18 +66,16 @@ async function probeCalendarHome(
   return null;
 }
 
-export async function POST(request: NextRequest) {
+export const POST = noStore(async function POST(request: NextRequest) {
   // CSRF gate (GHSA-9mvj-98f5-9q6g): this handler acts with the caller's
   // session cookie, which SameSite=Lax still sends from a same-site page.
   const crossOrigin = rejectCrossOriginRequest(request);
   if (crossOrigin) return crossOrigin;
   try {
     const creds = await getStalwartCredentials(request);
-    if (!creds) {
-      return NextResponse.json({ error: 'Not authenticated' }, { status: 401 });
-    }
+    if (!creds) return notAuthenticated();
 
-    const body = await request.json().catch(() => ({}));
+    const body = (await readJsonBody(request)) ?? {};
     // Each candidate is a PROPFIND against the user's server; the lists are
     // bounded so one request cannot fan out into hundreds of them.
     const accounts = (Array.isArray(body.accounts) ? body.accounts as DiscoveryAccountRequest[] : []).slice(0, MAX_ACCOUNTS);
@@ -92,15 +92,11 @@ export async function POST(request: NextRequest) {
       )).slice(0, MAX_CANDIDATES_PER_ACCOUNT);
 
       let url: string | null = null;
-      let resolvedAccount: string | null = null;
 
       for (const candidate of candidates) {
         try {
           url = await probeCalendarHome(creds.serverUrl, creds.authHeader, candidate, creds.trusted, loginClientAddress(request));
-          if (url) {
-            resolvedAccount = candidate;
-            break;
-          }
+          if (url) break;
         } catch (error) {
           logger.warn('CalDAV discovery probe failed', {
             accountKey: account.key,
@@ -110,7 +106,7 @@ export async function POST(request: NextRequest) {
         }
       }
 
-      discovered[account.key] = { url, resolvedAccount };
+      discovered[account.key] = { url };
     }
 
     return NextResponse.json({
@@ -118,7 +114,6 @@ export async function POST(request: NextRequest) {
       accounts: discovered,
     });
   } catch (error) {
-    logger.error('CalDAV discovery failed', { error: error instanceof Error ? error.message : 'Unknown' });
-    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
+    return internalServerError('CalDAV discovery failed', error);
   }
-}
+});

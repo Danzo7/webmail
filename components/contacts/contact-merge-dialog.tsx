@@ -6,16 +6,15 @@ import { Search } from "@/components/icons";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { genderText } from "@/lib/contacts/gender";
 import { formatAddressLines } from "@/lib/address-format";
 import { formatContactDate } from "@/lib/contact-dates";
-import { cn } from "@/lib/utils";
+import { cn } from "@/lib/cn";
 import type { ContactCard } from "@/lib/jmap/types";
 import { memberKeys, planMerge, type MergePlan } from "@/lib/contacts/merge";
+import { contactKeywordNames } from "@/lib/contacts/keywords";
 import { getContactDisplayName, getContactPrimaryEmail } from "@/stores/contact-store";
 import { useSettingsStore } from "@/stores/settings-store";
-
-/** Lines of one value, shown with whitespace-pre-line. */
-const NEWLINE = String.fromCharCode(10);
 
 interface ContactMergeDialogProps {
   /** Two or more cards: the dialog opens on what the merge keeps. */
@@ -128,7 +127,7 @@ export function ContactMergeDialog({ cards: initialCards, pickFor, candidates = 
     { label: t("group_email"), values: Object.values(r.emails ?? {}).map((e) => e.address) },
     { label: t("group_phone"), values: Object.values(r.phones ?? {}).map((p) => p.number) },
     // Laid out as the card shows it ("Hauptstraße 5" / "10115 Berlin"), not the parts in stored order.
-    { label: t("group_adr_any"), values: Object.values(r.addresses ?? {}).map((a) => formatAddressLines(a, locale).join(NEWLINE)).filter(Boolean), multiline: true },
+    { label: t("group_adr_any"), values: Object.values(r.addresses ?? {}).map((a) => formatAddressLines(a, locale).join("\n")).filter(Boolean), multiline: true },
     {
       label: t("group_org"),
       values: [
@@ -145,7 +144,7 @@ export function ContactMergeDialog({ cards: initialCards, pickFor, candidates = 
     {
       label: tc("detail.gender"),
       values: [
-        r.speakToAs?.grammaticalGender ? tc(`detail.gender_${r.speakToAs.grammaticalGender}`, { defaultValue: r.speakToAs.grammaticalGender }) : "",
+        r.speakToAs?.grammaticalGender ? genderText(r.speakToAs.grammaticalGender, tc) : "",
         ...Object.values(r.speakToAs?.pronouns ?? {}).map((p) => p.pronouns),
       ].filter(Boolean),
     },
@@ -159,7 +158,7 @@ export function ContactMergeDialog({ cards: initialCards, pickFor, candidates = 
     { label: tc("detail.crypto_keys"), values: Object.keys(r.cryptoKeys ?? {}).length > 0 ? [tm("merge_kept")] : [] },
     { label: tm("merge_photo"), values: Object.keys(r.media ?? {}).length > 0 ? [tm("merge_kept")] : [] },
     { label: t("t_notes"), values: Object.values(r.notes ?? {}).map((n) => n.note).filter(Boolean), multiline: true },
-    { label: t("t_categories"), values: Object.keys(r.keywords ?? {}).filter((k) => r.keywords?.[k]) },
+    { label: t("t_categories"), values: contactKeywordNames(r.keywords) },
     { label: t("groups"), values: groupNames },
   ].filter((row) => row.values.length > 0);
 

@@ -120,19 +120,16 @@ vi.mock('@/stores/toast-store', () => ({
 vi.mock('@/lib/email-sanitization', () => ({
   sanitizeSignatureHtml: (v: string) => v,
   sanitizeEmailHtml: (v: string) => v,
-  parseHtmlSafely: (html: string) => new DOMParser().parseFromString(html, 'text/html'),
 }));
 
 vi.mock('@/lib/reply-identity', () => ({
-  resolveReplyFrom: () => null,
-  findComposeIdentityId: () => null,
-  findReplyIdentityId: () => null,
-  findDraftIdentityId: () => null,
+  pickAutoFrom: () => ({ kind: 'default' }),
 }));
 vi.mock('@/lib/email-threading', () => ({
   computeReplyThreadingHeaders: () => ({ inReplyTo: [], references: [] }),
 }));
-vi.mock('@/lib/signature-utils', () => ({
+vi.mock('@/lib/signature-utils', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/signature-utils')>()),
   appendPlainTextSignature: (body: string) => body,
   getPlainTextSignature: () => '',
 }));
@@ -149,7 +146,8 @@ import { useAuthStore } from '@/stores/auth-store';
 import { useIdentityStore } from '@/stores/identity-store';
 import { useAccountStore } from '@/stores/account-store';
 import { contactHooks } from '@/lib/plugin-hooks';
-import { JMAPClient } from '@/lib/jmap/client';
+import { MailListSteps } from '@/lib/jmap/mail-lists';
+import type { ClientHost } from '@/lib/jmap/client-host';
 
 type JMAPMethodCall = [string, Record<string, unknown>, string];
 type JMAPResponse = { methodResponses: [string, Record<string, unknown>, string][] };
@@ -167,15 +165,26 @@ const card = (r: Suggestion): ContactCard => ({
   id: r.email, kind: 'individual', name: { full: r.name },
   emails: { e0: { address: r.email } }, addressBookIds: {},
 } as ContactCard);
-const input = (field: Field = 'to') => screen.getAllByRole('combobox')
-  .filter(e => e.tagName === 'INPUT')[['to', 'cc', 'bcc'].indexOf(field)] as HTMLInputElement;
+// Role queries walk the whole composer and work out every element's name and
+// visibility; these look only at the elements that can match.
+const input = (field: Field = 'to') =>
+  document.querySelectorAll<HTMLInputElement>('input[role="combobox"]')[['to', 'cc', 'bcc'].indexOf(field)];
+const options = () => Array.from(document.querySelectorAll<HTMLElement>('[role="listbox"] > [role="option"]'));
+const onlyOption = () => { expect(options()).toHaveLength(1); return options()[0]; };
+const listbox = () => { const el = document.querySelector('[role="listbox"]'); expect(el).not.toBeNull(); return el!; };
+/** The listbox's last button: "Search the server", or "Searching" while it runs. */
+const serverButton = (label: string) => {
+  const button = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="listbox"] > button:not([role])')).find((b) => b.textContent === label);
+  expect(button).toBeDefined();
+  return button!;
+};
 function type(value: string, field: Field = 'to') {
   act(() => input(field).focus());
   fireEvent.change(input(field), { target: { value } });
 }
 const advance = async (ms = 200) => { await act(async () => { await vi.advanceTimersByTimeAsync(ms); }); };
-const rows = () => screen.queryAllByRole('option').filter(e => e.tagName === 'BUTTON').map(e => e.textContent).join('|');
-const expectClosed = () => expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
+const rows = () => options().map(e => e.textContent).join('|');
+const expectClosed = () => expect(document.querySelector('[role="listbox"]')).toBeNull();
 function deferred<T>() {
   let resolve!: (value: T) => void;
   let reject!: (error: Error) => void;
@@ -204,8 +213,9 @@ function mockClient(id = 'A') {
     hasDelayedSend: () => false,
     getMaxDelayedSend: () => 0,
     getIdentities: vi.fn(async () => [{ id: 'id', name: `Sender ${id}`, email: `sender-${id}@example.test` }]),
+    // The real query, in the list steps, over this fake's request and account.
     searchSentRecipients: vi.fn((q: string, mailbox: string) =>
-      JMAPClient.prototype.searchSentRecipients.call(self as unknown as JMAPClient, q, mailbox)),
+      new MailListSteps({ transport: { request: self.request }, accountId: self.accountId } as unknown as ClientHost).searchSentRecipients(q, mailbox)),
   };
   clients.set(id, self as unknown as IJMAPClient);
   return { self, requests };
@@ -222,7 +232,7 @@ const serverResponse = (recipients: Suggestion[]): JMAPResponse => ({
     ['Email/get', { list: [{ to: recipients, cc: [suggestion('Unrelated')] }] }, '1'],
   ],
 } as JMAPResponse);
-const startServer = () => fireEvent.mouseDown(screen.getByRole('button', { name: 'autocomplete_search_server' }));
+const startServer = () => fireEvent.mouseDown(serverButton('autocomplete_search_server'));
 const seededData = { ...EMPTY_DATA, to: 'Seeded <seeded@example.test>' };
 
 beforeEach(() => {
@@ -282,7 +292,7 @@ describe('recipient suggestion request ownership', () => {
       if (action === 'clear') type('');
       else if (action === 'select' || action === 'Escape') {
         type('Bravo'); await advance(); await resolve(calls[1].gate, calls[1].initial);
-        if (action === 'select') fireEvent.mouseDown(screen.getByRole('option'));
+        if (action === 'select') fireEvent.mouseDown(onlyOption());
         else fireEvent.keyDown(input(), { key: 'Escape' });
       } else if (action === 'paste') {
         type(''); type('alpha@example.test'); await advance();
@@ -319,8 +329,8 @@ describe('recipient suggestion request ownership', () => {
   it('dismisses a server-only popup on Escape while an older plugin lookup is pending', async () => {
     enableSent(); const calls = pluginService(); render(<EmailComposer initialData={EMPTY_DATA} />);
     type('Alpha'); await advance(); type('NoMatch'); await advance();
-    await resolve(calls[1].gate, []); expect(screen.getByRole('listbox')).toBeInTheDocument();
-    expect(screen.queryAllByRole('option')).toHaveLength(0);
+    await resolve(calls[1].gate, []); listbox();
+    expect(options()).toHaveLength(0);
     fireEvent.keyDown(input(), { key: 'Escape' }); expectClosed();
     await resolve(calls[0].gate, calls[0].initial); expectClosed();
   });
@@ -329,7 +339,7 @@ describe('recipient suggestion request ownership', () => {
     const calls = pluginService(); render(<EmailComposer initialData={EMPTY_DATA} />);
     type('Alpha'); await advance(); type('Bravo', field); await advance();
     await resolve(calls[1].gate, calls[1].initial); await resolve(calls[0].gate, calls[0].initial);
-    expect(screen.getByRole('listbox')).toHaveAttribute('id', `autocomplete-${field}`);
+    expect(listbox()).toHaveAttribute('id', `autocomplete-${field}`);
     expect(rows()).toContain('Bravo'); expect(rows()).not.toContain('Alpha');
     fireEvent.keyDown(input(field), { key: 'Enter' });
     expect(screen.getByTitle('Bravo <bravo@example.test>')).toBeInTheDocument(); expectClosed();
@@ -358,10 +368,10 @@ describe('recipient suggestion request ownership', () => {
 
   it('retains previous rows during debounce without default-selecting another query', async () => {
     render(<EmailComposer initialData={EMPTY_DATA} />);
-    type('Alpha'); await advance(); expect(screen.getByRole('option')).toHaveAttribute('aria-selected', 'true');
-    type('Bravo'); expect(rows()).toContain('Alpha'); expect(screen.getByRole('option')).toHaveAttribute('aria-selected', 'false');
+    type('Alpha'); await advance(); expect(onlyOption()).toHaveAttribute('aria-selected', 'true');
+    type('Bravo'); expect(rows()).toContain('Alpha'); expect(onlyOption()).toHaveAttribute('aria-selected', 'false');
     await advance(); expect(rows()).toContain('Bravo'); expect(rows()).not.toContain('Alpha');
-    expect(screen.getByRole('option')).toHaveAttribute('aria-selected', 'true');
+    expect(onlyOption()).toHaveAttribute('aria-selected', 'true');
   });
 
   it('keeps real hook timeout fallback from an obsolete lookup out of current results', async () => {
@@ -376,7 +386,7 @@ describe('recipient suggestion request ownership', () => {
     const c = enableSent(); render(<EmailComposer initialData={seededData} />);
     type('Alpha'); await advance(); startServer();
     type('Bravo'); await advance();
-    const pending = screen.getByRole('button', { name: 'autocomplete_searching' }); expect(pending).toBeDisabled();
+    const pending = serverButton('autocomplete_searching'); expect(pending).toBeDisabled();
     fireEvent.mouseDown(pending); expect(c.requests).toHaveLength(1);
     await resolve(c.requests[0].gate, serverResponse([alpha]));
     expect(rows()).toContain('Bravo'); expect(rows()).not.toContain('Alpha');
@@ -397,7 +407,7 @@ describe('recipient suggestion request ownership', () => {
     const c = enableSent(); render(<EmailComposer initialData={EMPTY_DATA} />);
     type('Alpha'); await advance(); startServer(); type('Bravo', field); await advance();
     await resolve(c.requests[0].gate, serverResponse([alpha]));
-    expect(screen.getByRole('listbox')).toHaveAttribute('id', `autocomplete-${field}`);
+    expect(listbox()).toHaveAttribute('id', `autocomplete-${field}`);
     expect(rows()).toContain('Bravo'); expect(rows()).not.toContain('Alpha');
     startServer(); await resolve(c.requests[1].gate, serverResponse([suggestion('Bravo remote')])); expect(rows()).toContain('Bravo remote');
   });
@@ -406,7 +416,7 @@ describe('recipient suggestion request ownership', () => {
     const c = enableSent(); render(<EmailComposer initialData={seededData} />);
     type('Alpha'); await advance(); startServer();
     if (action === 'clear') type('');
-    else if (action === 'select') fireEvent.mouseDown(screen.getByRole('option'));
+    else if (action === 'select') fireEvent.mouseDown(onlyOption());
     else fireEvent.keyDown(input(), { key: 'Escape' });
     await resolve(c.requests[0].gate, serverResponse([alpha])); expectClosed();
     expect(screen.getByTitle('Seeded <seeded@example.test>')).toBeInTheDocument();
@@ -420,7 +430,7 @@ describe('recipient suggestion request ownership', () => {
     const view = render(composer('first')); type('Alpha'); await advance(); startServer(); view.unmount();
     render(composer('second')); type('Bravo'); await advance(); startServer();
     await resolve(c.requests[0].gate, serverResponse([alpha]));
-    expect(screen.getByRole('button', { name: 'autocomplete_searching' })).toBeDisabled();
+    expect(serverButton('autocomplete_searching')).toBeDisabled();
     expect(rows()).toContain('Bravo'); expect(rows()).not.toContain('Alpha');
     await resolve(c.requests[1].gate, serverResponse([suggestion('Bravo remote')])); expect(rows()).toContain('Bravo remote');
   });
@@ -434,11 +444,11 @@ describe('recipient suggestion request ownership', () => {
     if (obsolete) { type('Bravo'); await advance(); }
     // The real JMAP method and contact-store action absorb service failures.
     await act(async () => { c.requests[0].gate.reject(new Error('synthetic offline')); await Promise.resolve(); });
-    expect(screen.getByRole('button', { name: 'autocomplete_search_server' })).toBeEnabled();
+    expect(serverButton('autocomplete_search_server')).toBeEnabled();
     const current = obsolete ? bravo : alpha;
     expect(rows()).toContain(current.name); startServer(); expect(c.requests).toHaveLength(2);
     await resolve(c.requests[1].gate, serverResponse([current, current, suggestion(`${current.name} remote`)]));
-    expect(screen.getAllByRole('option')).toHaveLength(2); expect(rows()).toContain(`${current.name} remote`); expect(rows()).not.toContain('Unrelated');
+    expect(options()).toHaveLength(2); expect(rows()).toContain(`${current.name} remote`); expect(rows()).not.toContain('Unrelated');
     expect(error).toHaveBeenCalled(); error.mockRestore();
   });
 

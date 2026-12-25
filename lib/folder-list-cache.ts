@@ -1,4 +1,5 @@
 import type { Email } from '@/lib/jmap/types';
+import { setBounded } from '@/lib/bounded-map';
 
 /**
  * The last list seen in each folder, so opening a folder paints the rows it
@@ -22,6 +23,8 @@ export interface FolderList {
   sync?: { state: string; accountId: string; mailboxId: string } | null;
   /** Conversation sizes of the rows, which a folder switch clears. */
   threadEmailCounts?: Map<string, number>;
+  /** The account's drafts by conversation, for the rows' "Draft" (#1798). */
+  draftThreads?: Map<string, string>;
 }
 
 /** Folders remembered per tab; the oldest visited is dropped first. */
@@ -57,20 +60,15 @@ export function rememberedFolderList(key: string): FolderList | undefined {
 }
 
 export function rememberFolderList(key: string, list: FolderList, pageSize: number): void {
-  lists.delete(key);
-  lists.set(key, {
+  setBounded(lists, key, {
     // One page is what a folder opens on; load-more fetches the rest again.
     emails: list.emails.slice(0, pageSize),
     totalEmails: list.totalEmails,
     hasMoreEmails: list.hasMoreEmails || list.emails.length > pageSize,
     sync: list.sync ?? null,
     threadEmailCounts: list.threadEmailCounts,
-  });
-  while (lists.size > MAX_FOLDERS) {
-    const oldest = lists.keys().next().value;
-    if (oldest === undefined) break;
-    lists.delete(oldest);
-  }
+    draftThreads: list.draftThreads,
+  }, MAX_FOLDERS);
 }
 
 export function forgetFolderLists(): void {

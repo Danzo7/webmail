@@ -2,6 +2,8 @@
 // renders, extra keywords per tab, and the walker that turns those subtrees
 // into clickable sub-results. Kept free of React so it can be unit-tested.
 
+import { getByPath } from '@/lib/get-by-path';
+
 export type SettingsSearchTab =
   | 'account'
   | 'general'
@@ -52,8 +54,16 @@ export type SettingsSearchCondition =
   | 'desktopMac'
   /** In the desktop app where its own menu bar can be pinned (not macOS). */
   | 'desktopMenuBar'
+  /** Bulwark Lite. */
+  | 'lite'
   /** In a browser, not the desktop app. */
-  | 'browser';
+  | 'browser'
+  /** Messages can open in a window of their own (an installed app), outside the desktop app, which has its own switch. */
+  | 'messagePopouts'
+  /** The account has a calendar and the admin has not turned the calendar off. */
+  | 'calendar'
+  /** The mail server takes REQUIRETLS (delivery over secure connections only). */
+  | 'requireTls';
 
 export interface SettingsSearchEntry {
   /**
@@ -90,8 +100,9 @@ export const tabSearchEntries: Record<Tab, SettingsSearchEntry[]> = {
     { label: 'settings.account.email.label' },
     { label: 'settings.account.auth_method_label' },
     { label: 'settings.account.server.label', advanced: true },
-    { label: 'settings.account.sections.addresses', synonyms: 'uxs2_ident.search.addresses' },
-    { label: 'uxs2_ident.addresses.label' },
+    { label: 'uxs2_ident.addresses.title', synonyms: 'uxs2_ident.search.addresses' },
+    { label: 'uxs_vacation.signature_label', synonyms: 'uxs2_ident.search.signatures' },
+    { label: 'uxs2_ident.addresses.reply_to' },
     { label: 'settings.identities.sub_addressing.label' },
     { label: 'settings.email_behavior.sub_address_delimiter.label', advanced: true },
     { label: 'settings.account.accounts.title', when: 'multiAccount' },
@@ -110,6 +121,8 @@ export const tabSearchEntries: Record<Tab, SettingsSearchEntry[]> = {
     { label: 'protocol_handlers.mailto_label', when: 'browser' },
     { label: 'protocol_handlers.webcal_label', when: 'browser' },
     { label: 'protocol_handlers.protocol_open_mode_label', advanced: true, when: 'browser' },
+    { label: 'settings.start_app.title' },
+    { label: 'settings.start_app.label' },
     { label: 'tour.settings_section' },
     { label: 'tour.restart_title' },
     { label: 'tour.show_on_new_devices_title', advanced: true },
@@ -142,8 +155,8 @@ export const tabSearchEntries: Record<Tab, SettingsSearchEntry[]> = {
     { label: 'settings.notifications.email.sound' },
     { label: 'settings.appearance.favicon_unread_badge.label' },
     { label: 'account_unread.badge_all_accounts.label', when: 'multiAccount' },
-    { label: 'settings.notifications.calendar.title' },
-    { label: 'settings.notifications.calendar.enabled' },
+    { label: 'settings.notifications.calendar.title', when: 'calendar' },
+    { label: 'settings.notifications.calendar.enabled', when: 'calendar' },
     { label: 'settings.notifications.sound_selection.title' },
     { label: 'settings.notifications.sound_selection.choose' },
     { label: 'uxp2_settings.desktop_notifications.title', when: 'desktop' },
@@ -161,18 +174,18 @@ export const tabSearchEntries: Record<Tab, SettingsSearchEntry[]> = {
     { label: 'settings.appearance.sections.text' },
     { label: 'settings.appearance.list_density.label' },
     { label: 'settings.appearance.sections.layout' },
-    { label: 'settings.appearance.interface_layout.label' },
+    {
+      label: 'settings.appearance.interface_layout.label',
+      synonyms: [syn2('tabs'), 'settings.appearance.interface_layout.mountain_view', syn2('search_bar_top')],
+    },
     { label: 'settings.email_behavior.mail_layout.label', synonyms: syn2('reading_pane'), when: 'notMountainView' },
     { label: 'settings.appearance.toolbar_position.label' },
     { label: 'settings.appearance.toolbar_labels.label', when: 'notMountainView' },
     { label: 'settings.appearance.sections.sidebar' },
-    { label: 'settings.appearance.compose_placement.label', when: 'notMountainView' },
     { label: 'settings.appearance.colorful_sidebar_icons.label' },
     { label: 'settings.appearance.show_folder_total_count.label', when: 'notMountainView' },
     { label: 'print_styles.title' },
     { label: 'print_styles.style_label' },
-    { label: 'settings.appearance.sections.experimental', advanced: true },
-    { label: 'settings.appearance.pro_interface.label', advanced: true },
     { label: 'settings.appearance.sidebar_account_switcher.label' },
     { label: 'settings.appearance.show_rail_account_list.label', when: 'multiAccount' },
   ],
@@ -264,15 +277,21 @@ export const tabSearchEntries: Record<Tab, SettingsSearchEntry[]> = {
   ],
   reading: [
     { label: 'settings.email_behavior.mark_read.label' },
+    { label: 'settings.email_behavior.mark_read_on_reply.label' },
+    { label: 'settings.email_behavior.message_double_click.label', when: 'messagePopouts' },
     { label: 'settings.email_behavior.return_to_list_after_action.label' },
+    { label: 'settings.email_behavior.show_conversation.label' },
     { label: 'settings.reading_page.sections.display' },
     { label: 'settings.email_behavior.message_spacing.label' },
     { label: 'settings.reading_page.plain_text_font_link.label' },
     { label: 'settings.email_behavior.always_light_mode.label' },
+    { label: 'settings.email_behavior.always_collapse_quotes.label' },
+    { label: 'settings.email_behavior.stalwart_spam_score.label', when: 'lite' },
     { label: 'settings.reading_page.sections.attachments' },
     { label: 'settings.email_behavior.attachment_click_action.label' },
     { label: 'settings.email_behavior.attachment_image_previews.label' },
     { label: 'settings.email_behavior.hide_inline_image_attachments.label' },
+    { label: 'settings.email_behavior.attachment_actions.label' },
     { label: 'settings.downloads.title', advanced: true },
     { label: 'settings.downloads.email_template.label', advanced: true },
     { label: 'settings.downloads.attachment_template.label', advanced: true },
@@ -287,6 +306,8 @@ export const tabSearchEntries: Record<Tab, SettingsSearchEntry[]> = {
     { label: 'settings.email_behavior.plain_text_mode.label' },
     { label: 'settings.email_behavior.recipient_mentions.label' },
     { label: 'settings.email_behavior.mention_adds_recipient.label' },
+    { label: 'settings.email_behavior.shared_sent_recipients.label' },
+    { label: 'settings.email_behavior.collect_recipient_addresses.label' },
     { label: 'settings.email_behavior.rtl_editing.label', advanced: true },
     { label: 'proofreading.settings.title' },
     { label: 'proofreading.settings.enable' },
@@ -294,7 +315,9 @@ export const tabSearchEntries: Record<Tab, SettingsSearchEntry[]> = {
     { label: 'settings.composing_page.sections.replying' },
     { label: 'settings.email_behavior.reply_under_message.label', when: 'notMountainView' },
     { label: 'settings.email_behavior.quick_reply.label' },
+    { label: 'settings.email_behavior.reply_quote.label' },
     { label: 'compose_words.reply_from_received.label' },
+    { label: 'uxs2_ident.signatures.title' },
     { label: 'settings.email_behavior.signature_position.label' },
     { label: 'settings.email_behavior.signature_new_mail.label' },
     { label: 'settings.email_behavior.signature_reply_forward.label' },
@@ -304,9 +327,10 @@ export const tabSearchEntries: Record<Tab, SettingsSearchEntry[]> = {
     { label: 'settings.email_behavior.attachment_reminder.label' },
     { label: 'settings.email_behavior.empty_subject_warning.label' },
     { label: 'settings.email_behavior.placeholder_warning.label' },
+    { label: 'settings.email_behavior.archive_after_reply.label' },
+    { label: 'settings.email_behavior.require_tls.label', advanced: true, when: 'requireTls' },
     { label: 'settings.templates.title' },
     { label: 'settings.templates.export_import', advanced: true },
-    { label: 'uxs2_ident.signatures.title', synonyms: 'uxs2_ident.search.signatures' },
   ],
   vacation: [
     { label: 'uxs_vacation.from_label' },
@@ -325,6 +349,7 @@ export const tabSearchEntries: Record<Tab, SettingsSearchEntry[]> = {
   ],
   organize: [
     { label: 'settings.folders.folder_list' },
+    { label: 'settings.folders.hide_unsubscribed.label' },
     { label: 'settings.folders.standard_roles', advanced: true },
     { label: 'settings.folders.role_inbox', advanced: true },
     { label: 'settings.folders.role_drafts', advanced: true },
@@ -356,6 +381,7 @@ export const tabSearchEntries: Record<Tab, SettingsSearchEntry[]> = {
   calendar: [
     { label: 'calendar.settings.title' },
     { label: 'calendar.settings.default_view' },
+    { label: 'calendar.settings.default_event_length' },
     { label: 'calendar.settings.invitation_parsing' },
     { label: 'calendar.settings.show_time_in_month_view' },
     { label: 'calendar.settings.tinted_events' },
@@ -366,9 +392,11 @@ export const tabSearchEntries: Record<Tab, SettingsSearchEntry[]> = {
     { label: 'calendar.settings.hide_non_working_days' },
     { label: 'calendar.settings.calendar_free_scroll' },
     { label: 'calendar.settings.hover_preview' },
+    { label: 'calendar.settings.maps_provider' },
     { label: 'calendar.settings.show_birthday_calendar' },
     { label: 'calendar.settings.enable_tasks' },
     { label: 'calendar.management.title' },
+    { label: 'calendar.management.hide_unsubscribed.label' },
     { label: 'calendar.import.title' },
     { label: 'calendar.subscription.title' },
   ],
@@ -422,6 +450,7 @@ export const tabSearchEntries: Record<Tab, SettingsSearchEntry[]> = {
     { label: 'settings.email_behavior.trusted_senders.use_address_book_label' },
     { label: 'settings.composing_page.sections.receipts' },
     { label: 'settings.email_behavior.request_read_receipt.label' },
+    { label: 'settings.email_behavior.request_dsn.label', synonyms: syn('dsn') },
     { label: 'settings.email_behavior.read_receipt_response.label' },
     { label: 'settings.message_list.sections.senders' },
     { label: 'uxp2_settings.sender_favicons.label' },
@@ -483,11 +512,14 @@ export function settingsTabLabelKey(tab: SettingsSearchTab, desktop = false): st
 /** Pages listed in the nav only while "Show advanced settings" is on. Search and links still open them. */
 export const ADVANCED_ONLY_TABS: ReadonlySet<SettingsSearchTab> = new Set(['troubleshooting']);
 
+/** Settings shown only while the admin has the Archive action on (#1257). */
+export const ARCHIVE_ACTION_SEARCH_PATHS: ReadonlySet<string> = new Set([
+  'settings.email_behavior.archive_mode.label',
+  'settings.email_behavior.archive_after_reply.label',
+]);
+
 // Extra English keywords per tab so common search terms hit even when the
 // translation doesn't contain the literal word.
-/** Settings shown only while the admin has the Archive action on (#1257). */
-export const ARCHIVE_ACTION_SEARCH_PATHS: ReadonlySet<string> = new Set(['settings.email_behavior.archive_mode.label']);
-
 export const tabKeywords: Record<Tab, string> = {
   account: 'profile email user signin signout reorder rearrange drag dropdown switcher multi-account identities from address signature plus addressing unified mailbox shared group',
   general: 'language locale region timezone date time format mailto webcal links default app protocol handler tour onboarding',
@@ -640,16 +672,4 @@ export function matchesSubResult(result: SubResult, query: string): boolean {
     return matchesAllWords(`${result.label} ${result.keywords ?? ''}`, only);
   }
   return matchesAllWords(subResultText(result), query);
-}
-
-export function getByPath(obj: unknown, path: string): unknown {
-  let cur: unknown = obj;
-  for (const key of path.split('.')) {
-    if (cur && typeof cur === 'object' && key in (cur as Record<string, unknown>)) {
-      cur = (cur as Record<string, unknown>)[key];
-    } else {
-      return undefined;
-    }
-  }
-  return cur;
 }

@@ -23,6 +23,8 @@
  */
 
 import { isValidMetadataKey } from '@/lib/jmap/bulwark-metadata';
+import { sameJson } from '@/lib/same-json';
+import { isRecord } from '@/lib/is-record';
 
 export const SHARD_COUNT = 8;
 const SHARD_PREFIX = 'settings.shard.';
@@ -36,13 +38,13 @@ const VALUE_PREFIX = 'settings.value.';
  * webmail has it too.
  */
 export const METADATA_SETTING_NAMES: readonly string[] = [
-  'dateFormat', 'timeFormat', 'includeGroupInUnified', 'externalContentPolicy', 'trustedSendersAddressBook',
+  'dateFormat', 'dateLocale', 'timeFormat', 'includeGroupInUnified', 'externalContentPolicy', 'trustedSendersAddressBook',
   'senderFavicons', 'hideInlineImageAttachments', 'groupContactsByLetter', 'sortContactsByLastName',
   'showContactsDirectory', 'theme', 'fontSize', 'density', 'showToolbarLabels', 'emailAlwaysLightMode', 'appFont',
   'colorBlindPalette', 'autoSelectReplyIdentity', 'replyIdentityMatch', 'attachmentReminderEnabled',
   'attachmentReminderKeywords', 'plainTextMode', 'sendConfirmation', 'confirmDelete', 'confirmArchive',
   'sendDelaySeconds', 'signaturePosition', 'signatureSeparatorEnabled', 'signatureNewMailEnabled',
-  'signatureReplyForwardEnabled', 'requestReadReceiptDefault', 'emptySubjectWarningEnabled',
+  'signatureReplyForwardEnabled', 'requestReadReceiptDefault', 'requestDsnDefault', 'emptySubjectWarningEnabled',
   'placeholderWarningEnabled', 'subAddressDelimiter', 'markAsReadDelay', 'deleteAction', 'permanentlyDeleteJunk',
   'showPreview', 'showVerificationCodes', 'showAttachmentChips', 'emailsPerPage', 'disableThreading',
   'showAvatarsInJunk', 'showFolderTotalCount', 'compactSharedMailboxes', 'clearSearchOnFolderChange',
@@ -51,9 +53,10 @@ export const METADATA_SETTING_NAMES: readonly string[] = [
   'postExportAction', 'swipeLeftAction', 'swipeRightAction', 'archiveMode', 'firstDayOfWeek', 'showTimeInMonthView',
   'showWeekNumbers', 'calendarMonthTimedEvents', 'calendarFreeScroll', 'calendarHoverPreview', 'timeZone',
   'showBirthdayCalendar', 'enableCalendarTasks', 'showTasksOnCalendar', 'showTasksApp', 'calendarInvitationParsingEnabled',
-  'sidebarApps', 'keepAppsLoaded', 'expandedFilterView', 'emailDownloadTemplate', 'attachmentDownloadTemplate',
+  'sidebarApps', 'keepAppsLoaded', 'emailDownloadTemplate', 'attachmentDownloadTemplate',
   'filenameSpaceReplacement', 'filenameLowercase', 'filenameStripDiacritics', 'birthdayCalendarColor',
   'toastDuration', 'quickReplyEnabled', 'calendarTintedEvents', 'recipientMentionsEnabled', 'mentionAddsRecipientTo',
+  'sharedSentRecipientSuggestions', 'collectRecipientAddresses', 'readingWidth', 'doNotDisturb',
 ];
 
 /**
@@ -105,9 +108,6 @@ export interface RemoteSettings {
   shards: Set<number>;
 }
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value);
-
 function readSetting(raw: unknown): RemoteSetting | null {
   if (!isRecord(raw)) return null;
   const at = raw.at;
@@ -140,22 +140,6 @@ export function readRemoteSettings(entries: Record<string, unknown> | null | und
     }
   }
   return { settings, shards };
-}
-
-/** Whether two JSON values are the same, whatever order their members come in. */
-export function sameJson(a: unknown, b: unknown): boolean {
-  if (a === b) return true;
-  if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) return false;
-  if (Array.isArray(a) !== Array.isArray(b)) return false;
-  if (Array.isArray(a)) {
-    const other = b as unknown[];
-    return a.length === other.length && a.every((item, i) => sameJson(item, other[i]));
-  }
-  const left = a as Record<string, unknown>;
-  const right = b as Record<string, unknown>;
-  const keys = Object.keys(left).filter((key) => left[key] !== undefined);
-  if (keys.length !== Object.keys(right).filter((key) => right[key] !== undefined).length) return false;
-  return keys.every((key) => sameJson(left[key], right[key]));
 }
 
 /** A setting as this browser holds it. */

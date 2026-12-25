@@ -1,7 +1,8 @@
 import { NextResponse } from 'next/server';
 import { getThemeCSS, getThemeRegistry, getThemeSkin } from './plugin-registry';
 import { logger } from '@/lib/logger';
-import { storeUnavailableResponse } from './store-unavailable-response';
+import { storedDataUnavailableResponse } from '@/lib/stored-data-errors';
+import { EXTENSION_ID_RE } from '@/lib/admin/extension-id';
 
 /**
  * Serve an enabled theme's CSS or skin. Clients put the theme's content hash
@@ -10,7 +11,7 @@ import { storeUnavailableResponse } from './store-unavailable-response';
  */
 export async function serveThemeAsset(id: string, kind: 'css' | 'skin'): Promise<NextResponse> {
   try {
-    if (!/^[a-z0-9][a-z0-9-]*[a-z0-9]$/.test(id)) {
+    if (!EXTENSION_ID_RE.test(id)) {
       return NextResponse.json({ error: 'Invalid theme ID' }, { status: 400 });
     }
     const registry = await getThemeRegistry();
@@ -34,7 +35,7 @@ export async function serveThemeAsset(id: string, kind: 'css' | 'skin'): Promise
       },
     });
   } catch (error) {
-    const unavailable = storeUnavailableResponse(error);
+    const unavailable = storedDataUnavailableResponse(error);
     if (unavailable) return unavailable;
     logger.error('Theme asset serve error', { kind, error: error instanceof Error ? error.message : 'Unknown error' });
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });

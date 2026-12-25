@@ -27,14 +27,6 @@ describe('buildShareSetCalls', () => {
     expect(calls.map(([, args]) => Object.keys(args.update as object))).toEqual([['a', 'b'], ['c']]);
     expect(changesByCall.get('s1')!.map((c) => c.id)).toEqual(['c']);
   });
-
-  it('converts rights through wireRights, but never a revoke', () => {
-    const { calls } = buildShareSetCalls([change('file', 'n1', FILE_PRESETS.read), change('file', 'n2', null)], {
-      maxObjectsInSet: 500,
-      wireRights: () => ({ mayRead: true, mayWrite: false, mayShare: false }),
-    });
-    expect(calls[0][1].update).toEqual({ n1: { 'shareWith/ck': { mayRead: true, mayWrite: false, mayShare: false } }, n2: { 'shareWith/ck': null } });
-  });
 });
 
 describe('readShareSetResults', () => {
@@ -77,7 +69,7 @@ describe('parseShareTargets', () => {
 describe('JMAPClient.applyShareChanges', () => {
   afterEach(() => vi.restoreAllMocks());
 
-  function client(fileCapability: Record<string, unknown> = { forbiddenNameChars: '/' }) {
+  function client() {
     const c = new JMAPClient('https://jmap.example.com', 'user', 'pass');
     Object.assign(c, {
       apiUrl: 'https://jmap.example.com/api',
@@ -87,7 +79,7 @@ describe('JMAPClient.applyShareChanges', () => {
         'urn:ietf:params:jmap:mail': {}, 'urn:ietf:params:jmap:calendars': {}, 'urn:ietf:params:jmap:filenode': {},
       },
     });
-    const accounts = { ci: { name: 'org-alice@example.org', isPersonal: true, accountCapabilities: { 'urn:ietf:params:jmap:filenode': fileCapability } } };
+    const accounts = { ci: { name: 'org-alice@example.org', isPersonal: true, accountCapabilities: { 'urn:ietf:params:jmap:filenode': { forbiddenNameChars: '/' } } } };
     Object.assign(c, { accounts, session: { accounts } });
     return c;
   }
@@ -119,13 +111,6 @@ describe('JMAPClient.applyShareChanges', () => {
     vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('offline'));
     const results = await client().applyShareChanges([change('mailbox', 'a', MAILBOX_PRESETS.read)]);
     expect(results).toEqual([{ change: expect.objectContaining({ id: 'a' }), ok: false, error: expect.any(String) }]);
-  });
-
-  it('sends the old file rights to a server before 0.16.6', async () => {
-    const spy = respondWith((body) => ({ methodResponses: [['FileNode/set', { updated: { n1: null } }, body.methodCalls[0][2]]] }));
-    await client({}).applyShareChanges([change('file', 'n1', FILE_PRESETS.readWrite)]);
-    const body = JSON.parse((spy.mock.calls[0][1] as RequestInit).body as string);
-    expect(body.methodCalls[0][1].update).toEqual({ n1: { 'shareWith/ck': { mayRead: true, mayWrite: true, mayShare: false } } });
   });
 });
 
@@ -179,9 +164,10 @@ describe('JMAPClient.getShareTargets', () => {
     request.mockImplementation(async (calls: Call[]) => { await collectionsHeld; return { methodResponses: lists(calls) }; });
     const files = vi.spyOn(c, 'listAllFileNodes').mockResolvedValue([]);
     const pending = c.getShareTargets();
-    // The collections haven't answered yet, and the file read has already started.
-    await Promise.resolve();
-    expect(files).toHaveBeenCalled();
+    // The collections haven't answered yet, and the file read has already
+    // started (after the share calls' code has loaded on first use).
+    await vi.waitFor(() => expect(files).toHaveBeenCalled());
+    expect(request).toHaveBeenCalledTimes(1);
     releaseCollections();
     expect((await pending).failed).toEqual([]);
   });

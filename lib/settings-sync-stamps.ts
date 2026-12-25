@@ -29,6 +29,8 @@ const UNSTAMPED_BLOB_KEYS = new Set<string>([
   'templatesInMetadata',
   'icalSubscriptions',
   'deletedSubscriptionIds',
+  // Stamped per entry inside (lib/plugin-sync.ts).
+  'pluginSync',
 ]);
 
 export function isStampedBlobKey(key: string): boolean {
@@ -36,8 +38,6 @@ export function isStampedBlobKey(key: string): boolean {
 }
 
 type Blob = Record<string, unknown>;
-
-const hasOwn = (obj: object, key: string) => Object.prototype.hasOwnProperty.call(obj, key);
 
 /** Only finite, positive numbers: anything else reads as "no stamp". */
 export function readStamps(raw: unknown): Record<string, number> {
@@ -62,7 +62,7 @@ function stringList(raw: unknown): string[] {
  */
 export function mergeStoredSettingStamps(stored: Blob | null, incoming: Blob): Blob {
   if (!stored) return incoming;
-  const pushedStamps = hasOwn(incoming, SETTINGS_STAMPS_FIELD) ? readStamps(incoming[SETTINGS_STAMPS_FIELD]) : null;
+  const pushedStamps = Object.hasOwn(incoming, SETTINGS_STAMPS_FIELD) ? readStamps(incoming[SETTINGS_STAMPS_FIELD]) : null;
   const storedStamps = readStamps(stored[SETTINGS_STAMPS_FIELD]);
   const out: Blob = { ...incoming };
   const stamps: Record<string, number> = {};
@@ -75,7 +75,7 @@ export function mergeStoredSettingStamps(stored: Blob | null, incoming: Blob): B
       continue;
     }
     const pushedAt = pushedStamps[key] ?? 0;
-    if (storedAt > pushedAt && hasOwn(stored, key)) {
+    if (storedAt > pushedAt && Object.hasOwn(stored, key)) {
       out[key] = stored[key];
       stamps[key] = storedAt;
       keptStored.add(key);

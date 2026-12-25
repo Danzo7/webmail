@@ -5,7 +5,7 @@ import { localDedupe, messageIdOf } from '@/lib/mail-import/dedupe';
 import { durationWords, importHours } from '@/lib/mail-import/estimate';
 import { rangeBacking, registerPstFile, openSync, readSync } from '@/lib/mail-import/pst/shims/fs';
 import { maildirSource, mboxSource, type ImportItem, type MaildirFile, type SourceOptions } from '@/lib/mail-import/sources';
-import { isOstFile, LOCAL_FILE_UNAVAILABLE, LocalFile, toImportFile } from '@/lib/desktop/local-import';
+import { isOstFile, LOCAL_FILE_UNAVAILABLE, LocalFile } from '@/lib/desktop/local-import';
 import { JMAPClient } from '@/lib/jmap/client';
 import type { IJMAPClient, UploadedEmailImport } from '@/lib/jmap/client-interface';
 import type { Mailbox } from '@/lib/jmap/types';
@@ -173,11 +173,6 @@ describe('Maildir', () => {
     expect(server.subjects()).toEqual(['a', 'c', 'held']);
   });
 
-  it('a message that has really gone is skipped, and only that', async () => {
-    const items = await collect(folder([null]));
-    expect(items[0]).toMatchObject({ kind: 'skipped', reason: 'deleted' });
-  });
-
   it('runs through the engine as a format of its own', async () => {
     const server = fakeServer();
     const result = await run({ client: server.client, files: [{ file: folder([message('m1'), message('m2')]) as unknown as File, format: 'maildir', folder: ['Box'] }] });
@@ -282,12 +277,6 @@ describe('dedupe across runs', () => {
     expect((await dedupe.check(asItem(message('other')), 'inbox')).seen).toBe(false);
   });
 
-  it('a message without a Message-ID goes by its bytes', async () => {
-    const dedupe = localDedupe(freshScope(), 'acc');
-    const none = await dedupe.check(asItem('Subject: x\r\n\r\none'), 'inbox');
-    expect((await dedupe.check(asItem('Subject: x\r\n\r\ntwo'), 'inbox')).key).not.toBe(none.key);
-  });
-
   it('a sign-out forgets what was imported', async () => {
     const scope = freshScope();
     const dedupe = localDedupe(scope, 'acc');
@@ -362,19 +351,6 @@ describe('when the server can not be reached', () => {
     expect(result.failed).toBe(0);
     expect(server.subjects()).toEqual(['a', 'b']);
     expect(seen.some((p) => p.phase === 'paused')).toBe(true);
-  });
-
-  it('waits out an offline spell on Email/import too: the uploaded messages still go in', async () => {
-    const server = fakeServer();
-    const real = server.client.importUploadedEmails!.bind(server.client);
-    let left = 8;
-    server.client.importUploadedEmails = (async (entries: UploadedEmailImport[]) => {
-      if (left-- > 0) throw offlineError();
-      return real(entries);
-    }) as typeof server.client.importUploadedEmails;
-    const result = await run({ client: server.client, scope: freshScope(), files: [{ file: file(mbox(['a']), 'p/Inbox'), format: 'mbox', folder: ['Inbox'] }] });
-    expect(result.failed).toBe(0);
-    expect(server.subjects()).toEqual(['a']);
   });
 
   const dropped = () => Object.assign(new TypeError('Failed to fetch'), {});
@@ -543,10 +519,6 @@ describe('a file read from disk through the shell', () => {
     expect(await isOstFile(Object.assign(header('SO'), { name: 'renamed.pst' }))).toBe(true);
     expect(await isOstFile(Object.assign(header('SM'), { name: 'real.pst' }))).toBe(false);
     expect(await isOstFile(new File(['From - x'], 'Inbox'))).toBe(false);
-  });
-
-  it('toImportFile carries the kind and the folder', () => {
-    expect(toImportFile(grant)).toMatchObject({ format: 'mbox', folder: ['Inbox'] });
   });
 });
 

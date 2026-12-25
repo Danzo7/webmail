@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { JMAPClient } from '@/lib/jmap/client';
+import { SessionConnection } from '@/lib/jmap/core/session';
 import { MAX_METADATA_ENTRY_BYTES, MetadataPatchError, MetadataTooLargeError, metadataValueBytes } from '@/lib/jmap/bulwark-metadata';
 import { emitPushStateChange } from '@/lib/push-events';
 import {
@@ -109,7 +110,7 @@ describe('loading', () => {
     await vi.waitFor(() => expect(entry().status).toBe('ready'));
   });
 
-  it('sends no metadata request where the server advertises none (0.16)', async () => {
+  it('sends no metadata request where the server advertises none', async () => {
     const client = member(server, { advertised: false });
     await loadSharedTags(KEY, 'team', client);
     expect(entry().status).toBe('unsupported');
@@ -287,6 +288,26 @@ describe('saving', () => {
 });
 
 // Through the real JMAP client and recorded Stalwart v1.0.0 answers.
+describe('two saves at the same time', () => {
+  it('both stay listed, the one that waited and the new one', async () => {
+    const client = member(server);
+    await loadSharedTags(KEY, 'team', client);
+    server.failWrites = true;
+    await saveSharedTags(KEY, 'team', client, [{ id: 'first', value: { label: 'First', color: 'blue' } }]).catch(() => {});
+    server.failWrites = false;
+    // Back on the page: the first is sent again, and the answer takes its time.
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    client.patchBulwarkMetadata.mockImplementationOnce(async (_id, _key, patches) => { await held; return server.patch(patches); });
+    const again = loadSharedTags(KEY, 'team', client, { force: true });
+    await vi.waitFor(() => expect(client.patchBulwarkMetadata).toHaveBeenCalledTimes(2));
+    const second = saveSharedTags(KEY, 'team', client, [{ id: 'second', value: { label: 'Second', color: 'green' } }]);
+    release();
+    await Promise.all([again, second]);
+    expect(entry().tags.map((tag) => tag.id).sort()).toEqual(['first', 'second', 'urgent']);
+  });
+});
+
 describe('with the JMAP client', () => {
   const METADATA_CAP = {
     'urn:ietf:params:jmap:metadata': {
@@ -357,7 +378,14 @@ describe('with the JMAP client', () => {
       if (body.methodCalls[0][0] === 'Mailbox/query') throw new TypeError('Failed to fetch');
       return answers(body, {});
     });
-    await loadSharedTags(KEY, 'team', client);
+    // The client tries a dropped request once more after a pause.
+    const retryDelay = SessionConnection.NETWORK_RETRY_DELAY_MS;
+    SessionConnection.NETWORK_RETRY_DELAY_MS = 0;
+    try {
+      await loadSharedTags(KEY, 'team', client);
+    } finally {
+      SessionConnection.NETWORK_RETRY_DELAY_MS = retryDelay;
+    }
     expect(entry().status).toBe('unavailable');
   });
 });

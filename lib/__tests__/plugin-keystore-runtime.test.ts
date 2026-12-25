@@ -3,21 +3,13 @@
  * must not give up after the RPC's usual 30 seconds, and errors have to reach the
  * plugin as the bare code.
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import React from 'react';
-import { cleanup, render, waitFor } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { waitFor } from '@testing-library/react';
+import { framedByHost, hostWindow, mountRuntime, post } from './helpers/plugin-frame';
 
 vi.mock('@/stores/toast-store', () => ({
   toast: { success: vi.fn(), error: vi.fn(), info: vi.fn(), warning: vi.fn() },
 }));
-
-const HOST_ORIGIN = window.location.origin;
-
-function post(source: unknown, data: unknown): void {
-  const ev = new MessageEvent('message', { data, origin: HOST_ORIGIN });
-  Object.defineProperty(ev, 'source', { value: source });
-  window.dispatchEvent(ev);
-}
 
 interface KeystoreFacade {
   list(options?: { quiet?: boolean }): Promise<unknown>;
@@ -27,22 +19,12 @@ interface KeystoreFacade {
 }
 
 describe('api.keystore in the sandbox', () => {
-  let hostWindow: { postMessage: ReturnType<typeof vi.fn> };
-  const realParent = Object.getOwnPropertyDescriptor(window, 'parent');
   const g = globalThis as { __pluginApi?: { keystore: KeystoreFacade; host: { features: Record<string, boolean> } } };
 
-  beforeEach(() => {
-    vi.resetModules();
-    hostWindow = { postMessage: vi.fn() };
-    Object.defineProperty(window, 'parent', { configurable: true, get: () => hostWindow as unknown as Window });
-    vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
-  });
+  framedByHost();
   afterEach(() => {
     vi.useRealTimers();
-    cleanup();
-    vi.unstubAllGlobals();
     delete g.__pluginApi;
-    if (realParent) Object.defineProperty(window, 'parent', realParent);
   });
 
   const requests = () =>
@@ -50,9 +32,8 @@ describe('api.keystore in the sandbox', () => {
 
   async function boot(features: Record<string, boolean>): Promise<void> {
     const bundle = 'module.exports = { activate: function (api) { globalThis.__pluginApi = api; } };';
-    const { SandboxRuntime } = await import('@/lib/plugin-sandbox/runtime');
-    render(React.createElement(SandboxRuntime));
-    post(hostWindow, {
+    await mountRuntime();
+    post({
       type: 'init',
       payload: {
         mode: 'background', pluginId: 'smime', tier: 'privileged', locale: 'en',
@@ -63,13 +44,6 @@ describe('api.keystore in the sandbox', () => {
     });
     await waitFor(() => expect(g.__pluginApi).toBeDefined());
   }
-
-  it('the flag reaches the plugin, and is not there when the host does not send it', async () => {
-    await boot({ keystore: true });
-    expect(g.__pluginApi!.host.features.keystore).toBe(true);
-    post(hostWindow, { type: 'host-change', features: { externalSenderLabel: false, externalRecipientWarning: false, noThirdPartyTraffic: false } });
-    expect(g.__pluginApi!.host.features.keystore).toBeFalsy();
-  }, 30_000);
 
   it('a list has the ordinary RPC timeout: it never waits on a card', async () => {
     await boot({ keystore: true });
@@ -110,11 +84,11 @@ describe('api.keystore in the sandbox', () => {
     expect(requests().at(-1)!.args).toEqual(['the-id', new Uint8Array(4), { scheme: 'rsa-pkcs1' }, { quiet: true }]);
     void api.agree('the-id', new Uint8Array(4), { quiet: true }).catch(() => {});
     expect(requests().at(-1)!.args).toEqual(['the-id', new Uint8Array(4), { quiet: true }]);
-    post(hostWindow, { type: 'api-response', id: sent.id, ok: false, error: 'keystore:cancelled' });
+    post({ type: 'api-response', id: sent.id, ok: false, error: 'keystore:cancelled' });
     await expect(signing).rejects.toThrow(/^keystore:cancelled$/);
 
     const decrypting = api.decrypt('the-id', new Uint8Array(256), { scheme: 'rsa-pkcs1' });
-    post(hostWindow, { type: 'api-response', id: requests().at(-1)!.id, ok: true, result: new Uint8Array([1, 2]) });
+    post({ type: 'api-response', id: requests().at(-1)!.id, ok: true, result: new Uint8Array([1, 2]) });
     await expect(decrypting).resolves.toEqual(new Uint8Array([1, 2]));
   }, 30_000);
 });

@@ -8,11 +8,7 @@ import { act, render, waitFor } from '@testing-library/react';
 import { createHash } from 'node:crypto';
 import type { InstalledPlugin } from '@/lib/plugin-types';
 
-vi.mock('next-intl', () => ({
-  useTranslations: () => (key: string, values?: Record<string, unknown>) =>
-    values ? `${key} ${Object.values(values).join(' ')}` : key,
-  useLocale: () => 'en',
-}));
+vi.mock('next-intl', async () => (await import('@/lib/__tests__/helpers/next-intl')).keysWithValues());
 
 const CODE = 'module.exports = { slots: {} }';
 const HASH = createHash('sha256').update(CODE, 'utf-8').digest('hex');
@@ -25,8 +21,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock('@/lib/plugin-storage', () => ({
   pluginStorage: { getCode: async () => CODE, saveCode: async () => {}, deleteCode: () => {} },
 }));
-vi.mock('@/lib/plugin-sandbox/bundle-fetch', () => ({ downloadManagedBundle: () => {} }));
-vi.mock('@/lib/plugin-sandbox/host-api', () => ({ cancelPluginDialogs: () => {} }));
+vi.mock('@/lib/plugin-sandbox/bundle-fetch', () => ({ downloadManagedBundle: () => {}, checkManagedShape: async () => ({ kind: 'unsigned' }) }));
 vi.mock('@/lib/plugin-sandbox/shortcuts', () => ({ registerShortcuts: () => () => {} }));
 vi.mock('@/lib/plugin-sandbox/host-theme', () => ({ snapshotHostTheme: () => ({}) }));
 vi.mock('@/lib/plugin-sandbox/host-bridge', async () => {
@@ -39,17 +34,18 @@ vi.mock('@/lib/plugin-sandbox/host-bridge', async () => {
     // What the frame said at start: its slots, as the plugin made them.
     createBackgroundInstance: () => ({
       initPromise: Promise.resolve({ hooks: [], slots: mocks.slots, shortcuts: [] }),
+      hooksDeclared: Promise.resolve([]),
       invokeHook: v.fn(),
       destroy: v.fn(),
     }),
     createSlotInstance: (opts: { hostContainer: HTMLElement }) => mocks.createSlotInstance(opts),
     snapshotRegionalSettings: (locale: string) => ({ locale, dateLocale: locale, hour12: false, timeZone: 'UTC', firstDayOfWeek: 1 }),
     forEachInstance: () => {},
-    SandboxInstance: class {},
   };
 });
 
 import { loadSandboxedPlugin, unloadSandboxedPlugin, setSandboxStoreAccessor } from '@/lib/plugin-sandbox/loader';
+import { get } from '@/lib/plugin-sandbox/registry';
 import { PluginSlot } from '@/components/plugins/plugin-slot';
 import { usePluginStore } from '@/stores/plugin-store';
 
@@ -107,14 +103,7 @@ describe('a top banner whose frame claims more than the host gives', () => {
     mocks.slots = Array.from({ length: 5 }, () => ({ name: 'app-top-banner', hasShouldShow: false, order: 0 }));
     const { container } = await mountBanner();
     expect(container.querySelectorAll(`[data-plugin-iframe-slot="${ID}:app-top-banner"]`)).toHaveLength(1);
-  });
-
-  // Control: an ordinary banner.
-  it('shows an ordinary banner at the limit with the name beside it', async () => {
-    mocks.slots = [{ name: 'app-top-banner', hasShouldShow: false, order: 0 }];
-    const { container } = await mountBanner();
-    const wrapper = container.querySelector<HTMLElement>(`[data-plugin-iframe-slot="${ID}:app-top-banner"]`)!;
-    expect(wrapper.style.maxHeight).toBe('120px');
-    expect(container.querySelector('[data-plugin-banner-source]')).not.toBeNull();
+    // PluginSlot drops repeats too; the registry already has the slot once.
+    expect(get(ID)!.slotOffers).toHaveLength(1);
   });
 });

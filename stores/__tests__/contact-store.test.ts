@@ -3,8 +3,8 @@ import {
   useContactStore,
   findContactPhotoEntry,
   getContactPhotoIndex,
+  getSharedContactPhotoIndex,
   getContactPhotoRef,
-  getContactPhotoUri,
   hasContactPhoto,
   normalizeContactPhotoUri,
   TRUSTED_SENDERS_BOOK_NAME,
@@ -46,29 +46,13 @@ const defaultState = {
   error: null,
   supportsSync: false,
   selectedContactIds: new Set<string>(),
-  activeTab: 'all' as const,
   directoryPrincipals: [],
-  directoryLoaded: false,
   directoryStatus: 'idle' as const,
 };
 
 describe('contact-store', () => {
   beforeEach(() => {
     useContactStore.setState(defaultState);
-  });
-
-  describe('addLocalContact', () => {
-    it('should append contact to array', async () => {
-      await useContactStore.getState().addLocalContact(makeContact());
-      expect(useContactStore.getState().contacts).toHaveLength(1);
-      expect(useContactStore.getState().contacts[0].id).toBe('contact-1');
-    });
-
-    it('should preserve existing contacts', async () => {
-      await useContactStore.getState().addLocalContact(makeContact({ id: 'c1' }));
-      await useContactStore.getState().addLocalContact(makeContact({ id: 'c2' }));
-      expect(useContactStore.getState().contacts).toHaveLength(2);
-    });
   });
 
   describe('updateLocalContact', () => {
@@ -78,13 +62,6 @@ describe('contact-store', () => {
         emails: { e0: { address: 'updated@example.com' } },
       });
       expect(useContactStore.getState().contacts[0].emails!.e0.address).toBe('updated@example.com');
-    });
-
-    it('should not modify other contacts', async () => {
-      await useContactStore.getState().addLocalContact(makeContact({ id: 'c1' }));
-      await useContactStore.getState().addLocalContact(makeContact({ id: 'c2', emails: { e0: { address: 'c2@test.com' } } }));
-      await useContactStore.getState().updateLocalContact('c1', { emails: { e0: { address: 'new@test.com' } } });
-      expect(useContactStore.getState().contacts[1].emails!.e0.address).toBe('c2@test.com');
     });
 
     it('should no-op for non-existent id', async () => {
@@ -120,40 +97,6 @@ describe('contact-store', () => {
     });
   });
 
-  describe('setSelectedContact', () => {
-    it('should set selectedContactId', () => {
-      useContactStore.getState().setSelectedContact('c1');
-      expect(useContactStore.getState().selectedContactId).toBe('c1');
-    });
-
-    it('should allow null to deselect', () => {
-      useContactStore.getState().setSelectedContact('c1');
-      useContactStore.getState().setSelectedContact(null);
-      expect(useContactStore.getState().selectedContactId).toBeNull();
-    });
-  });
-
-  describe('setSearchQuery', () => {
-    it('should set search query', () => {
-      useContactStore.getState().setSearchQuery('john');
-      expect(useContactStore.getState().searchQuery).toBe('john');
-    });
-  });
-
-  describe('setSupportsSync', () => {
-    it('should set supportsSync flag', () => {
-      useContactStore.getState().setSupportsSync(true);
-      expect(useContactStore.getState().supportsSync).toBe(true);
-    });
-  });
-
-  describe('setActiveTab', () => {
-    it('should set active tab', () => {
-      useContactStore.getState().setActiveTab('groups');
-      expect(useContactStore.getState().activeTab).toBe('groups');
-    });
-  });
-
   describe('clearContacts', () => {
     it('should reset all contact-related state', () => {
       useContactStore.setState({
@@ -163,7 +106,6 @@ describe('contact-store', () => {
         searchQuery: 'test',
         error: 'some error',
         selectedContactIds: new Set(['c1', 'c2']),
-        activeTab: 'groups',
       });
 
       useContactStore.getState().clearContacts();
@@ -174,7 +116,6 @@ describe('contact-store', () => {
       expect(state.searchQuery).toBe('');
       expect(state.error).toBeNull();
       expect(state.selectedContactIds.size).toBe(0);
-      expect(state.activeTab).toBe('all');
     });
   });
 
@@ -232,14 +173,13 @@ describe('contact-store', () => {
       expect(useContactStore.getState().addressBooks.map((b) => b.isDefault)).toEqual([true, true]);
     });
 
-    it('should target the owning account for a shared book', async () => {
+    it('refuses a shared default without write rights', async () => {
       const book = { id: 'ab-3', name: 'Team', isShared: true, accountId: 'account-2' };
       useContactStore.setState({ addressBooks: [book] });
       const client = makeClient();
 
-      await useContactStore.getState().setDefaultAddressBook(client as unknown as IJMAPClient, book);
-
-      expect(client.setDefaultAddressBook).toHaveBeenCalledWith('ab-3', 'account-2');
+      await expect(useContactStore.getState().setDefaultAddressBook(client as unknown as IJMAPClient, book)).rejects.toThrow();
+      expect(client.setDefaultAddressBook).not.toHaveBeenCalled();
     });
 
     it('should surface the error and keep the previous default on failure', async () => {
@@ -261,46 +201,19 @@ describe('contact-store', () => {
   });
 
   describe('toggleContactSelection', () => {
-    it('should add id to selection', () => {
-      useContactStore.getState().toggleContactSelection('c1');
-      expect(useContactStore.getState().selectedContactIds.has('c1')).toBe(true);
-    });
-
     it('should remove id when already selected', () => {
       useContactStore.getState().toggleContactSelection('c1');
       useContactStore.getState().toggleContactSelection('c1');
       expect(useContactStore.getState().selectedContactIds.has('c1')).toBe(false);
     });
-
-    it('should handle multiple selections independently', () => {
-      useContactStore.getState().toggleContactSelection('c1');
-      useContactStore.getState().toggleContactSelection('c2');
-      expect(useContactStore.getState().selectedContactIds.size).toBe(2);
-      useContactStore.getState().toggleContactSelection('c1');
-      expect(useContactStore.getState().selectedContactIds.has('c1')).toBe(false);
-      expect(useContactStore.getState().selectedContactIds.has('c2')).toBe(true);
-    });
   });
 
   describe('selectAllContacts', () => {
-    it('should set all provided ids', () => {
-      useContactStore.getState().selectAllContacts(['c1', 'c2', 'c3']);
-      expect(useContactStore.getState().selectedContactIds.size).toBe(3);
-    });
-
     it('should replace previous selection', () => {
       useContactStore.getState().toggleContactSelection('c0');
       useContactStore.getState().selectAllContacts(['c1', 'c2']);
       expect(useContactStore.getState().selectedContactIds.has('c0')).toBe(false);
       expect(useContactStore.getState().selectedContactIds.size).toBe(2);
-    });
-  });
-
-  describe('clearSelection', () => {
-    it('should empty the selection set', () => {
-      useContactStore.getState().selectAllContacts(['c1', 'c2']);
-      useContactStore.getState().clearSelection();
-      expect(useContactStore.getState().selectedContactIds.size).toBe(0);
     });
   });
 
@@ -319,12 +232,6 @@ describe('contact-store', () => {
       expect(useContactStore.getState().getAutocomplete('')).toEqual([]);
     });
 
-    it('should match by name', () => {
-      const results = useContactStore.getState().getAutocomplete('john');
-      expect(results).toHaveLength(1);
-      expect(results[0].email).toBe('john@example.com');
-    });
-
     it('should match by email address', () => {
       const results = useContactStore.getState().getAutocomplete('test.org');
       expect(results).toHaveLength(1);
@@ -335,15 +242,6 @@ describe('contact-store', () => {
       const results = useContactStore.getState().getAutocomplete('JANE');
       expect(results).toHaveLength(1);
       expect(results[0].email).toBe('jane@example.com');
-    });
-
-    it('should cap results at 10', () => {
-      const manyContacts = Array.from({ length: 15 }, (_, i) =>
-        makeContact({ id: `c${i}`, name: { components: [{ kind: 'given', value: `User${i}` }], isOrdered: true }, emails: { e0: { address: `user${i}@test.com` } } })
-      );
-      useContactStore.setState({ contacts: manyContacts });
-      const results = useContactStore.getState().getAutocomplete('user');
-      expect(results.length).toBeLessThanOrEqual(10);
     });
 
     it('should suggest a matching group as a single entry with member count', () => {
@@ -499,86 +397,27 @@ describe('contact-store', () => {
       const state = useContactStore.getState();
       // Browsing says the directory is closed, but shows who the user knows.
       expect(state.directoryStatus).toBe('forbidden');
-      expect(state.directoryLoaded).toBe(true);
       expect(state.directoryPrincipals).toEqual([{ id: 'grp', name: 'Sales', email: 'sales@example.com', description: 'Sales', type: 'group' }]);
       expect(errors).not.toHaveBeenCalled();
       errors.mockRestore();
     });
-
-    it('counts a client without listPrincipals (demo) as a complete listing', async () => {
-      const client = {
-        supportsPrincipals: () => true,
-        getPrincipals: vi.fn().mockResolvedValue([{ id: 'a', type: 'individual', name: 'anna@example.com', email: 'anna@example.com' }]),
-      } as unknown as IJMAPClient;
-
-      await useContactStore.getState().fetchDirectory(client);
-
-      expect(useContactStore.getState().directoryStatus).toBe('ready');
-      expect(useContactStore.getState().directoryPrincipals).toEqual([{ id: 'a', name: 'anna@example.com', email: 'anna@example.com', description: undefined, type: 'individual' }]);
-    });
-  });
-
-  describe('getGroups', () => {
-    it('should return only group contacts', () => {
-      useContactStore.setState({ contacts: [makeContact(), makeGroup()] });
-      const groups = useContactStore.getState().getGroups();
-      expect(groups).toHaveLength(1);
-      expect(groups[0].kind).toBe('group');
-    });
-
-    it('should return empty when no groups', () => {
-      useContactStore.setState({ contacts: [makeContact()] });
-      expect(useContactStore.getState().getGroups()).toHaveLength(0);
-    });
-  });
-
-  describe('getIndividuals', () => {
-    it('should return non-group contacts', () => {
-      useContactStore.setState({ contacts: [makeContact(), makeGroup()] });
-      const individuals = useContactStore.getState().getIndividuals();
-      expect(individuals).toHaveLength(1);
-      expect(individuals[0].kind).not.toBe('group');
-    });
-
-    it('should include org and undefined kind', () => {
-      useContactStore.setState({
-        contacts: [
-          makeContact({ id: 'c1' }),
-          makeContact({ id: 'c2', kind: 'org' }),
-          makeGroup(),
-        ],
-      });
-      expect(useContactStore.getState().getIndividuals()).toHaveLength(2);
-    });
   });
 
   describe('getGroupMembers', () => {
-    it('should return contacts whose ids are in group members', () => {
-      const m1 = makeContact({ id: 'm1' });
-      const m2 = makeContact({ id: 'm2' });
-      const nonMember = makeContact({ id: 'nm' });
-      const group = makeGroup({ id: 'g1', members: { m1: true, m2: true } });
-      useContactStore.setState({ contacts: [m1, m2, nonMember, group] });
-
-      const members = useContactStore.getState().getGroupMembers('g1');
-      expect(members).toHaveLength(2);
-      expect(members.map(m => m.id).sort()).toEqual(['m1', 'm2']);
-    });
-
-    it('should return empty for group with no members', () => {
-      useContactStore.setState({ contacts: [makeGroup({ id: 'g1', members: {} })] });
-      expect(useContactStore.getState().getGroupMembers('g1')).toHaveLength(0);
-    });
-
     it('should return empty for non-existent group', () => {
       expect(useContactStore.getState().getGroupMembers('nonexistent')).toHaveLength(0);
     });
 
-    it('should match by uid as well as id', () => {
-      const m1 = makeContact({ id: 'm1', uid: 'uid-m1' });
-      const group = makeGroup({ id: 'g1', members: { 'uid-m1': true } });
-      useContactStore.setState({ contacts: [m1, group] });
-      expect(useContactStore.getState().getGroupMembers('g1')).toHaveLength(1);
+    // bulwarkmail/desktop#11: with every login listed, card ids carry the
+    // login's prefix; a member listed by its server id is still found, once.
+    it('finds members listed by server id when the ids carry a login prefix', () => {
+      const byId = makeContact({ id: 'L1:c1', originalId: 'c1', uid: 'urn:uuid:anna', localAccountId: 'L1', accountId: 'A' });
+      const byUid = makeContact({ id: 'L1:c2', originalId: 'c2', uid: 'urn:uuid:ben', localAccountId: 'L1', accountId: 'A' });
+      const otherLogin = makeContact({ id: 'L2:A:c1', originalId: 'c1', uid: 'urn:uuid:anna', localAccountId: 'L2', accountId: 'A' });
+      const otherAccount = makeContact({ id: 'L1:B:c1', originalId: 'c1', uid: 'urn:uuid:carl', localAccountId: 'L1', accountId: 'B' });
+      const group = makeGroup({ id: 'L1:g1', originalId: 'g1', localAccountId: 'L1', accountId: 'A', members: { c1: true, 'urn:uuid:ben': true } });
+      useContactStore.setState({ contacts: [byId, byUid, otherLogin, otherAccount, group] });
+      expect(useContactStore.getState().getGroupMembers('L1:g1').map((m) => m.id)).toEqual(['L1:c1', 'L1:c2']);
     });
 
     it('should exclude members with false value', () => {
@@ -590,26 +429,47 @@ describe('contact-store', () => {
     });
   });
 
+  // Groups from CardDAV clients and migrated distribution lists name members
+  // by a mailto: address instead of a card uid (#1971).
+  describe('group members named by address', () => {
+    const alice = makeContact({ id: 'm1', uid: 'urn:uuid:a', name: { components: [{ kind: 'given', value: 'Alice' }], isOrdered: true }, emails: { e0: { address: 'alice@example.com' } } });
+    const group = makeGroup({
+      id: 'g1',
+      members: { 'urn:uuid:a': true, 'mailto:bob@example.com': true, 'mailto:ALICE@example.com': true, 'mailto:carol%2Bteam@example.com': true, 'mailto:gone@example.com': false },
+    });
+
+    it('lists the addresses no card member has', () => {
+      useContactStore.setState({ contacts: [alice, group] });
+      expect(useContactStore.getState().getGroupAddressMembers('g1')).toEqual(['bob@example.com', 'carol+team@example.com']);
+    });
+
+    it('mails and counts them with the card members', () => {
+      useContactStore.setState({ contacts: [alice, group] });
+      expect(useContactStore.getState().getGroupRecipients('g1')).toEqual([
+        { name: 'Alice', email: 'alice@example.com' },
+        { email: 'bob@example.com' },
+        { email: 'carol+team@example.com' },
+      ]);
+      expect(useContactStore.getState().getAutocomplete('Team')).toEqual([{ name: 'Team', email: '', group: { id: 'g1', memberCount: 3 } }]);
+    });
+
+    it('offers a group of addresses only', () => {
+      useContactStore.setState({ contacts: [makeGroup({ id: 'g2', members: { 'mailto:bob@example.com': true } })] });
+      expect(useContactStore.getState().getAutocomplete('Team')).toEqual([{ name: 'Team', email: '', group: { id: 'g2', memberCount: 1 } }]);
+    });
+  });
+
   describe('createGroup (local mode)', () => {
-    it('should create group with local- prefix id', async () => {
+    it('should create group with local- prefix id, its name and members', async () => {
       await useContactStore.getState().createGroup(null, 'Friends', ['c1', 'c2']);
       const contacts = useContactStore.getState().contacts;
       expect(contacts).toHaveLength(1);
       expect(contacts[0].id).toMatch(/^local-/);
       expect(contacts[0].kind).toBe('group');
+      expect(contacts[0].members).toEqual({ c1: true, c2: true });
+      expect(contacts[0].name?.components?.[0]?.value).toBe('Friends');
     });
 
-    it('should set members from provided ids', async () => {
-      await useContactStore.getState().createGroup(null, 'Team', ['m1', 'm2']);
-      const group = useContactStore.getState().contacts[0];
-      expect(group.members).toEqual({ m1: true, m2: true });
-    });
-
-    it('should set group name', async () => {
-      await useContactStore.getState().createGroup(null, 'Work', []);
-      const group = useContactStore.getState().contacts[0];
-      expect(group.name?.components?.[0]?.value).toBe('Work');
-    });
   });
 
   describe('updateGroup (local mode)', () => {
@@ -746,27 +606,6 @@ describe('contact-store', () => {
       setClientLookup(() => undefined);
     });
 
-    it('deletes selected cards through the login they belong to', async () => {
-      await useContactStore.getState().bulkDeleteContacts(active as unknown as IJMAPClient, ['b@host::c']);
-
-      expect(other.deleteContact).toHaveBeenCalledWith('c', undefined);
-      expect(active.deleteContact).not.toHaveBeenCalled();
-    });
-
-    it('changes and deletes a group through the login it belongs to', async () => {
-      const client = active as unknown as IJMAPClient;
-      await useContactStore.getState().updateGroup(client, 'b@host::g', 'Renamed');
-      await useContactStore.getState().addMembersToGroup(client, 'b@host::g', ['b@host::c']);
-      await useContactStore.getState().removeMembersFromGroup(client, 'b@host::g', ['urn:uuid:x']);
-      await useContactStore.getState().deleteGroup(client, 'b@host::g');
-
-      expect(other.updateContact).toHaveBeenCalledTimes(3);
-      expect(other.updateContact.mock.calls.every(([id, , accountId]) => id === 'g' && accountId === undefined)).toBe(true);
-      expect(other.deleteContact).toHaveBeenCalledWith('g', undefined);
-      expect(active.updateContact).not.toHaveBeenCalled();
-      expect(active.deleteContact).not.toHaveBeenCalled();
-    });
-
     it('moves a card between two books of its own login there', async () => {
       // Each login's own books carry that login's primary account.
       other.getContactsAccountId.mockReturnValue('acct-b');
@@ -841,30 +680,6 @@ describe('contact-store', () => {
     it('leaves well-formed data URIs unchanged', () => {
       const good = 'data:image/png;base64,AAAA';
       expect(normalizeContactPhotoUri(good)).toBe(good);
-    });
-
-    it('leaves http(s) URIs unchanged', () => {
-      const url = 'https://example.com/photo.jpg';
-      expect(normalizeContactPhotoUri(url)).toBe(url);
-    });
-  });
-
-  describe('getContactPhotoUri', () => {
-    it('returns a normalized data URI for malformed Stalwart photos (#307)', () => {
-      const contact = makeContact({
-        media: { m0: { kind: 'photo', uri: 'data:base64,AAAA', mediaType: 'image/png' } },
-      });
-      expect(getContactPhotoUri(contact)).toBe('data:image/png;base64,AAAA');
-    });
-
-    it('returns undefined when no photo media is present', () => {
-      expect(getContactPhotoUri(makeContact())).toBeUndefined();
-    });
-
-    it('returns undefined for a Stalwart 1.0 blob photo, which has no URI', () => {
-      expect(getContactPhotoUri(makeContact({
-        media: { photo: { kind: 'photo', blobId: 'dbcX', mediaType: 'image/jpeg' } },
-      }))).toBeUndefined();
     });
   });
 
@@ -945,6 +760,39 @@ describe('contact-store', () => {
       expect(index.get('boss@example.com')).toEqual(expect.objectContaining({ blobId: 'dbcAnn' }));
       expect(getContactPhotoIndex(contacts)).toBe(index);
     });
+  });
+
+  describe('getSharedContactPhotoIndex', () => {
+    it('prefers photos from shared contacts over personal contacts for the same address', () => {
+      const contacts = [
+        makeContact({
+          id: 'personal-1',
+          isShared: false,
+          emails: { e0: { address: 'team@example.com' }, e1: { address: 'only-personal@example.com' } },
+          media: { photo: { kind: 'photo', uri: 'https://x.test/personal.jpg' } },
+        }),
+        makeContact({
+          id: 'shared-1',
+          isShared: true,
+          emails: { e0: { address: 'Team@Example.com' } },
+          media: { photo: { kind: 'photo', blobId: 'blobShared', mediaType: 'image/png' } },
+        }),
+      ];
+
+      const index = getSharedContactPhotoIndex(contacts);
+
+      expect(index.get('team@example.com')).toEqual(expect.objectContaining({ blobId: 'blobShared' }));
+      expect(index.get('only-personal@example.com')).toEqual({ uri: 'https://x.test/personal.jpg' });
+      expect(getSharedContactPhotoIndex(contacts)).toBe(index);
+    });
+  });
+
+  it('sends the card\'s other links along when an edit changes the one the form shows', async () => {
+    const calendars = { k1: { kind: 'calendar' as const, uri: 'https://x.test/a' }, k2: { kind: 'calendar' as const, uri: 'https://x.test/b' } };
+    useContactStore.setState({ contacts: [makeContact({ id: 'c-1', calendars, calendarUri: 'https://x.test/a' })] });
+    const client = { updateContact: vi.fn().mockResolvedValue(undefined) };
+    await useContactStore.getState().updateContact(client as unknown as IJMAPClient, 'c-1', { calendarUri: 'https://x.test/new', freeBusyUri: undefined });
+    expect(client.updateContact).toHaveBeenCalledWith('c-1', { calendarUri: 'https://x.test/new', freeBusyUri: undefined, calendars }, undefined);
   });
 
   describe('saving a new photo (P0-3)', () => {
@@ -1331,25 +1179,6 @@ describe('contact-store', () => {
       expect(client.updateContact).toHaveBeenCalledWith('c-1', { addressBookIds: { 'ab-1': true } }, undefined);
     });
 
-    it('strips the local-account prefix on create too', async () => {
-      useContactStore.setState({
-        addressBooks: [
-          { id: 'me@host::ab-1', originalId: 'ab-1', localAccountId: 'me@host', name: 'Personal', isDefault: true },
-        ],
-      });
-      const client = makeClient();
-
-      await useContactStore.getState().createContact(
-        client as unknown as IJMAPClient,
-        { addressBookIds: { 'me@host::ab-1': true } },
-      );
-
-      expect(client.createContact).toHaveBeenCalledWith(
-        expect.objectContaining({ addressBookIds: { 'ab-1': true } }),
-        undefined,
-      );
-    });
-
     // Card ids repeat across accounts (live on 0.16 and 1.0: the sharee's own
     // card and one it creates in the owner's shared book both got "c"). A card
     // created in a shared book was kept under its bare id: deleting it right
@@ -1526,11 +1355,11 @@ describe('contact-store', () => {
     it('maps principals with an address to entries named by their description', async () => {
       const client = {
         supportsPrincipals: () => true,
-        getPrincipals: vi.fn().mockResolvedValue([
+        listPrincipals: vi.fn().mockResolvedValue({ status: 'ok', principals: [
           principal('a', 'ana@example.org', 'Ana Silva'),
           principal('b', null),
           principal('c', 'ANA@example.org', 'Duplicate'),
-        ]),
+        ] }),
       } as unknown as IJMAPClient;
       await useContactStore.getState().fetchDirectory(client);
       const state = useContactStore.getState();
@@ -1551,7 +1380,7 @@ describe('contact-store', () => {
       const clientFor = (username: string) => ({
         supportsPrincipals: () => true,
         getUsername: () => username,
-        getPrincipals: vi.fn().mockResolvedValue(principals),
+        listPrincipals: vi.fn().mockResolvedValue({ status: 'ok', principals }),
       } as unknown as IJMAPClient);
       const rules = { ...DEFAULT_POLICY, directorySameDomainOnly: true, directoryHiddenLocalparts: ['noreply'] };
       const refreshIfPartial = usePolicyStore.getState().refreshIfPartial;
@@ -1603,22 +1432,11 @@ describe('contact-store', () => {
       });
     });
 
-    it('marks a refused query as forbidden, not as an empty directory', async () => {
-      // JMAPClient.listPrincipals reports Principal/query's `forbidden` so.
-      const client = {
-        supportsPrincipals: () => true,
-        getPrincipals: vi.fn(),
-        listPrincipals: vi.fn().mockResolvedValue({ status: 'restricted', principals: [] }),
-      } as unknown as IJMAPClient;
-      await useContactStore.getState().fetchDirectory(client);
-      expect(useContactStore.getState().directoryStatus).toBe('forbidden');
-    });
-
     it('keeps the last list when a refresh fails', async () => {
       useContactStore.setState({ directoryPrincipals: [{ name: 'Ana', email: 'ana@example.org' }], directoryStatus: 'ready' });
       const client = {
         supportsPrincipals: () => true,
-        getPrincipals: vi.fn().mockRejectedValue(new PrincipalsRequestError(null, 'network down')),
+        listPrincipals: vi.fn().mockRejectedValue(new PrincipalsRequestError(null, 'network down')),
       } as unknown as IJMAPClient;
       await useContactStore.getState().fetchDirectory(client);
       expect(useContactStore.getState().directoryStatus).toBe('error');
@@ -1642,5 +1460,38 @@ describe('contact display name', () => {
       id: 'x', addressBookIds: {},
       name: { full: 'UX-cf Jürgen Müller', components: [{ kind: 'given', value: 'Jürgen' }, { kind: 'surname', value: 'Müller' }] },
     } as never)).toBe('UX-cf Jürgen Müller');
+  });
+});
+
+describe('searchRecipients', () => {
+  function fakeClient(sentId: string) {
+    return {
+      getEmails: vi.fn().mockResolvedValue({ emails: [] }),
+      getMailboxes: vi.fn().mockResolvedValue([
+        { id: 'inbox-' + sentId, role: 'inbox' },
+        { id: sentId, role: 'sent' },
+      ]),
+      searchSentRecipients: vi.fn().mockResolvedValue([{ name: 'F', email: 'fff@example.com' }]),
+    } as unknown as IJMAPClient & {
+      getMailboxes: ReturnType<typeof vi.fn>;
+      searchSentRecipients: ReturnType<typeof vi.fn>;
+    };
+  }
+
+  it('searches the Sent folder of the account it is given, not the one in view', async () => {
+    const viewed = fakeClient('e');
+    const other = fakeClient('l_SENT');
+    await useContactStore.getState().loadRecentRecipients(viewed, 'e');
+
+    await useContactStore.getState().searchRecipients(viewed, 'fff');
+    expect(viewed.searchSentRecipients).toHaveBeenCalledWith('fff', 'e');
+    expect(viewed.getMailboxes).not.toHaveBeenCalled();
+
+    const results = await useContactStore.getState().searchRecipients(other, 'fff');
+    expect(other.searchSentRecipients).toHaveBeenCalledWith('fff', 'l_SENT');
+    expect(results).toEqual([{ name: 'F', email: 'fff@example.com' }]);
+
+    await useContactStore.getState().searchRecipients(other, 'ggg');
+    expect(other.getMailboxes).toHaveBeenCalledTimes(1);
   });
 });

@@ -3,19 +3,18 @@ import { createJSONStorage, persist } from 'zustand/middleware';
 import { mainWindowStorage } from '@/lib/popout/window-role';
 import { IS_DESKTOP_BUILD } from '@/lib/desktop/flag';
 import { forgetDesktopServer } from '@/lib/desktop/bridge';
-import { generateAccountId, generateAvatarColor, getMaxAccounts } from '@/lib/account-utils';
+import { generateAccountId, getMaxAccounts, pickAccountColor, reassignClashingAccountColors } from '@/lib/account-utils';
 import { authHooks } from '@/lib/plugin-hooks';
 import { clearEvicted, dropEvictedOwner, isEvicted, mailServerKey, markEvicted, rememberEvictedOwner } from '@/lib/offline/state';
+import { createListeners } from '@/lib/listeners';
+import { waitUntil } from '@/lib/wait-until';
 
 export type AccountRemovalReason = 'explicit' | 'evicted' | 'wiped';
 
-const removalListeners = new Set<(accountId: string, reason: AccountRemovalReason) => void>();
+const removalListeners = createListeners<[accountId: string, reason: AccountRemovalReason]>();
 
-/** Told before an account leaves the registry, and why. */
-export function onAccountRemoved(listener: (accountId: string, reason: AccountRemovalReason) => void): () => void {
-  removalListeners.add(listener);
-  return () => removalListeners.delete(listener);
-}
+/** Told when an account's session is evicted or its entry leaves the registry. */
+export const onAccountRemoved = removalListeners.subscribe;
 
 function sameServerOrigin(a: string, b: string): boolean {
   try {
@@ -101,6 +100,8 @@ interface AccountState {
    * offline data goes with it; 'evicted' when the app dropped it by itself.
    */
   removeAccount: (accountId: string, reason?: AccountRemovalReason) => void;
+  /** End a remembered session without forgetting its sign-in target. */
+  requireSignIn: (accountId: string) => void;
   setActiveAccount: (accountId: string) => void;
   setDefaultAccount: (accountId: string) => void;
   getDefaultAccount: () => AccountEntry | null;
@@ -158,7 +159,9 @@ export const useAccountStore = create<AccountState>()(
         }
 
         const cookieSlot = state.getNextCookieSlot();
-        const avatarColor = generateAvatarColor(entry.email || entry.username);
+        // A hue none of the other accounts has, so the dots in the unified
+        // mailbox tell them apart (#1968).
+        const avatarColor = pickAccountColor(state.accounts.map((a) => a.avatarColor));
         const isDefault = state.accounts.length === 0; // first account is default
 
         const account: AccountEntry = {
@@ -180,6 +183,25 @@ export const useAccountStore = create<AccountState>()(
         return id;
       },
 
+      requireSignIn: (accountId) => {
+        const account = get().getAccountById(accountId);
+        if (!account) return;
+        // An admin's impersonation ran on an app password that has ended:
+        // nobody here can sign in to it again.
+        if ((!account.rememberMe && !account.awaitingSignIn) || account.impersonated) {
+          get().removeAccount(accountId, 'evicted');
+          return;
+        }
+        if (!isEvicted(accountId)) markEvicted(accountId);
+        if (IS_DESKTOP_BUILD && isEvicted(accountId)) rememberEvictedOwner(accountId, account);
+        removalListeners.notify(accountId, 'evicted');
+        get().updateAccount(accountId, {
+          awaitingSignIn: true, isConnected: false, hasError: false, errorMessage: undefined,
+          providerSession: false,
+        });
+        if (get().activeAccountId === accountId) set({ activeAccountId: null });
+      },
+
       removeAccount: (accountId, reason = 'explicit') => {
         if (!get().accounts.some((a) => a.id === accountId)) return;
         const leaving = get().accounts.find((a) => a.id === accountId);
@@ -187,7 +209,7 @@ export const useAccountStore = create<AccountState>()(
           markEvicted(accountId);
           if (IS_DESKTOP_BUILD && leaving && isEvicted(accountId)) rememberEvictedOwner(accountId, leaving);
         }
-        for (const listener of [...removalListeners]) listener(accountId, reason);
+        removalListeners.notify(accountId, reason);
         set((s) => {
           const remaining = s.accounts.filter((a) => a.id !== accountId);
           const wasDefault = s.defaultAccountId === accountId;
@@ -246,6 +268,10 @@ export const useAccountStore = create<AccountState>()(
       },
 
       updateAccount: (accountId, updates) => {
+        // Nothing new: keep the list as it is. Everything keyed on it (the Pro
+        // interface's calendars) reloaded on each 30s connection check (#2004).
+        const current = get().accounts.find((a) => a.id === accountId);
+        if (!current || (Object.keys(updates) as (keyof AccountEntry)[]).every((key) => Object.is(current[key], updates[key]))) return;
         set((s) => ({
           accounts: s.accounts.map((a) =>
             a.id === accountId ? { ...a, ...updates } : a
@@ -299,6 +325,17 @@ export const useAccountStore = create<AccountState>()(
         activeAccountId: state.activeAccountId,
         defaultAccountId: state.defaultAccountId,
       }),
+      // 1: accounts were coloured by a hash of the address, so two could land
+      // on the same or a nearby hue, and some got red. Those get a new
+      // colour once (#1968).
+      version: 1,
+      migrate: (persisted, version) => {
+        const state = persisted as { accounts?: AccountEntry[] } | null;
+        if (version < 1 && state && Array.isArray(state.accounts)) {
+          return { ...state, accounts: reassignClashingAccountColors(state.accounts) };
+        }
+        return state;
+      },
       // `isConnected` / `hasError` describe a *live* JMAP client, which never
       // survives a reload - yet the whole entry is persisted, so a fresh tab
       // rehydrated them as still-connected. Consumers then treated an account
@@ -332,26 +369,12 @@ export const useAccountStore = create<AccountState>()(
  * when the link is read. Treating "not yet" as "unavailable" sent the user to
  * the wrong mailbox with an error; this waits for the login instead.
  */
-export function waitForConnectedAccount(accountId: string, timeoutMs = 20_000): Promise<boolean> {
-  const settled = (account: AccountEntry | undefined): boolean | null => {
-    if (!account) return false;
-    if (account.isConnected) return true;
-    if (account.hasError) return false;
-    return null;
+export async function waitForConnectedAccount(accountId: string, timeoutMs = 20_000): Promise<boolean> {
+  const login = () => useAccountStore.getState().accounts.find((a) => a.id === accountId);
+  const settled = () => {
+    const account = login();
+    return !account || account.isConnected || account.hasError;
   };
-  const now = settled(useAccountStore.getState().accounts.find((a) => a.id === accountId));
-  if (now !== null) return Promise.resolve(now);
-
-  return new Promise((resolve) => {
-    const finish = (value: boolean) => {
-      clearTimeout(timer);
-      unsubscribe();
-      resolve(value);
-    };
-    const timer = setTimeout(() => finish(false), timeoutMs);
-    const unsubscribe = useAccountStore.subscribe((state) => {
-      const result = settled(state.accounts.find((a) => a.id === accountId));
-      if (result !== null) finish(result);
-    });
-  });
+  await waitUntil(useAccountStore.subscribe, settled, timeoutMs);
+  return login()?.isConnected === true;
 }

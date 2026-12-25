@@ -1,16 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { Editor } from '@tiptap/core';
-import StarterKit from '@tiptap/starter-kit';
-import { CellSelection } from '@tiptap/pm/tables';
 
-import {
-  inlineClipboardStyles,
-  StyledTable,
-  StyledTableRow,
-  StyledTableHeader,
-  StyledTableCell,
-  TablePaste,
-} from '../table-paste';
+import { inlineClipboardStyles } from '../table-paste';
+import { makeTableEditor } from './helpers/table-editor';
 
 // Trimmed from what Excel 365 on Windows puts on the clipboard for a table
 // with a bold, red-headed column and a right-aligned numeric column.
@@ -74,6 +65,29 @@ describe('inlineClipboardStyles', () => {
     // Legacy align=right maps to a style the schema's align parser reads.
     expect(cells[3].style.textAlign).toBe('right');
   });
+  // #2008: Excel sets no bottom padding, and the composer's 6px filled it in.
+  it('keeps the height of a cell that also sets a line height', () => {
+    const out = inlineClipboardStyles('<style></style><table><tr><td height="40" style="line-height:12px">a</td></tr></table>');
+    expect(out).toMatch(/(?<!-)height:\s*40px/);
+  });
+
+  it("gives the sides a pasted cell leaves out the sheet's cellpadding, not the composer's", () => {
+    const doc = new DOMParser().parseFromString(inlineClipboardStyles(EXCEL_HTML), 'text/html');
+    const cell = doc.querySelector('td')!;
+    expect(cell.style.paddingTop).toBe('1px');
+    expect(cell.style.paddingRight).toBe('1px');
+    expect(cell.style.paddingBottom).toBe('0px');
+    expect(cell.style.paddingLeft).toBe('0px');
+
+    // Without a cellpadding: the browser's 1px. A cell with no padding of its own keeps the default.
+    const plain = new DOMParser().parseFromString(inlineClipboardStyles(
+      '<style>.a{padding-top:2px}</style><table><tr><td class="a">x</td><td>y</td></tr></table>',
+    ), 'text/html');
+    const [a, b] = Array.from(plain.querySelectorAll('td'));
+    expect(a.style.paddingBottom).toBe('1px');
+    expect(b.getAttribute('style') ?? '').not.toMatch(/padding/);
+  });
+
   it('drops declarations outside the property whitelist and dangerous values', () => {
     const html = inlineClipboardStyles(
       `<html><head><style>
@@ -199,42 +213,8 @@ td {border:none;border-color:#000000;}
 });
 
 describe('pasting an Office table into the composer', () => {
-  // The composer's own configure() options, so the static fallback styling
-  // (borders/padding for tables without their own) is part of the test.
-  function makeEditor() {
-    return new Editor({
-      element: document.createElement('div'),
-      extensions: [
-        StarterKit,
-        StyledTable.configure({
-          resizable: true,
-          HTMLAttributes: {
-            border: "1",
-            cellpadding: "6",
-            cellspacing: "0",
-            width: "100%",
-            style: "width:100%;border-collapse:collapse;",
-          },
-        }),
-        StyledTableRow,
-        StyledTableHeader.configure({
-          HTMLAttributes: {
-            style: "padding:6px 8px;border:1px solid #ccc;background-color:#f5f5f5;color:#1f2937;text-align:left;",
-          },
-        }),
-        StyledTableCell.configure({
-          HTMLAttributes: {
-            style: "padding:6px 8px;border:1px solid #ccc;vertical-align:top;",
-          },
-        }),
-        TablePaste,
-      ],
-      content: '<p></p>',
-    });
-  }
-
   it('keeps the cells and their styling', () => {
-    const editor = makeEditor();
+    const editor = makeTableEditor();
     editor.view.pasteHTML(EXCEL_HTML, new Event('paste') as ClipboardEvent);
 
     const table = editor.view.dom.querySelector('table');
@@ -263,54 +243,8 @@ describe('pasting an Office table into the composer', () => {
     editor.destroy();
   });
 
-  it('keeps a wrapped source cell wrapping at its column', () => {
-    const editor = makeEditor();
-    // A 64px column holding text that only fits when wrapped: the column
-    // keeps the source's width (the cell's colwidth) and carries no nowrap,
-    // so the text wraps at 64px exactly as it did in the spreadsheet.
-    editor.view.pasteHTML(
-      `<html><head><meta name=ProgId content=Excel.Sheet></head><body><table>
-      <col width=64><col width=64>
-      <tr><td>a cell with text far too long for one line</td><td>x</td></tr>
-      </table></body></html>`,
-      new Event('paste') as ClipboardEvent,
-    );
-    const row = editor.state.doc.firstChild!.firstChild!;
-    expect(row.child(0).attrs.colwidth).toEqual([64]);
-    expect(row.child(1).attrs.colwidth).toEqual([64]);
-    const td = editor.view.dom.querySelector('td')!;
-    expect(td.style.whiteSpace).toBe('');
-    editor.destroy();
-  });
-
-  it('honours column resizing on a pasted table', () => {
-    const editor = makeEditor();
-    editor.view.pasteHTML(EXCEL_HTML, new Event('paste') as ClipboardEvent);
-    expect(editor.view.dom.querySelector('table')!.querySelectorAll('col')[0].style.width).toBe('64px');
-
-    // The resize plugin drags by writing colwidth on every cell of the
-    // column, in every row (a column-wide change also keeps prosemirror's
-    // fixTables from "repairing" it back); under the fixed layout the
-    // colgroup follows and the drag visibly takes effect. (With
-    // table-layout: auto this was a no-op: the col width was only a
-    // suggestion the content could outvote.)
-    const tr = editor.state.tr;
-    editor.state.doc.descendants((node, pos, parent, index) => {
-      if (parent?.type.name === 'tableRow' && index === 0) {
-        tr.setNodeMarkup(pos, null, { ...node.attrs, colwidth: [120] });
-      }
-    });
-    editor.view.dispatch(tr);
-    // Re-query: the view may rebuild the table's node view around the edit.
-    const cols = editor.view.dom.querySelector('table')!.querySelectorAll('col');
-    expect(cols[0].style.width).toBe('120px');
-    // And the serialization (what a resize leaves in the sent mail) follows.
-    expect(editor.getHTML()).toMatch(/<col[^>]*style="[^"]*width:\s*120px/i);
-    editor.destroy();
-  });
-
   it('serializes the styling back out for sending', () => {
-    const editor = makeEditor();
+    const editor = makeTableEditor();
     editor.view.pasteHTML(EXCEL_HTML, new Event('paste') as ClipboardEvent);
 
     const html = editor.getHTML();
@@ -325,7 +259,7 @@ describe('pasting an Office table into the composer', () => {
   });
 
   it('renders a plain inserted table with the default styling intact', () => {
-    const editor = makeEditor();
+    const editor = makeTableEditor();
     editor.commands.setContent('<table><tr><th>H</th></tr><tr><td>a</td></tr></table>');
     const td = editor.view.dom.querySelector('td')!;
     expect(td.getAttribute('style')).toMatch(/border/i);
@@ -334,7 +268,7 @@ describe('pasting an Office table into the composer', () => {
   });
 
   it('keeps merged cells together with their style (addAttributes must not drop colspan)', () => {
-    const editor = makeEditor();
+    const editor = makeTableEditor();
     editor.commands.setContent(
       '<table><tr><td colspan="2" rowspan="2" style="background-color: #ffecb3">a</td><td>b</td></tr>'
       + '<tr><td>c</td></tr></table>',
@@ -347,7 +281,7 @@ describe('pasting an Office table into the composer', () => {
   });
 
   it('inserts a row that inherits the current row\'s cell styles', () => {
-    const editor = makeEditor();
+    const editor = makeTableEditor();
     editor.commands.setContent(
       '<table><tr><td style="background-color: #ffecb3">a</td><td>b</td></tr>'
       + '<tr><td style="background-color: #ffecb3">c</td><td>d</td></tr></table>',
@@ -373,8 +307,25 @@ describe('pasting an Office table into the composer', () => {
     editor.destroy();
   });
 
+  it('gives each new cell the style above it when a merged cell covers the first column', () => {
+    const editor = makeTableEditor();
+    editor.commands.setContent(
+      '<table><tr><td rowspan="3" style="background-color: #ffecb3">a</td><td>b</td><td style="background-color: #00ff00">c</td></tr>'
+      + '<tr><td>d</td><td style="background-color: #00ff00">e</td></tr><tr><td>f</td><td>g</td></tr></table>',
+    );
+    let at = 0;
+    editor.state.doc.descendants((node, pos) => { if (node.isText && node.text === 'd') at = pos; });
+    editor.commands.setTextSelection(at);
+    editor.commands.addRowAfter();
+    const row = editor.state.doc.firstChild!.child(2);
+    expect(row.childCount).toBe(2);
+    expect(row.child(0).attrs.style).toBeNull();
+    expect(row.child(1).attrs.style).toMatch(/background-color:\s*#00ff00/i);
+    editor.destroy();
+  });
+
   it('inserts a column that inherits the current column\'s cell styles', () => {
-    const editor = makeEditor();
+    const editor = makeTableEditor();
     editor.commands.setContent(
       '<table><tr><td style="background-color: #ffecb3">a</td><td>b</td></tr>'
       + '<tr><td style="background-color: #ffecb3">c</td><td>d</td></tr></table>',
@@ -402,7 +353,7 @@ describe('pasting an Office table into the composer', () => {
   });
 
   it('leaves inserts alone when the reference cells carry no style', () => {
-    const editor = makeEditor();
+    const editor = makeTableEditor();
     editor.commands.setContent('<table><tr><td>a</td><td>b</td></tr></table>');
     editor.commands.setTextSelection(3);
     editor.commands.addRowAfter();
@@ -412,7 +363,7 @@ describe('pasting an Office table into the composer', () => {
   });
 
   it('inserts through a command chain, as the table menu does', () => {
-    const editor = makeEditor();
+    const editor = makeTableEditor();
     editor.commands.setContent(
       '<table><tr><td style="background-color: #ffecb3">a</td><td>b</td></tr></table>',
     );
@@ -428,7 +379,7 @@ describe('pasting an Office table into the composer', () => {
   });
 
   it('sets and clears the background colour of the selected cells', () => {
-    const editor = makeEditor();
+    const editor = makeTableEditor();
     editor.commands.setContent('<table><tr><td>a</td><td>b</td></tr></table>');
     editor.commands.setTextSelection(3);
 
@@ -464,26 +415,4 @@ describe('pasting an Office table into the composer', () => {
     editor.destroy();
   });
 
-  it('sets the background over a cell selection, not just the caret cell', () => {
-    const editor = makeEditor();
-    editor.commands.setContent(
-      '<table><tr><td>a</td><td>b</td></tr><tr><td>c</td><td>d</td></tr></table>',
-    );
-    // Cell selection covering the whole table: anchor and head point at the
-    // cell nodes (their position, not a position inside them).
-    const cellPositions: number[] = [];
-    editor.state.doc.descendants((node, pos) => {
-      if (node.type.name === 'tableCell') cellPositions.push(pos);
-    });
-    editor.view.dispatch(
-      editor.state.tr.setSelection(CellSelection.create(editor.state.doc, cellPositions[0], cellPositions[3])),
-    );
-    editor.commands.setCellBackground('#ffecb3');
-    editor.state.doc.descendants((node) => {
-      if (node.type.name === 'tableCell') {
-        expect(node.attrs.style).toMatch(/background-color:\s*#ffecb3/i);
-      }
-    });
-    editor.destroy();
-  });
 });

@@ -2,7 +2,8 @@ import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PUSH_NOTIFICATION_PROMPT_DELAY_MS, PushNotificationPrompt } from "../push-notification-prompt";
 import { PWA_INSTALL_PROMPT_VISIBILITY_EVENT } from "../pwa-install-prompt";
-import { jmapSetError } from "@/lib/jmap/jmap-error";
+import { jmapSetError } from "@/lib/jmap/core/errors";
+import { setNoThirdPartyTraffic } from "@/lib/third-party-mode";
 import { useUIStore } from "@/stores/ui-store";
 
 const mocks = vi.hoisted(() => ({
@@ -28,6 +29,7 @@ const mocks = vi.hoisted(() => ({
     getAllConnectedClients: () => new Map(mocks.authState.connected),
   },
   accounts: [] as { id: string; username: string }[],
+  noNotificationPrompt: false,
   settingsState: {
     emailNotificationsEnabled: true,
     pushRelayUrl: "",
@@ -36,6 +38,8 @@ const mocks = vi.hoisted(() => ({
   },
   policyState: {
     loaded: true,
+    partial: false,
+    source: "server" as "none" | "server" | "cache" | "fallback",
     policy: {
       pushRelayUrl: "https://notifications.relay.bulwarkmail.org",
       pushRelays: [] as { label: string; url: string }[],
@@ -74,8 +78,6 @@ vi.mock("@/stores/settings-store", () => ({
       selector(mocks.settingsState),
     { getState: () => mocks.settingsState, subscribe: () => () => {} },
   ),
-  // calendar-store (pulled in via email-store) registers its sync bridge at load.
-  registerCalendarSubscriptionSyncBridge: () => {},
 }));
 
 vi.mock("@/stores/policy-store", () => ({
@@ -83,8 +85,12 @@ vi.mock("@/stores/policy-store", () => ({
     selector(mocks.policyState),
 }));
 
+vi.mock("@/hooks/use-device-policy", () => ({
+  useDevicePolicy: () => ({ noNotificationPrompt: mocks.noNotificationPrompt }),
+  useStrictestDevices: () => ({ noInstallPrompt: false }),
+}));
+
 vi.mock("@/lib/web-push", () => ({
-  DEFAULT_RELAY_BASE_URL: "https://notifications.relay.bulwarkmail.org",
   enableWebPush: mocks.enableWebPush,
   isWebPushSupported: () => mocks.supported,
   isWebPushEnabled: mocks.isWebPushEnabled,
@@ -118,6 +124,7 @@ describe("PushNotificationPrompt", () => {
     mocks.translate.mockClear();
     mocks.supported = true;
     mocks.enabled = false;
+    mocks.noNotificationPrompt = false;
     mocks.authState.client = { getAccountId: () => "account-1" };
     mocks.authState.connectedAccountsRevision = 0;
     mocks.authState.connected = new Map([["alice@mail.example.com", mocks.authState.client]]);
@@ -129,6 +136,8 @@ describe("PushNotificationPrompt", () => {
     mocks.settingsState.pushRelayUrl = "";
     mocks.settingsState.notificationMutes = { accounts: [], mailboxes: {} };
     mocks.policyState.loaded = true;
+    mocks.policyState.partial = false;
+    mocks.policyState.source = "server";
     mocks.policyState.policy.pushRelayUrl =
       "https://notifications.relay.bulwarkmail.org";
     mocks.policyState.policy.pushRelays = [];
@@ -323,21 +332,6 @@ describe("PushNotificationPrompt", () => {
     ]);
   });
 
-  it("re-syncs an existing registration in the background on mount", async () => {
-    mocks.enabled = true;
-    render(<PushNotificationPrompt />);
-    await advancePromptDelay();
-
-    expect(mocks.resyncWebPush).toHaveBeenCalledTimes(1);
-    expect(mocks.resyncWebPush).toHaveBeenCalledWith(
-      expect.objectContaining({
-        relayBaseUrl: "https://notifications.relay.bulwarkmail.org",
-      }),
-    );
-    // Only the explicit Enable button may start the interactive flow.
-    expect(mocks.enableWebPush).not.toHaveBeenCalled();
-  });
-
   it("renews push for every connected login, not only the active one", async () => {
     // Push for bob was enabled from the all-accounts panel; he never becomes
     // the active account, so only this background pass keeps his
@@ -359,6 +353,8 @@ describe("PushNotificationPrompt", () => {
       accountLabel: "bob@example.com",
       relayBaseUrl: "https://notifications.relay.bulwarkmail.org",
     });
+    // Only the explicit Enable button may start the interactive flow.
+    expect(mocks.enableWebPush).not.toHaveBeenCalled();
   });
 
   it("renews the other logins again when the tab returns to the foreground", async () => {
@@ -426,6 +422,17 @@ describe("PushNotificationPrompt", () => {
     await advancePromptDelay();
 
     expect(mocks.resyncWebPush).not.toHaveBeenCalled();
+  });
+
+  it("does not render when the admin turned the notification prompt off (#1902)", async () => {
+    mocks.noNotificationPrompt = true;
+    setNotificationPermission("default");
+    render(<PushNotificationPrompt />);
+    await advancePromptDelay();
+    expect(screen.queryByText("title")).not.toBeInTheDocument();
+    expect(mocks.isWebPushEnabled).not.toHaveBeenCalled();
+    // Push already on for the account is still renewed in the background.
+    expect(mocks.resyncWebPush).toHaveBeenCalled();
   });
 
   it("does not render when browser notifications are blocked", async () => {
@@ -515,5 +522,87 @@ describe("PushNotificationPrompt", () => {
 
     act(() => useUIStore.getState().endComposing());
     expect(screen.getByText("title")).toBeInTheDocument();
+  });
+
+  it("waits for the full policy before re-syncing push on a cold start (#2128)", async () => {
+    // Before the session cookie is restored, /api/admin/policy answers with
+    // the public subset (partial: true, empty relay list). With no third-party
+    // traffic on, resolveActiveRelayUrl returns "" until the full policy lands.
+    setNoThirdPartyTraffic(true);
+    try {
+      mocks.policyState.loaded = true;
+      mocks.policyState.partial = true;
+      mocks.policyState.source = "server";
+      mocks.policyState.policy = {
+        pushRelayUrl: "",
+        pushRelays: [],
+        pushRelayUrlLocked: false,
+      };
+
+      const { rerender } = render(<PushNotificationPrompt />);
+      await advancePromptDelay();
+
+      expect(mocks.resyncWebPush).not.toHaveBeenCalled();
+      expect(mocks.isWebPushEnabled).not.toHaveBeenCalled();
+
+      // A mute change before the full policy arrives must not trigger a resync
+      // with an empty relay URL either.
+      mocks.settingsState.notificationMutes = { accounts: ["account-1"], mailboxes: {} };
+      rerender(<PushNotificationPrompt />);
+      await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+      expect(mocks.resyncWebPush).not.toHaveBeenCalled();
+
+      // Once the full policy lands, background re-sync runs with the org's relay.
+      mocks.policyState.partial = false;
+      mocks.policyState.policy = {
+        pushRelayUrl: "https://push.company.example",
+        pushRelays: [{ label: "Company", url: "https://push.company.example" }],
+        pushRelayUrlLocked: true,
+      };
+      rerender(<PushNotificationPrompt />);
+      await advancePromptDelay();
+
+      expect(mocks.resyncWebPush).toHaveBeenCalledTimes(1);
+      expect(mocks.resyncWebPush).toHaveBeenCalledWith(
+        expect.objectContaining({
+          relayBaseUrl: "https://push.company.example",
+        }),
+      );
+    } finally {
+      setNoThirdPartyTraffic(false);
+    }
+  });
+
+  it("does not re-sync push against a fallback policy after a failed fetch (#2128)", async () => {
+    mocks.policyState.loaded = true;
+    mocks.policyState.partial = false;
+    mocks.policyState.source = "fallback";
+    mocks.policyState.policy = {
+      pushRelayUrl: "",
+      pushRelays: [],
+      pushRelayUrlLocked: false,
+    };
+
+    const { rerender } = render(<PushNotificationPrompt />);
+    await advancePromptDelay();
+
+    expect(mocks.resyncWebPush).not.toHaveBeenCalled();
+    expect(mocks.isWebPushEnabled).not.toHaveBeenCalled();
+
+    mocks.policyState.source = "server";
+    mocks.policyState.policy = {
+      pushRelayUrl: "https://push.company.example",
+      pushRelays: [{ label: "Company", url: "https://push.company.example" }],
+      pushRelayUrlLocked: true,
+    };
+    rerender(<PushNotificationPrompt />);
+    await advancePromptDelay();
+
+    expect(mocks.resyncWebPush).toHaveBeenCalledTimes(1);
+    expect(mocks.resyncWebPush).toHaveBeenCalledWith(
+      expect.objectContaining({
+        relayBaseUrl: "https://push.company.example",
+      }),
+    );
   });
 });

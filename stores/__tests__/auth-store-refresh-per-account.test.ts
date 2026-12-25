@@ -205,7 +205,7 @@ describe('auth-store: token refresh is scoped to the account that needs it', () 
     }
   });
 
-  it('drops only the background account whose refresh token is refused', async () => {
+  it('requires sign-in only for the background account whose refresh token is refused', async () => {
     bCachedExpired = false;
     slot1Refused = true;
     vi.useFakeTimers({ shouldAdvanceTime: true });
@@ -217,12 +217,25 @@ describe('auth-store: token refresh is scoped to the account that needs it', () 
 
       await vi.advanceTimersByTimeAsync(3600_000);
 
-      expect(useAccountStore.getState().accounts.map((a) => a.id)).toEqual(['A']);
+      expect(useAccountStore.getState().accounts.map((a) => a.id)).toEqual(['A', 'B']);
+      expect(useAccountStore.getState().getAccountById('B')).toMatchObject({ awaitingSignIn: true, isConnected: false });
+      expect(useAuthStore.getState().getClientForAccount('B')).toBeUndefined();
       expect(useAuthStore.getState().isAuthenticated).toBe(true);
       expect(useAuthStore.getState().activeAccountId).toBe('A');
       expect(deletedSessions).not.toContain('/api/auth/session?slot=0');
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe('failed renewals after a sign-out', () => {
+  it.each(['one account', 'all accounts'])('do not count against the next sign-in, signing out %s', async (which) => {
+    const { MAX_PERMANENT_REFRESH_FAILURES, clearAllRefreshTimers, clearRefreshTimer, recordPermanentRefreshFailure } =
+      await import('../auth/refresh-schedule');
+    for (let i = 1; i < MAX_PERMANENT_REFRESH_FAILURES; i++) expect(recordPermanentRefreshFailure(500, which)).toBe(false);
+    if (which === 'one account') clearRefreshTimer(which);
+    else clearAllRefreshTimers();
+    expect(recordPermanentRefreshFailure(500, which)).toBe(false);
   });
 });

@@ -10,26 +10,40 @@ export interface OAuthSetupResult {
   mobileClientId?: string;
   mobileRedirectUri?: string;
   stalwartScopes?: unknown;
+  fullAccessRequested?: boolean;
+  revokeOnSignOutTurnedOff?: boolean;
   postLogoutRedirectUri?: string;
 }
 
+/** `t` of the admin.auth namespace. */
+export type Translate = (key: string, values?: Record<string, string | number>) => string;
+
 /** What the admin page says after "Set up with Stalwart" worked. */
-export function oauthSetupSuccessMessage(data: OAuthSetupResult): string {
+export function oauthSetupSuccessMessage(data: OAuthSetupResult, t: Translate): string {
   const mobile = data.mobileClient === 'created' || data.mobileClient === 'updated'
-    ? ` Bulwark Mobile client ${data.mobileClient} (${data.mobileClientId}, ${data.mobileRedirectUri}).`
+    ? t('done_mobile', { status: data.mobileClient, id: data.mobileClientId ?? '', uri: data.mobileRedirectUri ?? '' })
     : data.mobileClient === 'failed'
-      ? ` Stalwart refused the Bulwark Mobile client (${data.mobileClientId}); the app registers its own instead, without access to account settings.`
+      ? t('done_mobile_failed', { id: data.mobileClientId ?? '' })
       : '';
   const scopes: string[] = Array.isArray(data.stalwartScopes) ? data.stalwartScopes : [];
-  const limited = scopes.length > 0 && !scopes.includes(STALWART_SCOPE_FULL)
-    ? ' Only a Stalwart superuser can allow full access, so the client got security and settings access; the admin panel stays out of reach through SSO.'
+  const limited = data.fullAccessRequested && scopes.length > 0 && !scopes.includes(STALWART_SCOPE_FULL)
+    ? t('done_limited')
     : '';
   const logout = data.postLogoutRedirectUri
-    ? ` Signing out of SSO returns to ${data.postLogoutRedirectUri}.`
+    ? t('done_logout', { uri: data.postLogoutRedirectUri })
+    : '';
+  const consent = data.revokeOnSignOutTurnedOff
+    ? t('done_consent')
     : '';
   // Sessions from before hold tokens of the old client set-up (another
   // client, secret or scopes). Stalwart refuses to renew them with
   // invalid_grant, which otherwise looks like something broke (#1611).
-  const signInAgain = ' Everyone who is signed in has to sign in again.';
-  return `OAuth client ${data.action} on Stalwart (${data.issuerUrl}). ${data.redirectUriCount} redirect URI(s) registered for ${data.origin}.${mobile}${limited}${logout}${signInAgain}`;
+  const signInAgain = t('done_sign_in_again');
+  const client = t('done_client', {
+    action: data.action ?? '',
+    issuer: data.issuerUrl ?? '',
+    count: data.redirectUriCount ?? 0,
+    origin: data.origin ?? '',
+  });
+  return [client, mobile, limited, logout, consent, signInAgain].filter(Boolean).join(' ');
 }

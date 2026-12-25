@@ -2,11 +2,11 @@
 
 import { cloneElement, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslations } from "next-intl";
-import { ChevronDown, MoreHorizontal, CheckSquare } from "@/components/icons";
+import { ChevronDown, CheckSquare, MoreVertical } from "@/components/icons";
 import { Button } from "@/components/ui/button";
 import { ContextMenu, MenuShortcut } from "@/components/ui/context-menu";
 import { useContextMenu } from "@/hooks/use-context-menu";
-import { cn } from "@/lib/utils";
+import { cn } from "@/lib/cn";
 import { TagPicker } from "./tag-picker";
 import type { MessageActionEntry, MessageActionKey } from "./message-actions";
 import type { TagScope } from "@/hooks/use-account-tags";
@@ -41,6 +41,8 @@ function paneTestId(entry: { key: string; testId?: string }): string {
 export interface SelectionViewProps {
   /** "4 conversations selected". */
   title: string;
+  /** Their size together, after the title. */
+  size?: string;
   /** How many of them are unread; a line under the title when there are some. */
   unread: number;
   /** The selection menu's top level (useSelectionActionList), in its order. */
@@ -72,7 +74,7 @@ export interface SelectionViewProps {
  * rest, and a way out. The buttons and their order come from the same list as the
  * selection's right-click menu.
  */
-export function SelectionView({ title, unread, entries, shortcutOf, onMove, onMore, more, onOpenRules, onClear, tags, disabled, isDisabled }: SelectionViewProps) {
+export function SelectionView({ title, size, unread, entries, shortcutOf, onMove, onMore, more, onOpenRules, onClear, tags, disabled, isDisabled }: SelectionViewProps) {
   const t = useTranslations("email_list");
   const tViewer = useTranslations("email_viewer");
   const tCount = useTranslations("notification_center");
@@ -196,7 +198,7 @@ export function SelectionView({ title, unread, entries, shortcutOf, onMove, onMo
       onFocus={(e) => { focused.current = { el: e.currentTarget, index: items.length }; }}
       onClick={(e) => onMore(e.currentTarget)}
     >
-      <MoreHorizontal className="size-4 shrink-0" />
+      <MoreVertical className="size-4 shrink-0" />
       <span className="truncate" data-selection-label="">{tViewer("more_actions")}</span>
       <ChevronDown className="size-4 shrink-0 text-muted-foreground" />
     </Button>]),
@@ -212,7 +214,10 @@ export function SelectionView({ title, unread, entries, shortcutOf, onMove, onMo
   return (
     <section aria-label={title} className="mx-auto w-full max-w-3xl px-4 text-center" data-testid="selection-pane">
       <CheckSquare className="mx-auto mb-3 size-6 text-muted-foreground" aria-hidden="true" />
-      <h2 className="text-lg font-semibold text-foreground">{title}</h2>
+      <h2 className="text-lg font-semibold text-foreground">
+        {title}
+        {size && <span className="ms-2 text-sm font-normal text-muted-foreground" data-selection-size=""><bdi>{size}</bdi></span>}
+      </h2>
       {unread > 0 && <p className="mt-0.5 text-sm text-muted-foreground" data-testid="selection-unread">{tCount("unread_count", { count: unread })}</p>}
       <div ref={gridRef} className="mt-5 flex flex-col items-center gap-2" data-testid="selection-actions">
         {rows.map((row, i) => (

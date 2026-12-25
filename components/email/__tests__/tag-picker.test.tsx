@@ -1,7 +1,8 @@
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest';
 import { TagPicker } from '../tag-picker';
-import { useSettingsStore, type KeywordDefinition } from '@/stores/settings-store';
+import { useSettingsStore } from '@/stores/settings-store';
+import type { KeywordDefinition } from '@/stores/settings-keywords';
 import { useAuthStore } from '@/stores/auth-store';
 import { useEmailStore } from '@/stores/email-store';
 import { usePolicyStore } from '@/stores/policy-store';
@@ -131,10 +132,7 @@ describe('TagPicker', () => {
 });
 
 describe('TagPicker new tag', () => {
-  it('creates a tag from the picker and puts it on the message', async () => {
-    const { fireEvent, render, screen } = await import('@testing-library/react');
-    const { useSettingsStore } = await import('@/stores/settings-store');
-    const { TagPicker } = await import('../tag-picker');
+  it('creates a tag from the picker and puts it on the message', () => {
     useSettingsStore.setState({ emailKeywords: [] } as never);
     const onToggle = vi.fn();
     render(<TagPicker selectedIds={[]} onToggle={onToggle} />);
@@ -149,10 +147,7 @@ describe('TagPicker new tag', () => {
   });
 
   // #1613: refused as "Choose a shorter name" before.
-  it('creates a tag named in Cyrillic, and refuses the same name twice', async () => {
-    const { fireEvent, render, screen } = await import('@testing-library/react');
-    const { useSettingsStore } = await import('@/stores/settings-store');
-    const { TagPicker } = await import('../tag-picker');
+  it('creates a tag named in Cyrillic, and refuses the same name twice', () => {
     useSettingsStore.setState({ emailKeywords: [{ id: '1', label: 'Банк 1', color: 'blue' }] } as never);
     const onToggle = vi.fn();
     const { unmount } = render(<TagPicker selectedIds={[]} onToggle={onToggle} />);
@@ -258,6 +253,13 @@ describe('TagPicker new tag in a group account', () => {
     expect(screen.queryByTestId('tag-picker-new')).not.toBeInTheDocument();
   });
 
+  it('still offers a new shared tag with own tags turned off', async () => {
+    usePolicyStore.setState({ policy: { ...DEFAULT_POLICY, restrictions: {}, features: { ...DEFAULT_POLICY.features, customKeywordsEnabled: false } } });
+    render(<TagPicker selectedIds={[]} onToggle={() => {}} scope={SCOPE} />);
+    expect(await screen.findByText('Urgent')).toBeInTheDocument();
+    expect(screen.getByTestId('tag-picker-new')).toBeInTheDocument();
+  });
+
   it('still makes a personal tag where the group has no shared tags to offer', async () => {
     client.advertisesBulwarkMetadata = () => false;
     try {
@@ -275,5 +277,29 @@ describe('TagPicker new tag in a group account', () => {
     } finally {
       client.advertisesBulwarkMetadata = () => true;
     }
+  });
+});
+
+// With own tags turned off the admin's list is all there is: the picker
+// still applies those tags, but offers no "New tag" (customKeywordsEnabled).
+describe('TagPicker with own tags turned off', () => {
+  const ownTags = (enabled: boolean) =>
+    usePolicyStore.setState({ policy: { ...DEFAULT_POLICY, features: { ...DEFAULT_POLICY.features, customKeywordsEnabled: enabled } } });
+
+  beforeEach(() => {
+    useSettingsStore.setState({ emailKeywords: TAGS, nestedTags: false });
+  });
+
+  afterEach(() => {
+    usePolicyStore.setState({ policy: DEFAULT_POLICY });
+  });
+
+  it('offers no new tag, and still applies the tags there are', () => {
+    ownTags(false);
+    const onToggle = vi.fn();
+    render(<TagPicker selectedIds={[]} onToggle={onToggle} />);
+    expect(screen.queryByTestId('tag-picker-new')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByText('Personal').closest('button')!);
+    expect(onToggle).toHaveBeenCalledWith('personal');
   });
 });

@@ -6,10 +6,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 // entry of their own in the rail, after the calendar, marked on /tasks.
 
 let pathname = '/tasks';
-vi.mock('next-intl', () => ({
-  useTranslations: () => (key: string) => key,
-  useLocale: () => 'en',
-}));
+
 vi.mock('../account-switcher', () => ({ AccountSwitcher: () => null }));
 vi.mock('@/components/plugins/plugin-slot', () => ({ PluginSlot: () => null }));
 vi.mock('@/components/keyboard-shortcuts-modal', () => ({ KeyboardShortcutsModal: () => null }));
@@ -25,7 +22,7 @@ vi.mock('@/i18n/navigation', () => ({
 const { NavigationRail } = await import('../navigation-rail');
 const { useUpdateStore } = await import('@/stores/update-store');
 const { useSettingsStore } = await import('@/stores/settings-store');
-const { useCalendarStore } = await import('@/stores/calendar-store');
+const { useAuthStore } = await import('@/stores/auth-store');
 const { usePolicyStore } = await import('@/stores/policy-store');
 
 const tasksLink = () => document.querySelector('a[href="/tasks"]');
@@ -33,7 +30,10 @@ const tasksLink = () => document.querySelector('a[href="/tasks"]');
 beforeEach(() => {
   pathname = '/tasks';
   useUpdateStore.setState({ startPolling: vi.fn() } as never);
-  useCalendarStore.setState({ supportsCalendar: true });
+  // The rail asks the session whether the account has calendars.
+  useAuthStore.setState({
+    client: { supportsCalendars: () => true, supportsFiles: () => false, supportsContacts: () => false } as never,
+  });
   useSettingsStore.setState({ enableCalendarTasks: true, showTasksApp: true });
   usePolicyStore.setState({ isFeatureEnabled: () => true } as never);
 });

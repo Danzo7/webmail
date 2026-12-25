@@ -7,8 +7,9 @@ import { getPlugin, getTheme, savePlugin, saveTheme } from '@/lib/admin/plugin-r
 import { invalidateFrameOriginsCache } from '@/lib/admin/csp-frame-origins';
 import { getPluginConfig, sealPluginSecrets } from '@/lib/admin/plugin-config';
 import { CREDENTIAL_HEADER_NAMES, unlistedCredentialHeaders } from '@/lib/plugin-secrets/credentials';
-import { configReadOnlyResponse } from '@/lib/admin/config-read-only-response';
-import { EXTENSION_ID_RE } from '@/lib/extension-package';
+import { configWriteErrorResponse } from '@/lib/admin/config-read-only-response';
+import { pluginSigningErrorResponse } from '@/lib/admin/plugin-signing-response';
+import { EXTENSION_ID_RE } from '@/lib/admin/extension-id';
 import { devicePolicyPluginRefusal } from '@/lib/desktop/server-policy';
 import {
   anyGrants,
@@ -21,6 +22,7 @@ import {
   withSealedSettings,
   type Grants,
 } from '@/lib/admin/extension-grants';
+import { readJsonBody } from '@/lib/api/json-body';
 
 /**
  * POST /api/admin/extensions/[kind]/[id]/rollback
@@ -58,8 +60,8 @@ export async function POST(
       if (refused) return refused;
     }
 
-    const body = await request.json().catch(() => ({}));
-    const version = typeof body?.version === 'string' ? body.version.trim() : '';
+    const body = (await readJsonBody(request)) ?? {};
+    const version = typeof body.version === 'string' ? body.version.trim() : '';
     if (!version || version.length > 64) {
       return NextResponse.json({ error: 'Missing version' }, { status: 400 });
     }
@@ -168,8 +170,10 @@ export async function POST(
     if (error instanceof HistoryError) {
       return NextResponse.json({ error: error.message }, { status: error.status });
     }
-    const readOnly = configReadOnlyResponse(error);
+    const readOnly = configWriteErrorResponse(error);
     if (readOnly) return readOnly;
+    const unsigned = pluginSigningErrorResponse(error);
+    if (unsigned) return unsigned;
     logger.error('Extension rollback error', { error: error instanceof Error ? error.message : 'Unknown error' });
     return NextResponse.json({ error: 'Rollback failed' }, { status: 500 });
   }

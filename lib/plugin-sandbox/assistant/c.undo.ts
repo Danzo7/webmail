@@ -4,7 +4,7 @@
 // 30 minutes. So a plugin can take back what it did, but can never hand the
 // host a copy of something to re-create.
 
-import { generateUUID } from '../../utils';
+import { generateUUID } from '../../uuid';
 import type { IJMAPClient } from '../../jmap/client-interface';
 import { useAuthStore } from '@/stores/auth-store';
 
@@ -68,9 +68,4 @@ export async function withUndoToken<T, R>(
 /** The account an undo token is bound to: the client's JMAP account, else the signed-in login. */
 export function undoAccount(client: IJMAPClient): string {
   return client.getAccountId?.() || useAuthStore.getState().activeAccountId || '';
-}
-
-/** For tests. */
-export function clearUndoTokens(): void {
-  tokens.clear();
 }

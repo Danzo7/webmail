@@ -51,11 +51,7 @@ vi.mock('@/lib/popout/window-role', async (importOriginal) => ({
   isPopoutWindow: () => true,
 }));
 
-function selectorStore<T extends object>(state: T) {
-  const hook = (sel?: (s: T) => unknown) => (typeof sel === 'function' ? sel(state) : state);
-  hook.getState = () => state;
-  return hook;
-}
+const { selectorStore } = await vi.hoisted(() => import('./helpers/selector-store'));
 
 const auth = vi.hoisted(() => ({ state: { client: null as unknown, activeAccountId: 'alice', getClientForAccount: () => undefined } }));
 vi.mock('@/stores/auth-store', () => ({ useAuthStore: selectorStore(auth.state) }));
@@ -75,10 +71,6 @@ const MESSAGE = vi.hoisted(() => ({
 }));
 const store = vi.hoisted(() => ({ selectedMailbox: 'trash' }));
 vi.mock('@/stores/email-store', () => ({
-  resolveEmailBlobContext: (_email: unknown, client: unknown) => ({ client }),
-  restoreBatchesFor: (emails: Array<{ id: string }>, client: unknown) => [{ client, points: emails.map((e) => ({ id: e.id })) }],
-  // The real rule's Trash part: deleting there destroys the mail.
-  bulkDeleteIsPermanent: (mailbox?: { role?: string }) => mailbox?.role === 'trash',
   useEmailStore: selectorStore({
     fetchEmailContent: async () => MESSAGE,
     deleteEmail: async (...args: unknown[]) => {
@@ -104,7 +96,7 @@ vi.mock('@/stores/identity-store', () => ({ useIdentityStore: selectorStore({ id
 vi.mock('@/stores/settings-store', () => ({ useSettingsStore: selectorStore({}) }));
 vi.mock('@/stores/pro-tab-store', () => ({ useProTabStore: selectorStore({ openComposeTab: () => {}, closeTab: () => {}, updateTabTitle: () => {} }) }));
 
-import { ProEmailView } from '../pro-email-tab-body';
+import { ProEmailView } from '../pro-email-view';
 
 async function open() {
   const client = { getEmail: vi.fn().mockResolvedValue(MESSAGE), getUsername: () => 'me@example.org', getAccountId: () => 'a' };
@@ -136,7 +128,7 @@ describe('Delete forever in a message window from Trash', () => {
     await waitFor(() => expect(calls.order).toEqual(['deleted', 'offer:delete', 'closed']));
     expect(asked.questions).toHaveLength(1);
     expect(asked.questions[0]).toMatchObject({
-      title: 'mail_p3_actions.delete_forever_title',
+      title: 'remove_questions.delete_forever_title',
       confirmText: 'reader_actions.delete_forever',
       variant: 'destructive',
     });
@@ -172,6 +164,19 @@ describe('Delete forever in a message window from Trash', () => {
     await waitFor(() => expect(toasts.errors).toEqual(['notifications.error_deleting']));
     expect(calls.offer).toHaveLength(0);
     expect(onClose).not.toHaveBeenCalled();
+  });
+
+  // In Trash and in the Inbox too: the store takes it out of Trash and it
+  // stays in the Inbox, so the window asks no "forever" question, keeps Undo,
+  // and tells offerMoveUndo it left Trash rather than moving to Trash (#2174).
+  it('in Trash and another folder, asks no permanent question, keeps Undo, and reports leaving Trash (#2174)', async () => {
+    MESSAGE.mailboxIds = { trash: true, inbox: true };
+    await open();
+    await deleteNow();
+    await waitFor(() => expect(calls.order).toEqual(['deleted', 'offer:delete', 'closed']));
+    expect(asked.questions).toHaveLength(0);
+    expect((calls.offer[0][2] as unknown[]).length).toBe(1);
+    expect(calls.offer[0][5]).toEqual({ leftFolder: 'sidebar.mailboxes.trash' });
   });
 
   it('outside Trash Delete still moves to Trash without the permanent question', async () => {

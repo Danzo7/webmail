@@ -78,37 +78,6 @@ async function receivedByCarol(subject: string): Promise<Received> {
   return { html: part(email.htmlBody, 'text/html'), text: part(email.textBody, 'text/plain') };
 }
 
-/** Sends a plain mail over JMAP, for the reply test (SMTP on the test servers doesn't work). */
-async function sendOverJmap(fromEmail: string, to: string, subject: string, text: string): Promise<void> {
-  const from = await JmapClient.connect(fromEmail, ORG_PASSWORD);
-  const identity = (await from.identities()).find((i) => i.email === fromEmail);
-  const drafts = await from.mailboxByRole('drafts');
-  if (!identity || !drafts) throw new Error(`No identity or Drafts for ${fromEmail}`);
-  const r = await from.request([
-    ['Email/set', {
-      accountId: from.accountId,
-      create: {
-        m: {
-          mailboxIds: { [drafts.id]: true },
-          keywords: { $draft: true, $seen: true },
-          from: [{ name: identity.name, email: identity.email }],
-          to: [{ email: to }],
-          subject,
-          bodyValues: { t: { value: text } },
-          textBody: [{ partId: 't', type: 'text/plain' }],
-        },
-      },
-    }, '0'],
-    ['EmailSubmission/set', {
-      accountId: from.accountId,
-      create: { s: { identityId: identity.id, emailId: '#m' } },
-      onSuccessDestroyEmail: ['#s'],
-    }, '1'],
-  ]);
-  const created = r.methodResponses[1][1].created;
-  if (!created?.s) throw new Error(`Submission failed: ${JSON.stringify(r.methodResponses)}`);
-}
-
 /** Opens a new message with the Compose button (the "c" shortcut can land before the list has focus). */
 async function startCompose(page: Page): Promise<void> {
   await page.getByRole('button', { name: 'Compose', exact: true }).first().click();
@@ -231,7 +200,7 @@ test("org-alice's new mail carries the signature and the disclaimer once", async
 
 test("org-alice's reply carries them once too", async ({ browser }) => {
   const subject = `Org signature question ${STAMP}`;
-  await sendOverJmap(ORG.carol, ORG.alice, subject, 'A question from Carol');
+  await (await JmapClient.connect(ORG.carol, ORG_PASSWORD)).submitMail({ to: [ORG.alice], subject, text: 'A question from Carol' });
 
   const alice = await userPage(browser, ORG.alice);
   await fillDetails(alice);
@@ -259,9 +228,8 @@ test("org-alice's reply carries them once too", async ({ browser }) => {
 test("the locked editor says it's set by the organisation", async ({ browser }) => {
   const alice = await userPage(browser, ORG.alice);
   await fillDetails(alice);
-  await alice.getByRole('button', { name: 'Manage' }).first().click();
-  await alice.getByRole('button', { name: 'Edit Identity' }).first().click();
-  const locked = alice.getByTestId('identity-locked-signature');
+  // The first address is open beside the list on Account > Addresses and signatures.
+  const locked = alice.getByTestId('address-detail').getByTestId('identity-locked-signature');
   await expect(locked).toContainText(SIGNATURE_MARK);
   await expect(locked).toContainText(PHONE);
   await expect(locked).toContainText('Set by your organisation');

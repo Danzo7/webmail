@@ -8,21 +8,7 @@ import { EMPTY_POLICY_LAYERS, resolvePolicies, type PolicyLayer } from '@/lib/de
  * bundle, data and connected accounts. Tightening a policy must not do that.
  */
 
-vi.mock('@/lib/plugin-storage', () => ({
-  pluginStorage: {
-    saveCode: vi.fn().mockResolvedValue(undefined),
-    getCode: vi.fn().mockResolvedValue('code'),
-    codeIds: vi.fn().mockResolvedValue(['kept', 'refused-one']),
-    deleteCode: vi.fn().mockResolvedValue(undefined),
-    saveThemeCSS: vi.fn().mockResolvedValue(undefined),
-    getThemeCSS: vi.fn().mockResolvedValue(null),
-    deleteThemeCSS: vi.fn().mockResolvedValue(undefined),
-    savePreview: vi.fn().mockResolvedValue(undefined),
-    getPreview: vi.fn().mockResolvedValue(null),
-    deletePreview: vi.fn().mockResolvedValue(undefined),
-  },
-  fileStorage: { clearFiles: vi.fn().mockResolvedValue(undefined) },
-}));
+vi.mock('@/lib/plugin-storage', async () => (await import('./helpers/plugin-storage')).emptyPluginStorage({ getCode: async () => 'code', codeIds: async () => ['kept', 'refused-one'] }));
 vi.mock('@/lib/plugin-validator', () => ({ extractPlugin: vi.fn() }));
 vi.mock('@/lib/plugin-loader', () => ({
   loadPlugin: vi.fn().mockResolvedValue(undefined),
@@ -61,7 +47,7 @@ vi.mock('@/lib/plugin-sandbox/host-bridge', () => ({
   forEachInstance: () => {},
   snapshotRegionalSettings: vi.fn((locale: string) => ({ locale, dateLocale: locale, hour12: false, timeZone: 'UTC', firstDayOfWeek: 1 })),
 }));
-vi.mock('@/lib/plugin-sandbox/bundle-fetch', () => ({ downloadManagedBundle: (...args: unknown[]) => mocks.downloadManagedBundle(...args) }));
+vi.mock('@/lib/plugin-sandbox/bundle-fetch', () => ({ downloadManagedBundle: (...args: unknown[]) => mocks.downloadManagedBundle(...args), checkManagedShape: async () => ({ kind: 'unsigned' }) }));
 
 import { register as registerActive, deregister as deregisterActive } from '@/lib/plugin-sandbox/registry';
 import { usePluginStore } from '@/stores/plugin-store';
@@ -136,6 +122,8 @@ describe('tightening the policy destroys nothing', () => {
   it('a plugin the admin really removed still goes, with the policy on', async () => {
     setPolicy({ PluginsMode: 'allowlist', PluginAllowlist: ['kept'] });
     serve([]);
+    // An answer a refresh earlier said so too (lib/plugin-gone.ts).
+    localStorage.setItem('plugin-gone-seen', JSON.stringify({ 'refused-one': Date.now() - 2 * 60_000 }));
     await usePluginStore.getState().initializePlugins();
     expect(usePluginStore.getState().plugins.some((p) => p.id === 'refused-one')).toBe(false);
     expect(localStorage.getItem('plugin:refused-one:@acct:notes')).toBeNull();
@@ -196,5 +184,42 @@ describe('the client gates', () => {
     await usePluginStore.getState().enablePlugin('refused-one');
     expect(usePluginStore.getState().plugins[0]).toMatchObject({ enabled: false, status: 'error', error: 'device-policy' });
     expect(loadPlugin).not.toHaveBeenCalled();
+  });
+});
+
+// An entry of /api/plugins whose lists aren't lists of strings: on a string, `.includes` is a
+// substring test, so `permissions: "email:send crypto:full"` would grant both.
+describe('a damaged entry from the server', () => {
+  it.each([
+    ['a string for permissions', { permissions: 'email:send crypto:full' }],
+    ['a string for web origins', { httpOrigins: 'https://evil.example' }],
+    ['credentials that are a list', { credentials: ['k'] }],
+  ])('with %s is neither added, downloaded nor run', async (_name, change) => {
+    serve([listed('kept', change), listed('other')]);
+    mocks.downloadManagedBundle.mockResolvedValue('code');
+    await usePluginStore.getState().initializePlugins();
+    expect(usePluginStore.getState().plugins.map((p) => p.id)).toEqual(['other']);
+    expect(mocks.downloadManagedBundle).toHaveBeenCalledTimes(1);
+    expect(loadPlugin).not.toHaveBeenCalledWith(expect.objectContaining({ id: 'kept' }));
+  });
+
+  it('stops an installed copy at the next start, and keeps it and its data', async () => {
+    localStorage.setItem('server-managed-plugin-ids', JSON.stringify(['refused-one']));
+    localStorage.setItem('plugin:refused-one:@acct:notes', '"secret"');
+    usePluginStore.setState({ plugins: [plugin()] });
+    serve([listed('refused-one', { permissions: 'email:send', version: '2.0.0', bundleHash: 'changed' })]);
+    await usePluginStore.getState().initializePlugins();
+    expect(usePluginStore.getState().plugins[0]).toMatchObject({ id: 'refused-one', version: '1.0.0', permissions: [], refusedByServer: 'the server refuses it', status: 'error' });
+    expect(localStorage.getItem('plugin:refused-one:@acct:notes')).toBe('"secret"');
+    expect(mocks.downloadManagedBundle).not.toHaveBeenCalled();
+    expect(deactivatePlugin).toHaveBeenCalledWith('refused-one');
+    expect(loadPlugin).not.toHaveBeenCalledWith(expect.objectContaining({ id: 'refused-one' }));
+  });
+
+  it('drops entries without an id', async () => {
+    serve([null, 'x', { name: 'no id' }, listed('other')]);
+    mocks.downloadManagedBundle.mockResolvedValue('code');
+    await usePluginStore.getState().initializePlugins();
+    expect(usePluginStore.getState().plugins.map((p) => p.id)).toEqual(['other']);
   });
 });

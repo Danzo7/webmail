@@ -21,6 +21,7 @@ import {
   type SharedStore,
   type StoredDoc,
 } from './types';
+import { withTimeout } from '@/lib/timeout';
 
 /**
  * The shared store on a Redis-protocol server. Every check-then-write is a
@@ -135,7 +136,9 @@ const UNAVAILABLE_REPLY = /^(NOAUTH|WRONGPASS|LOADING|READONLY|MASTERDOWN|BUSY|C
 export function unavailable(error: unknown): never {
   if (isStoreUnavailableError(error)) throw error;
   const name = (error as Error)?.name;
-  const message = (error as Error)?.message ?? '';
+  // A transaction is refused as a whole; the first refused command has the reason.
+  const refused = (error as { previousErrors?: Error[] })?.previousErrors?.[0];
+  const message = (refused ?? (error as Error))?.message ?? '';
   if (name === 'ReplyError' && !UNAVAILABLE_REPLY.test(message)) throw error;
   throw new StoreUnavailableError(`The shared store is unavailable: ${message}`, { cause: error });
 }
@@ -163,8 +166,6 @@ export interface RedisStoreOptions {
   url: string;
   /** Prefix for every key, so several deployments can share one server. Default `bulwark:`. */
   keyPrefix?: string;
-  /** Per-command timeout (ms). Default 2000. */
-  commandTimeoutMs?: number;
 }
 
 export function createRedisStore(options: RedisStoreOptions): SharedStore {
@@ -174,7 +175,7 @@ export function createRedisStore(options: RedisStoreOptions): SharedStore {
     // once and can fail closed, instead of piling up behind a queue.
     enableOfflineQueue: false,
     maxRetriesPerRequest: 1,
-    commandTimeout: options.commandTimeoutMs ?? 2000,
+    commandTimeout: 2000,
     connectTimeout: 5000,
     retryStrategy: (times) => Math.min(times * 250, 2000),
     lazyConnect: false,
@@ -304,6 +305,11 @@ export function createRedisStore(options: RedisStoreOptions): SharedStore {
     return {
       name,
       get,
+      async stamp(id: string) {
+        assertDocId(id);
+        const version = await call(() => client.hget(k.doc(name, id), 'v'));
+        return version ?? null;
+      },
       put,
       async update(id, fn, updateOpts = {}) {
         const retries = updateOpts.maxRetries ?? 10;
@@ -434,17 +440,7 @@ export function createRedisStore(options: RedisStoreOptions): SharedStore {
     epochs,
     replicas,
     async ping(timeoutMs = 1000) {
-      let timer: NodeJS.Timeout | undefined;
-      try {
-        await Promise.race([
-          call(() => client.ping()),
-          new Promise<never>((_, reject) => {
-            timer = setTimeout(() => reject(new StoreUnavailableError('The shared store did not answer in time')), timeoutMs);
-          }),
-        ]);
-      } finally {
-        if (timer) clearTimeout(timer);
-      }
+      await withTimeout(call(() => client.ping()), timeoutMs, () => new StoreUnavailableError('The shared store did not answer in time'));
     },
     status() {
       return { mode: 'redis', location: redactStoreUrl(options.url), connected: client.status === 'ready' };

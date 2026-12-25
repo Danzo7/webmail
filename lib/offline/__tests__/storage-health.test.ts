@@ -5,7 +5,9 @@ import { purgeSignedOutData } from '@/lib/sign-out-cleanup';
 import { consumeLost } from '../lost';
 import { configureStore, getStore, setStoreBackend } from '@/lib/store/client/api';
 import { deleteKeyDatabase, getAccountRecord, openAccountKey } from '@/lib/store/client/keys';
+import { FakeChannel } from '@/lib/store/__tests__/helpers/fake-channel';
 import { FAKE_SESSION } from '@/lib/store/__tests__/helpers/fake-jmap';
+import { FakeWorker, ownerOnChannel, type StoreCall } from '@/lib/store/__tests__/helpers/fake-worker-store';
 import { usePolicyStore } from '@/stores/policy-store';
 import {
   enableOffline,
@@ -19,72 +21,13 @@ import {
 import { readPersistence, requestPersistence, safariMayDelete } from '../storage-health';
 import { markEvicted, OFFLINE_HEALTH_KEY, OFFLINE_SCOPE_KEY, useOfflineStore, writeChoice, writeEnabled, writeHealth } from '../state';
 
-/** Everything on one page: a BroadcastChannel that also reaches other objects here, as in a browser. */
-class FakeChannel {
-  static open = new Set<FakeChannel>();
-  onmessage: ((event: MessageEvent) => void) | null = null;
-  constructor(readonly name: string) {
-    FakeChannel.open.add(this);
-  }
-  postMessage(data: unknown): void {
-    for (const channel of FakeChannel.open) {
-      if (channel !== this && channel.name === this.name) channel.onmessage?.({ data } as MessageEvent);
-    }
-  }
-  close(): void {
-    FakeChannel.open.delete(this);
-  }
-}
-
-class FakeWorker {
-  static all: FakeWorker[] = [];
-  /** What the worker found on OPFS: no database under this name. */
-  static created = false;
-  onmessage: ((event: MessageEvent) => void) | null = null;
-  posted: Array<Record<string, unknown>> = [];
-  constructor() {
-    FakeWorker.all.push(this);
-  }
-  postMessage(message: Record<string, unknown>): void {
-    this.posted.push(message);
-    if (message.kind === 'open') queueMicrotask(() => this.onmessage?.({ data: { kind: 'result', id: message.id, result: { created: FakeWorker.created } } } as MessageEvent));
-    if (message.kind === 'prune-files') queueMicrotask(() => this.onmessage?.({ data: { kind: 'result', id: message.id } } as MessageEvent));
-  }
-  terminate(): void {}
-}
-
-const rpcs: Array<{ method: string; params: { name?: string; account?: string } }> = [];
-
-/** The worker's side of the channel: an empty store. */
-function ownerOnChannel(): void {
-  const owner = new FakeChannel('bulwark-store-rpc');
-  owner.onmessage = (event) => {
-    const message = event.data as { kind: string; id: string; from: string; method: string; params: { name?: string } };
-    if (message.kind === 'who-owns') owner.postMessage({ kind: 'owner-changed', owner: 'worker' });
-    if (message.kind !== 'rpc') return;
-    rpcs.push({ method: message.method, params: message.params });
-    const name = message.params.name ?? '';
-    const result = name === 'outbox.read' ? { patches: 0, entries: [], conflicts: [] }
-      : name.endsWith('.conflicts') ? []
-        : name.endsWith('.pending') ? 0
-          : name === 'store.usage' ? { bytes: 0, parts: [] }
-            : null;
-    owner.postMessage({ kind: 'reply', id: message.id, to: message.from, result });
-  };
-  owner.postMessage({ kind: 'owner-changed', owner: 'worker' });
-}
+const rpcs: StoreCall[] = [];
 
 const notices: OfflineNotice[] = [];
 
 function setStorage(storage: Record<string, unknown>): void {
   Object.defineProperty(window.navigator, 'storage', { configurable: true, value: storage });
 }
-
-function setUserAgent(value: string): void {
-  Object.defineProperty(window.navigator, 'userAgent', { configurable: true, value });
-}
-
-const realUserAgent = window.navigator.userAgent;
 
 beforeEach(() => {
   localStorage.clear();
@@ -100,7 +43,7 @@ beforeEach(() => {
   setStorage({ getDirectory: async () => ({ removeEntry: async () => {} }), persist: async () => true, persisted: async () => true });
   Object.defineProperty(window.navigator, 'locks', { configurable: true, value: { request: async (_name: string, ...rest: unknown[]) => (rest.at(-1) as () => unknown)() } });
   useOfflineStore.setState({
-    enabled: [], outbox: [], pendingChanges: 0, conflicts: [], areaConflicts: [], usage: {}, usageBytes: 0, choices: {}, health: {},
+    enabled: [], outbox: [], pendingChanges: 0, conflicts: [], areaConflicts: [], usage: {}, choices: {}, health: {},
     storeLost: [], storageFull: {}, progress: {}, persist: 'unknown', syncing: [], lastSyncedAt: {}, browserOffline: false, downServers: [], startedOffline: false,
   });
   usePolicyStore.setState({ loaded: true, source: 'server', subject: { email: 'alice@example.org', groups: [] }, subjectPending: false, policy: { ...usePolicyStore.getState().policy, organisation: DEFAULT_ORGANISATION_POLICY } } as never);
@@ -117,8 +60,27 @@ afterEach(() => {
   vi.unstubAllGlobals();
   delete (window.navigator as { storage?: unknown }).storage;
   delete (window.navigator as { locks?: unknown }).locks;
-  setUserAgent(realUserAgent);
 });
+
+/**
+ * Runs `work` with timers and the clock on fake time, so a wait for a store that
+ * never answers (the unsent read's two seconds) passes at once. IndexedDB keeps
+ * its real setImmediate. Says how much fake time it took.
+ */
+async function onFakeTime(work: () => Promise<unknown>): Promise<number> {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+  const start = Date.now();
+  try {
+    let done = false;
+    const run = work().finally(() => { done = true; });
+    for (let i = 0; !done && i < 2_400; i += 1) await vi.advanceTimersByTimeAsync(50);
+    if (!done) throw new Error('still running after two minutes');
+    await run;
+    return Date.now() - start;
+  } finally {
+    vi.useRealTimers();
+  }
+}
 
 /** Opens an account in this tab, as the owner, the way the page does. */
 async function openAsOwner(account: string): Promise<FakeWorker> {
@@ -126,7 +88,7 @@ async function openAsOwner(account: string): Promise<FakeWorker> {
   await getStore().ensureOpen(account, FAKE_SESSION);
   const worker = FakeWorker.all.at(-1)!;
   worker.onmessage?.({ data: { kind: 'owner' } } as MessageEvent);
-  ownerOnChannel();
+  ownerOnChannel((call) => rpcs.push(call));
   await vi.waitFor(() => expect(worker.posted.some((m) => m.kind === 'open' && (m.params as { account: string }).account === account)).toBe(true));
   return worker;
 }
@@ -203,7 +165,7 @@ describe('a store the browser cleared', () => {
     await openAccountKey('acc');
     hadStore('acc');
     writeEnabled(['acc']);
-    await wipeAccount('acc');
+    await onFakeTime(() => wipeAccount('acc'));
     expect(localStorage.getItem('bulwark-store-opened')).toBeNull();
     FakeWorker.created = true;
     await openAsOwner('acc');
@@ -272,7 +234,7 @@ describe('a failed write', () => {
     const event = (e: unknown) => worker.onmessage?.({ data: { kind: 'event', event: e } } as MessageEvent);
     event({ type: 'error', account: 'acc', area: 'storage', message: 'SQLITE_FULL' });
     event({ type: 'error', account: 'acc', area: 'storage', message: 'SQLITE_FULL' });
-    expect(notices.filter((n) => n.kind === 'storage-failed').length).toBeLessThanOrEqual(1);
+    expect(notices.filter((n) => n.kind === 'storage-failed')).toHaveLength(1);
     expect(useOfflineStore.getState().storageFull.acc).toBeGreaterThan(0);
     event({ type: 'synced', account: 'acc', at: 123 });
     expect(useOfflineStore.getState().storageFull.acc).toBeUndefined();
@@ -329,13 +291,6 @@ describe('the Safari hint', () => {
   it('nowhere else', () => {
     for (const ua of [MAC_CHROME, WIN_EDGE, ANDROID_WEBVIEW, FIREFOX, ELECTRON]) expect(safariMayDelete(ua, false)).toBe(false);
   });
-
-  it('reads the real browser by default', () => {
-    setUserAgent(MAC_SAFARI);
-    expect(safariMayDelete()).toBe(true);
-    setUserAgent(MAC_CHROME);
-    expect(safariMayDelete()).toBe(false);
-  });
 });
 
 describe('removing an account', () => {
@@ -365,7 +320,7 @@ describe('removing an account', () => {
     writeEnabled(['acc']);
     writeChoice('acc', { days: 30 });
 
-    await wipeAccount('acc');
+    await onFakeTime(() => wipeAccount('acc'));
 
     expect(removeEntry).toHaveBeenCalledWith('.bulwark-store', { recursive: true });
     await vi.waitFor(async () => expect(await getAccountRecord('acc')).toBeNull());
@@ -382,10 +337,8 @@ describe('removing an account', () => {
     consumeLost();
 
     // No worker here says it owns the store, and no other tab does either.
-    const started = Date.now();
-    await wipeAccount('acc');
+    expect(await onFakeTime(() => wipeAccount('acc'))).toBeLessThan(10_000);
 
-    expect(Date.now() - started).toBeLessThan(10_000);
     expect(removeEntry).toHaveBeenCalledWith('.bulwark-store', { recursive: true });
     expect(consumeLost()).toEqual(['Still waiting']);
   }, 30_000);

@@ -28,26 +28,22 @@ vi.mock('next-intl/middleware', async () => {
 
 import { configManager } from '../config-manager';
 import { adminConfigDocs } from '../admin-store';
-import { pluginDocs } from '../extension-store';
 import { setBootState, setStoreForTests } from '@/lib/shared-store';
 import { resetLocalStoreForTests } from '@/lib/shared-store/local';
 import { INIT_EPOCH, markEpochsSeen, pollChanges, resetChangesForTests } from '@/lib/shared-store/changes';
 import { separateFakeStore } from './shared-store-fake';
-
-const PLUGIN = {
-  id: 'video-embed', name: 'Video', version: '1.0.0', author: 'a', description: '', type: 'hook',
-  permissions: [], entrypoint: 'index.js', enabled: true, installedAt: 'x', updatedAt: 'x',
-};
+import { writeInstalled } from './helpers/installed-plugin';
 
 let dir: string;
 let store: ReturnType<typeof separateFakeStore>;
-
-const registryWith = (frameOrigins: string[]) => JSON.stringify({ plugins: [{ ...PLUGIN, frameOrigins }] });
 
 beforeEach(async () => {
   dir = await mkdtemp(path.join(tmpdir(), 'bw-csp-shared-'));
   vi.stubEnv('ADMIN_CONFIG_DIR', path.join(dir, 'config'));
   vi.stubEnv('ADMIN_STATE_DIR', path.join(dir, 'state'));
+  vi.stubEnv('PLUGIN_SIGNING_KEY_FILE', '');
+  vi.stubEnv('PLUGIN_SIGNING_PQ_KEY_FILE', '');
+  delete (globalThis as Record<symbol, unknown>)[Symbol.for('bulwark.admin.pluginSigning')];
   resetLocalStoreForTests();
   resetChangesForTests();
   delete (globalThis as Record<symbol, unknown>)[Symbol.for('bulwark.admin.cspFrameOrigins')];
@@ -56,7 +52,7 @@ beforeEach(async () => {
   await store.epochs.bump(INIT_EPOCH);
   await adminConfigDocs().put('config.json', JSON.stringify({ setupComplete: true }));
   await adminConfigDocs().put('policy.json', JSON.stringify({ features: { pluginsEnabled: true } }));
-  await pluginDocs().put('registry.json', registryWith(['https://first.example.com']));
+  await writeInstalled(['https://first.example.com']);
   await markEpochsSeen();
   await configManager.load();
   setBootState('ready');
@@ -82,7 +78,7 @@ describe('plugin frame origins with a shared store', () => {
     expect(await frameSrc()).toContain('https://first.example.com');
 
     // Another replica installs: the store changes and the epoch moves.
-    await pluginDocs().put('registry.json', registryWith(['https://second.example.com']));
+    await writeInstalled(['https://second.example.com']);
     await store.epochs.bump('plugins');
     await pollChanges();
 

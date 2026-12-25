@@ -2,7 +2,7 @@
 
 import { useTranslations } from "next-intl";
 import type { SearchScope } from "@/lib/global-search/query-parser";
-import { cn } from "@/lib/utils";
+import { cn } from "@/lib/cn";
 
 export interface ScopeAccountOption {
   localAccountId: string;
@@ -27,7 +27,7 @@ export function SearchScopeChips({ scope, onScopeChange, accounts, accountId, on
   const t = useTranslations('global_search');
   return (
     <div className="flex items-center gap-1.5 flex-wrap">
-      <div role="radiogroup" aria-label={t('scope_label')} className="flex items-center gap-1">
+      <div data-segments="" role="radiogroup" aria-label={t('scope_label')} className="flex items-center gap-1">
         {SCOPES.map((option) => (
           <button
             key={option}

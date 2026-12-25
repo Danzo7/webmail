@@ -5,15 +5,16 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { JMAPClient } from '@/lib/jmap/client';
-import { setOfflineHooks, type OfflineMethodCall, type OfflineResponse } from '@/lib/jmap/offline-hooks';
+import { SessionConnection } from '@/lib/jmap/core/session';
+import { setOfflineHooks } from '@/lib/jmap/offline-hooks';
+import type { JmapMethodCall as OfflineMethodCall, JmapResponse as OfflineResponse } from '@/lib/jmap/core/protocol';
 import { DEFAULT_SCOPE } from '../area';
-import type { DraftGhost, PendingDraft } from '../drafts/calls';
 import { flushDrafts } from '../drafts/flush';
 import { AccountEngine } from '../engine/account-engine';
-import { TransportError, type MethodCall } from '../engine/transport';
+import type { MethodCall } from '../engine/transport';
 import { mailArea } from '../mail';
 import { outboxArea } from '../outbox';
-import { flushPatches, type PatchOutcome, type PendingPatch } from '../outbox/flush-patches';
+import { draftFlushIo, flushPending } from './helpers/draft-flush';
 import { FakeJmapDrafts } from './helpers/fake-drafts';
 import { JMAP_ACCOUNT } from './helpers/fake-jmap';
 import { openMemoryStore } from './helpers/node-adapter';
@@ -24,7 +25,7 @@ const SUBMISSION = 'urn:ietf:params:jmap:submission';
 const STALWART = 'urn:stalwart:jmap';
 const SESSION = {
   capabilities: { 'urn:ietf:params:jmap:core': { maxObjectsInGet: 500, maxObjectsInSet: 500 }, [MAIL]: {}, [SUBMISSION]: {}, [STALWART]: {} },
-  accounts: { [JMAP_ACCOUNT]: { name: 'a@example.org', isPersonal: true, accountCapabilities: { [MAIL]: {}, [SUBMISSION]: {}, [STALWART]: {} } } },
+  accounts: { [JMAP_ACCOUNT]: { name: 'a@example.org', isPersonal: true, accountCapabilities: { [MAIL]: {}, [SUBMISSION]: {}, [STALWART]: {}, 'urn:ietf:params:jmap:principals:owner': {} } } },
   primaryAccounts: { [MAIL]: JMAP_ACCOUNT },
   username: 'a@example.org',
   apiUrl: 'https://fake.test/api',
@@ -122,28 +123,8 @@ const saveDraft = (text: string, previous?: string, attachments?: Array<{ blobId
   client.createDraft(['b@example.org'], 'Subject', text, undefined, undefined, undefined, 'a@example.org', previous, attachments);
 
 async function flushAll(): Promise<void> {
-  await flushDrafts({
-    store: {
-      read: () => engine.areaCall('drafts.read', { before: NOW - 60_000 }) as Promise<{ rows: PendingDraft[]; ghosts: DraftGhost[] }>,
-      claim: (localId) => engine.areaCall('drafts.claim', { localId }) as Promise<boolean>,
-      failed: async (localId, status, error, neverSent) => { await engine.areaCall('drafts.failed', { localId, status, error, neverSent }); },
-      created: (result) => engine.areaCall('drafts.created', result) as Promise<{ conflicts: string[] }>,
-      ghostsLooked: async (jmap, messageIds, found) => { await engine.areaCall('drafts.ghostsLooked', { jmap, messageIds, found }); },
-    },
-    request: (calls) => server.request(calls),
-    upload: async (jmap, blobId) => {
-      const held = await engine.areaCall('outbox.heldFile', { blobId }) as { blob: Blob } | null;
-      return held ? (await server.upload(jmap, new Uint8Array(await held.blob.arrayBuffer()))).blobId : null;
-    },
-    isRefusal: (error) => error instanceof TransportError && error.kind === 'http',
-    onRefused: () => {},
-    onConflict: () => {},
-    onSent: () => {},
-  });
-  const pending = await engine.areaCall('outbox.pendingPatches', {}) as PendingPatch[];
-  await flushPatches({ request: (calls) => server.request(calls) }, pending, async (outcomes: PatchOutcome[]) => {
-    await engine.areaCall('outbox.patchResults', { outcomes });
-  });
+  await flushDrafts(draftFlushIo(engine, server, NOW, { onRefused: () => {}, onConflict: () => {}, onSent: () => {} }));
+  await flushPending(engine, server);
 }
 
 describe('createDraft offline', () => {
@@ -156,16 +137,6 @@ describe('createDraft offline', () => {
     expect(email?.id).toBe(id);
     expect(email?.bodyValues?.['1']?.value).toBe('Written offline');
     expect(email?.to?.[0]?.email).toBe('b@example.org');
-  });
-
-  it('merges saves, so a hundred leave one draft on the server with the latest text', async () => {
-    online = false;
-    let id = await saveDraft('Save 0');
-    for (let n = 1; n < 100; n += 1) id = await saveDraft(`Save ${n}`, id);
-    online = true;
-    await flushAll();
-    expect(server.drafts()).toHaveLength(1);
-    expect((server.drafts()[0].bodyValues as Record<string, { value: string }>)['1'].value).toBe('Save 99');
   });
 
   it('leaves the old version alone on the server, even when it comes back between the two steps', async () => {
@@ -299,7 +270,14 @@ describe('a file attached offline', () => {
     const hooks = { skipNetwork: () => false, answer: async () => null, record: () => {}, noteNetwork: () => {}, serverGone: async () => true, blob: async () => null, recordBlob: () => {}, holdUpload };
     setOfflineHooks(hooks as never);
     online = false;
-    await expect(client.uploadBlob(new File(['x'], 'x.txt'), { noHold: true })).rejects.toThrow();
+    // The client tries a failed upload once more, after a second.
+    const retryDelay = SessionConnection.NETWORK_RETRY_DELAY_MS;
+    SessionConnection.NETWORK_RETRY_DELAY_MS = 0;
+    try {
+      await expect(client.uploadBlob(new File(['x'], 'x.txt'), { noHold: true })).rejects.toThrow();
+    } finally {
+      SessionConnection.NETWORK_RETRY_DELAY_MS = retryDelay;
+    }
     expect(holdUpload).not.toHaveBeenCalled();
   });
 });

@@ -31,11 +31,6 @@ describe('shortcut notation', () => {
       document.documentElement.lang = '';
     }
   });
-
-  it('splits alternatives', () => {
-    expect(shortcutAlternatives('j / ↓', false)).toEqual(['j', '↓']);
-    expect(shortcutAlternatives('Mod + A', true)).toEqual(['⌘ + A']);
-  });
 });
 
 describe('shortcut sections', () => {
@@ -54,7 +49,7 @@ describe('shortcut sections', () => {
     expect(global).toHaveLength(1);
     expect(global[0].entries).toEqual(expect.arrayContaining([...GENERAL_SHORTCUTS]));
     const empty = sectionsWithGeneral([]);
-    expect(empty).toEqual([expect.objectContaining({ id: 'global', entries: GENERAL_SHORTCUTS })]);
+    expect(empty).toEqual([expect.objectContaining({ id: 'global', entries: GENERAL_SHORTCUTS }), expect.objectContaining({ id: 'tabs' })]);
   });
 });
 
@@ -64,5 +59,28 @@ describe('the composer section of the shortcut list', () => {
     const keys = MAIL_SHORTCUTS.composer.map((entry) => entry.key);
     expect(keys).toEqual(expect.arrayContaining(['Mod + S', 'Mod + K', 'Mod + Shift + C', 'Mod + Shift + B']));
     expect(keys.filter((key) => /^[a-z]$/i.test(key))).toEqual([]);
+  });
+});
+
+// The shortcuts help shows " / " as "or" between whole keys. "Shift + ↓ / ↑"
+// read as "Shift + ↓ or ↑", which says plain ↑ also extends the selection.
+// Unrelated keys may mix ("F5 / Mod + R", "/ / Mod + F"); arrows may not.
+
+const ARROWS = ['↑', '↓', '←', '→'];
+const isArrow = (key: string) => ARROWS.includes(key);
+const endsInArrow = (key: string) => ARROWS.some((arrow) => key.endsWith(` + ${arrow}`));
+
+describe('shortcut alternatives', () => {
+  it('spell out the modifier in every alternative', () => {
+    const bad: string[] = [];
+    for (const app of SHORTCUT_APPS) {
+      for (const section of app.sections) {
+        for (const entry of section.entries) {
+          const alternatives = shortcutAlternatives(entry.key);
+          if (alternatives.some(endsInArrow) && alternatives.some(isArrow)) bad.push(`${app.id}: ${entry.key}`);
+        }
+      }
+    }
+    expect(bad).toEqual([]);
   });
 });

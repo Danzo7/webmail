@@ -3,9 +3,10 @@
 import { forwardRef, useEffect, useId, useImperativeHandle, useRef, useState, type KeyboardEvent } from 'react';
 import { useTranslations } from 'next-intl';
 import { Check, ChevronDown, LabelIcon } from '@/components/icons';
+import { useOutsidePress } from '@/hooks/use-dismiss';
 import type { ClassificationLabel } from '@/lib/admin/organisation-policy';
-import { textColorOn } from '@/lib/classification/labels';
-import { cn } from '@/lib/utils';
+import { cn } from '@/lib/cn';
+import { blackOrWhiteOn } from '@/lib/color-transform';
 
 export interface ClassificationPickerHandle {
   /** Opens the picker with the focus on it (Send without a required label). */
@@ -37,6 +38,7 @@ export const ClassificationLabelPicker = forwardRef<ClassificationPickerHandle, 
   const [open, setOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const groupRef = useRef<HTMLDivElement>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
   const options: Array<ClassificationLabel | null> = required ? labels : [null, ...labels];
   const selectedIndex = Math.max(0, options.findIndex((o) => (o?.id ?? null) === (selected?.id ?? null)));
 
@@ -46,15 +48,12 @@ export const ClassificationLabelPicker = forwardRef<ClassificationPickerHandle, 
     if (!open) return;
     const radios = groupRef.current?.querySelectorAll<HTMLElement>('[role="radio"]');
     radios?.[selectedIndex]?.focus();
-    const onDown = (e: MouseEvent) => {
-      const target = e.target as Node;
-      if (!groupRef.current?.parentElement?.contains(target)) setOpen(false);
-    };
-    document.addEventListener('mousedown', onDown);
-    return () => document.removeEventListener('mousedown', onDown);
     // Focus only when it opens.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
+  // The chip counts as inside: a press on it to close the picker would
+  // otherwise close it here and open it again with the click that follows.
+  useOutsidePress(open, [panelRef, triggerRef], () => setOpen(false));
 
   const close = () => {
     setOpen(false);
@@ -123,7 +122,7 @@ export const ClassificationLabelPicker = forwardRef<ClassificationPickerHandle, 
           selected ? 'border-transparent' : 'border-dashed border-border text-muted-foreground hover:bg-muted',
           invalid && !selected && 'border-destructive text-destructive animate-pulse',
         )}
-        style={selected ? { backgroundColor: selected.color, color: textColorOn(selected.color) } : undefined}
+        style={selected ? { backgroundColor: selected.color, color: blackOrWhiteOn(selected.color) } : undefined}
       >
         <LabelIcon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
         <span className="truncate">{name}</span>
@@ -131,6 +130,7 @@ export const ClassificationLabelPicker = forwardRef<ClassificationPickerHandle, 
       </button>
       {open && (
         <div
+          ref={panelRef}
           role="dialog"
           aria-label={t('picker_label')}
           className="absolute end-0 top-full z-50 mt-1 w-72 max-w-[calc(100vw-2rem)] rounded-md border border-border bg-popover p-1 text-popover-foreground shadow-lg max-md:start-0 max-md:end-auto"

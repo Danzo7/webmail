@@ -8,6 +8,7 @@
 import { emailHooks } from './plugin-hooks';
 import type { ExternalSearchResult, SearchResultEmail } from './plugin-types';
 import { parseSearchSnippet } from './search-snippet';
+import { escapeHtmlText } from './html-escape';
 
 /** An entry as the host keeps it: checked, with the plugin that gave it. */
 export interface ProvidedSearchResult extends ExternalSearchResult {
@@ -26,15 +27,10 @@ const MAX_DATE = 40;
 /** JMAP ids are at most 255 octets (RFC 8620 §1.2). */
 const MAX_ID = 255;
 
-function text(value: unknown, max: number): string {
+export function text(value: unknown, max: number): string {
   if (typeof value !== 'string') return '';
   const flat = value.replace(/\s+/g, ' ').trim();
   return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
-}
-
-/** `&`, `<` and `>` escaped as SearchSnippet/get escapes them, so parseSearchSnippet reads the text back as written. */
-function escaped(value: string): string {
-  return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
 /**
@@ -57,12 +53,15 @@ function markedText(value: unknown, max: number): string {
   for (const { text: part, marked } of segments) {
     const kept = part.slice(0, left);
     left -= kept.length;
-    if (kept) out += marked ? `<mark>${escaped(kept)}</mark>` : escaped(kept);
+    // Escaped as SearchSnippet/get escapes text (`&`, `<`, `>`), so
+    // parseSearchSnippet reads it back as written.
+    if (kept) out += marked ? `<mark>${escapeHtmlText(kept)}</mark>` : escapeHtmlText(kept);
   }
   return length > max ? `${out}…` : out;
 }
 
-function jmapId(value: unknown): string | null {
+/** A JMAP id, or null for anything that is not one. */
+export function jmapId(value: unknown): string | null {
   return typeof value === 'string' && value.length > 0 && value.length <= MAX_ID ? value : null;
 }
 

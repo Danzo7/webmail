@@ -1,3 +1,5 @@
+import { comparableAddress, comparableBaseAddress, uniqueAddresses } from '@/lib/rfc5322-mailbox';
+
 export interface ReplyAddress {
   email?: string;
   name?: string;
@@ -16,32 +18,16 @@ export interface ReplyRecipientsResult {
   cc: ReplyAddress[];
 }
 
-function normalize(email: string): string {
-  return email.trim().toLowerCase();
-}
-
-function normalizeBase(email: string): string {
-  const normalized = normalize(email);
-  const at = normalized.indexOf('@');
-  if (at <= 0) return normalized;
-
-  const local = normalized.slice(0, at);
-  const domain = normalized.slice(at + 1);
-  const plus = local.indexOf('+');
-
-  return `${plus >= 0 ? local.slice(0, plus) : local}@${domain}`;
-}
-
 /**
  * Does `email` belong to the user? Matches exactly first, then with `+tag`
  * sub-addressing stripped (info+news@ is still info@).
  */
 function isOwnAddress(email: string | undefined, ownEmails: string[]): boolean {
   if (!email?.trim()) return false;
-  const exact = normalize(email);
-  if (ownEmails.some((own) => normalize(own) === exact)) return true;
-  const base = normalizeBase(email);
-  return ownEmails.some((own) => normalizeBase(own) === base);
+  const exact = comparableAddress(email);
+  if (ownEmails.some((own) => comparableAddress(own) === exact)) return true;
+  const base = comparableBaseAddress(email);
+  return ownEmails.some((own) => comparableBaseAddress(own) === base);
 }
 
 /**
@@ -56,17 +42,7 @@ export function ownReplyAddresses(
   identityEmails: (string | undefined | null)[],
   accountAddresses: (string | undefined | null)[] = [],
 ): string[] {
-  const seen = new Set<string>();
-  const result: string[] = [];
-  for (const email of [...identityEmails, ...accountAddresses]) {
-    const trimmed = email?.trim();
-    if (!trimmed || !trimmed.includes('@')) continue;
-    const key = normalize(trimmed);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    result.push(trimmed);
-  }
-  return result;
+  return uniqueAddresses(identityEmails, accountAddresses).filter((email) => email.includes('@'));
 }
 
 /**
@@ -76,6 +52,18 @@ export function ownReplyAddresses(
  */
 export function isSelfSent(source: ReplySource | undefined, ownEmails: string[]): boolean {
   return isOwnAddress(source?.from?.[0]?.email, ownEmails);
+}
+
+/** Every address once, ignoring case: first within To, then Cc without those already in To. */
+function withoutRepeats({ to, cc }: ReplyRecipientsResult): ReplyRecipientsResult {
+  const seen = new Set<string>();
+  const once = (list: ReplyAddress[]) => list.filter(({ email }) => {
+    const key = comparableAddress(email ?? '');
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  return { to: once(to), cc: once(cc) };
 }
 
 /**
@@ -119,10 +107,10 @@ export function buildReplyRecipients(
   if (!externalReplyTo.length && isSelfSent(source, selfSentEmails)) {
     const originalTo = withEmail(source.to);
     if (originalTo.length > 0) {
-      return {
+      return withoutRepeats({
         to: originalTo,
         cc: mode === 'replyAll' ? withEmail(source.cc) : [],
-      };
+      });
     }
   }
 
@@ -131,14 +119,23 @@ export function buildReplyRecipients(
     : (source.from?.[0]?.email ? [source.from[0]] : []);
 
   if (mode === 'reply') {
-    return { to: replyTarget, cc: [] };
+    return withoutRepeats({ to: replyTarget, cc: [] });
   }
 
   const others = (list: ReplyAddress[] | undefined) =>
     withEmail(list).filter((r) => !isOwnAddress(r.email, ownEmails));
 
-  return {
+  return withoutRepeats({
     to: [...replyTarget, ...others(source.to)],
     cc: others(source.cc),
+  });
+}
+
+/** Whether a reply to all goes to more people than a reply. */
+export function replyAllReachesMore(source: ReplySource | undefined, ownEmails: string[]): boolean {
+  const count = (mode: 'reply' | 'replyAll') => {
+    const { to, cc } = buildReplyRecipients(source, mode, ownEmails);
+    return new Set([...to, ...cc].map(({ email }) => comparableAddress(email ?? ''))).size;
   };
+  return count('replyAll') > count('reply');
 }

@@ -4,10 +4,10 @@ import {
   appendHtmlSignature,
   appendPlainTextSignature,
   getPlainTextSignature,
-  hasMeaningfulHtmlBody,
   plainTextBodyHasSignature,
   plainTextBodyWithoutSignature,
 } from '../signature-utils';
+import { hasMeaningfulHtmlBody } from '@/lib/meaningful-html';
 
 describe('signature-utils', () => {
   describe('getPlainTextSignature', () => {
@@ -75,6 +75,15 @@ describe('signature-utils', () => {
     it('handles a body written without the "-- " separator', () => {
       const saved = appendPlainTextSignature('Hello Mr.', identity, { separator: false });
       expect(plainTextBodyWithoutSignature(saved, identity)).toBe('Hello Mr.');
+    });
+
+    it('keeps hyphens that end the last line the user wrote', () => {
+      for (const text of ['B--', 'Hello\n----------', 'See you -- ']) {
+        const saved = appendPlainTextSignature(text, identity, { separator: false });
+        expect(plainTextBodyWithoutSignature(saved, identity)).toBe(text.trimEnd());
+      }
+      const separated = appendPlainTextSignature('Hello\n----------', identity);
+      expect(plainTextBodyWithoutSignature(separated, identity)).toBe('Hello\n----------');
     });
 
     it('leaves a body that does not end with the signature untouched', () => {

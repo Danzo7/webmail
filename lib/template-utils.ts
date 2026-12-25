@@ -1,7 +1,11 @@
-import { escapeHtml, sanitizeEmailHtml } from './email-sanitization';
-import type { EmailTemplate } from './template-types';
+import { base64ToBytes } from './base64url';
+import { sanitizeEmailHtml } from './email-sanitization';
+import { parseHtmlSafely } from './email-text';
+import { escapeHtml } from './html-escape';
+import type { EmailTemplate, TemplateSender } from './template-types';
 import { BUILT_IN_PLACEHOLDERS } from './template-types';
-import { generateUUID } from './utils';
+import { generateUUID } from './uuid';
+import { isValidEmail } from './validation';
 
 // {{name}} or {{name:default}}. In a subject or a plain body the default is
 // text and may hold "<" and ">" ({{contact:Jane <jane@x.com>}}). In an HTML
@@ -12,6 +16,16 @@ const HTML_PLACEHOLDER_REGEX = /\{\{(\w+)(?::([^{}<>\n]*))?\}\}/g;
 const MAX_TEMPLATE_NAME_LENGTH = 200;
 
 const placeholderRegex = (html?: boolean) => (html ? HTML_PLACEHOLDER_REGEX : TEXT_PLACEHOLDER_REGEX);
+
+/** A shared template's sender, if it names a real address and a known mode. */
+export function parseTemplateSender(value: unknown): TemplateSender | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const raw = value as Record<string, unknown>;
+  if (raw.mode !== 'mailbox' && raw.mode !== 'static') return undefined;
+  if (typeof raw.email !== 'string') return undefined;
+  const email = raw.email.trim();
+  return isValidEmail(email) ? { mode: raw.mode, email } : undefined;
+}
 
 export function extractPlaceholders(text: string, options: { html?: boolean } = {}): string[] {
   const matches = new Set<string>();
@@ -36,10 +50,6 @@ export function substitutePlaceholders(
     if (values[name] === undefined) return full;
     return options.html ? escapeHtml(values[name]) : values[name];
   });
-}
-
-export function hasUnresolvedPlaceholders(text: string, options: { html?: boolean } = {}): boolean {
-  return new RegExp(placeholderRegex(options.html).source).test(text);
 }
 
 export function validateTemplateName(name: string): string | null {
@@ -90,7 +100,7 @@ export function getPlaceholderDefaults(template: EmailTemplate): Map<string, str
   const collect = (text: string, html: boolean) => {
     for (const [, name, value] of text.matchAll(placeholderRegex(html))) {
       if (value === undefined || defaults.has(name)) continue;
-      defaults.set(name, html ? new DOMParser().parseFromString(value, 'text/html').body.textContent ?? '' : value);
+      defaults.set(name, html ? parseHtmlSafely(value).body.textContent ?? '' : value);
     }
   };
   collect(template.subject, false);
@@ -121,7 +131,7 @@ const SIGNATURE_END_SELECTOR = '[data-signature-block="end"]';
 // message content, so splice the template above the signature range instead
 // of overwriting the whole body.
 export function spliceTemplateAboveSignature(prevHtml: string, templateHtml: string): string {
-  const doc = new DOMParser().parseFromString(prevHtml, 'text/html');
+  const doc = parseHtmlSafely(prevHtml);
   const startEl = doc.querySelector(SIGNATURE_START_SELECTOR);
   if (!startEl) return templateHtml;
   const endEl = doc.querySelector(SIGNATURE_END_SELECTOR);
@@ -145,7 +155,7 @@ export function spliceTemplateAboveSignature(prevHtml: string, templateHtml: str
 export function composeBodyHasUserContent(prevHtml: string): boolean {
   if (!prevHtml.trim()) return false;
 
-  const doc = new DOMParser().parseFromString(prevHtml, 'text/html');
+  const doc = parseHtmlSafely(prevHtml);
   const startEl = doc.querySelector(SIGNATURE_START_SELECTOR);
   if (startEl) {
     // Drop the signature range [start … end] inclusive, mirroring the
@@ -172,8 +182,7 @@ function dataImageFile(src: string, name: string): File | null {
   const match = DATA_IMAGE.exec(src);
   if (!match) return null;
   try {
-    const binary = atob(match[2].replace(/\s+/g, ''));
-    const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
+    const bytes = base64ToBytes(match[2].replace(/\s+/g, ''));
     const type = match[1].toLowerCase();
     return new File([bytes], `${name}.${type.slice('image/'.length).replace('jpeg', 'jpg')}`, { type });
   } catch {
@@ -193,7 +202,7 @@ export async function embedTemplateImages(
   upload: (file: File) => Promise<{ cid: string } | null>,
 ): Promise<string> {
   if (!/<img\b[^>]*\bsrc\s*=\s*["']?\s*data:image\//i.test(html)) return html;
-  const doc = new DOMParser().parseFromString(`<body>${html}</body>`, 'text/html');
+  const doc = parseHtmlSafely(`<body>${html}</body>`);
   const images = Array.from(doc.querySelectorAll('img[src]'))
     .map((img) => ({ img, src: img.getAttribute('src')!.trim() }))
     .filter(({ src }) => DATA_IMAGE.test(src));
@@ -259,13 +268,27 @@ export interface ImportResult {
 // below, synced templates keep their ids so the same template converges to a
 // single entry across devices instead of duplicating on every server load.
 
-// The merge itself lives in template-merge so the settings API route can use
-// it without pulling DOMPurify into the server bundle.
-export {
-  mergeSyncedTemplates,
-  TEMPLATE_TOMBSTONE_TTL_MS,
-  type SyncedTemplateState,
-} from './template-merge';
+/** A template's own fields from a synced blob or an import file, cleaned. */
+function templateContent(t: Record<string, unknown>): Omit<EmailTemplate, 'id' | 'createdAt' | 'updatedAt'> {
+  const recipients = t.defaultRecipients as Record<string, unknown> | undefined;
+  return {
+    name: sanitizeText(t.name),
+    subject: sanitizeText(t.subject),
+    body: t.isHTML ? sanitizeTemplateHtml(t.body) : sanitizeText(t.body),
+    isHTML: Boolean(t.isHTML),
+    category: sanitizeText(t.category),
+    defaultRecipients: recipients && typeof recipients === 'object'
+      ? {
+          to: Array.isArray(recipients.to) ? (recipients.to as string[]).map(String) : undefined,
+          cc: Array.isArray(recipients.cc) ? (recipients.cc as string[]).map(String) : undefined,
+          bcc: Array.isArray(recipients.bcc) ? (recipients.bcc as string[]).map(String) : undefined,
+        }
+      : undefined,
+    identityId: typeof t.identityId === 'string' ? t.identityId : undefined,
+    sender: parseTemplateSender(t.sender),
+    isFavorite: Boolean(t.isFavorite),
+  };
+}
 
 /** `createdAt` / `updatedAt` of a synced template that has none. */
 const UNKNOWN_TIME = new Date(0).toISOString();
@@ -288,27 +311,13 @@ export function parseSyncedTemplates(value: unknown): EmailTemplate[] | null {
     if (typeof t.name !== 'string' || !t.name.trim()) continue;
     seen.add(t.id);
 
-    const recipients = t.defaultRecipients as Record<string, unknown> | undefined;
     // A fixed time, not now: a copy without a date must never win a merge
     // by `updatedAt` against one that has a date.
     const now = UNKNOWN_TIME;
 
     templates.push({
       id: t.id,
-      name: sanitizeText(t.name),
-      subject: sanitizeText(t.subject),
-      body: t.isHTML ? sanitizeTemplateHtml(t.body) : sanitizeText(t.body),
-      isHTML: Boolean(t.isHTML),
-      category: sanitizeText(t.category),
-      defaultRecipients: recipients && typeof recipients === 'object'
-        ? {
-            to: Array.isArray(recipients.to) ? (recipients.to as string[]).map(String) : undefined,
-            cc: Array.isArray(recipients.cc) ? (recipients.cc as string[]).map(String) : undefined,
-            bcc: Array.isArray(recipients.bcc) ? (recipients.bcc as string[]).map(String) : undefined,
-          }
-        : undefined,
-      identityId: typeof t.identityId === 'string' ? t.identityId : undefined,
-      isFavorite: Boolean(t.isFavorite),
+      ...templateContent(t),
       createdAt: typeof t.createdAt === 'string' ? t.createdAt : now,
       updatedAt: typeof t.updatedAt === 'string' ? t.updatedAt : now,
     });
@@ -369,24 +378,9 @@ export function importTemplates(json: string): ImportResult {
       continue;
     }
 
-    const recipients = t.defaultRecipients as Record<string, unknown> | undefined;
-
     templates.push({
       id: generateUUID(),
-      name: sanitizeText(t.name),
-      subject: sanitizeText(t.subject),
-      body: t.isHTML ? sanitizeTemplateHtml(t.body) : sanitizeText(t.body),
-      isHTML: Boolean(t.isHTML),
-      category: sanitizeText(t.category),
-      defaultRecipients: recipients && typeof recipients === 'object'
-        ? {
-            to: Array.isArray(recipients.to) ? (recipients.to as string[]).map(String) : undefined,
-            cc: Array.isArray(recipients.cc) ? (recipients.cc as string[]).map(String) : undefined,
-            bcc: Array.isArray(recipients.bcc) ? (recipients.bcc as string[]).map(String) : undefined,
-          }
-        : undefined,
-      identityId: typeof t.identityId === 'string' ? t.identityId : undefined,
-      isFavorite: Boolean(t.isFavorite),
+      ...templateContent(t),
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     });

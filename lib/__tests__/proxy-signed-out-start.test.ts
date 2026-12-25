@@ -98,14 +98,6 @@ describe('proxy: a signed-out first visit goes straight to the sign-in page', ()
 });
 
 describe('proxy: nothing changes for anyone the redirect is not for', () => {
-  it('starts the mail view for a remembered session, password or OAuth', async () => {
-    for (const cookie of ['jmap_session_0=abc', 'jmap_session_1=abc', 'jmap_rt=x; jmap_rts=y', 'jmap_signed_in=1', 'jmap_impersonation=g']) {
-      const response = await load('https://mail.example.com/', { cookie });
-      expect(response.status, cookie).not.toBe(307);
-      expect(response.headers.get('location'), cookie).toBeNull();
-    }
-  });
-
   it('leaves the OAuth and SSO callbacks, deep links and hand-offs alone', async () => {
     for (const url of [
       'https://mail.example.com/en/auth/callback?code=abc&state=xyz',
@@ -127,6 +119,30 @@ describe('proxy: nothing changes for anyone the redirect is not for', () => {
     for (const url of ['https://mail.example.com/admin', 'https://mail.example.com/admin/login', 'https://mail.example.com/admin/plugins']) {
       const response = await load(url);
       expect(response.headers.get('location') ?? '', url).not.toContain('/login');
+    }
+  });
+});
+
+describe('proxy: public poll links', () => {
+  it('keeps guest ballots outside the locale tree', async () => {
+    intlMode = 'redirect';
+    for (const path of ['/poll', '/poll/', '/book', '/book/']) {
+      const response = await load('https://mail.example.com' + path);
+      expect(response.headers.get('location')).toBeNull();
+      expect(response.headers.get('x-middleware-rewrite')).toBeNull();
+    }
+  });
+});
+
+describe('proxy: the open-link page', () => {
+  // Where a message link lands when the browser skips the reader frame's
+  // click listener. next-intl would send it to /en/open-link, which 404s.
+  it('stays outside the locale tree', async () => {
+    intlMode = 'redirect';
+    for (const url of ['https://mail.example.com/open-link', 'https://mail.example.com/open-link/']) {
+      const response = await load(url);
+      expect(response.headers.get('location'), url).toBeNull();
+      expect(response.headers.get('x-middleware-rewrite'), url).toBeNull();
     }
   });
 });

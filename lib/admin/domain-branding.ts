@@ -15,6 +15,7 @@ export const BRANDING_OVERRIDE_KEYS = [
   'appDescription',
   'faviconUrl',
   'pwaIconUrl',
+  'notificationBadgeUrl',
   'pwaScreenshotMobileUrl',
   'pwaScreenshotDesktopUrl',
   'pwaThemeColor',
@@ -28,6 +29,7 @@ export const BRANDING_OVERRIDE_KEYS = [
   'loginPrivacyPolicyUrl',
   'loginWebsiteUrl',
   'loginUsernamePlaceholder',
+  'loginForgotPasswordUrl',
   'loginLayout',
   'loginBackgroundLightUrl',
   'loginBackgroundDarkUrl',
@@ -56,7 +58,7 @@ export interface BrandPalette {
   dark?: Partial<Record<BrandPaletteToken, string>>;
 }
 
-export interface DomainBrandingEntry {
+export interface DomainBrandingEntry extends Partial<Record<BrandingOverrideKey, string>> {
   /**
    * Hostname this entry applies to. Either an exact host like
    * "mail.example.com" or a wildcard like "*.example.com" (matches any
@@ -64,44 +66,26 @@ export interface DomainBrandingEntry {
    * stripped on parse.
    */
   host: string;
-  appName?: string;
-  appShortName?: string;
-  appDescription?: string;
-  faviconUrl?: string;
-  pwaIconUrl?: string;
-  pwaScreenshotMobileUrl?: string;
-  pwaScreenshotDesktopUrl?: string;
-  pwaThemeColor?: string;
-  pwaBackgroundColor?: string;
-  appLogoLightUrl?: string;
-  appLogoDarkUrl?: string;
-  loginLogoLightUrl?: string;
-  loginLogoDarkUrl?: string;
-  loginCompanyName?: string;
-  loginImprintUrl?: string;
-  loginPrivacyPolicyUrl?: string;
-  loginWebsiteUrl?: string;
-  loginUsernamePlaceholder?: string;
-  loginLayout?: string;
-  loginBackgroundLightUrl?: string;
-  loginBackgroundDarkUrl?: string;
-  loginBackgroundDim?: string;
-  loginBackgroundBlur?: string;
-  accessibilityStatementUrl?: string;
-  accessibilityFeedbackUrl?: string;
-  helpUrl?: string;
-  easyReadUrl?: string;
-  signLanguageUrl?: string;
   palette?: BrandPalette;
+  /**
+   * The id of the JMAP_SERVERS entry this host signs in to; its sign-in page
+   * offers no other (lib/admin/login-server.ts, #2273).
+   */
+  loginServerId?: string;
 }
 
-// Accepts plain hostnames (foo, foo.bar, foo.bar.baz) and one-level wildcards
-// at the leftmost label (*.example.com). Rejects IPs, scheme/path/userinfo,
-// and embedded wildcards.
+// Accepts plain hostnames (foo, foo.bar, foo.bar.baz) and IPv4 addresses, and
+// a wildcard as the leftmost label (*.example.com). Rejects IPv6 addresses,
+// scheme/path/userinfo, and embedded wildcards.
 const HOST_RE = /^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/;
 
 // Hex colours only: the values are written into a <style> element.
 const HEX_COLOR_RE = /^#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i;
+
+/** Whether a palette value is kept: a hex colour (#rgb, #rgba, #rrggbb or #rrggbbaa). */
+export function isBrandPaletteColor(value: string): boolean {
+  return HEX_COLOR_RE.test(value.trim());
+}
 
 function parsePaletteMode(raw: unknown): BrandPalette['light'] {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
@@ -140,7 +124,8 @@ export function brandPaletteCss(palette: BrandPalette | undefined): string {
   return decls.length > 0 ? `:root{${decls.join(';')}}` : '';
 }
 
-function normalizeHost(host: string): string {
+/** A hostname as entries are keyed: trimmed, lower-cased, without a trailing dot. */
+export function normalizeHost(host: string): string {
   return host.trim().toLowerCase().replace(/\.+$/, '');
 }
 
@@ -179,6 +164,9 @@ export function parseDomainBranding(raw: unknown): DomainBrandingEntry[] {
     }
     const palette = parsePalette(rec.palette);
     if (palette) entry.palette = palette;
+    // Kept even when no server has this id: login-server.ts reports it.
+    const loginServerId = typeof rec.loginServerId === 'string' ? rec.loginServerId.trim() : '';
+    if (loginServerId) entry.loginServerId = loginServerId;
     out.push(entry);
   }
   return out;

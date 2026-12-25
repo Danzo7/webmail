@@ -25,6 +25,7 @@ const hoisted = vi.hoisted(() => {
     getUsername: () => 'me@example.org',
     getAccountId: () => 'acc',
     resolveSendAccountId: async () => 'acc',
+    getMaxSizeUpload: () => 0,
     copyBlobs: async () => ({}),
     sendEmail: vi.fn(async () => ({ scheduled: false })),
     submitRawEmail: vi.fn(async () => ({ scheduled: false })),
@@ -54,11 +55,15 @@ vi.mock('@/stores/email-store', () => ({
     (sel?: (s: typeof hoisted.store) => unknown) => (sel ? sel(hoisted.store) : hoisted.store),
     { getState: () => hoisted.store },
   ),
+}));
+vi.mock('@/stores/email/routing', async (importOriginal) => ({
+  ...(await importOriginal<object>()),
   resolveEmailActionContext: () => ({ client: hoisted.client, mailboxes: [], accountId: undefined }),
 }));
 
 const { PhishingReportHost } = await import('../phishing-report-host');
 const { requestPhishingReport } = await import('@/hooks/use-phishing-report');
+const { useEmailStore } = await import('@/stores/email-store');
 
 function setAddress(address: string, format: 'forward' | 'arf' = 'forward') {
   usePolicyStore.setState({
@@ -83,25 +88,39 @@ describe('Report phishing', () => {
   it('asks nothing while the admin set no address', () => {
     setAddress('');
     render(<PhishingReportHost />);
-    act(() => requestPhishingReport([e1], 'inbox'));
+    act(() => requestPhishingReport(useEmailStore.getState, [e1], 'inbox'));
     expect(screen.queryByTestId('phishing-report-dialog')).toBeNull();
   });
 
   it('names the address and sends nothing on Cancel or Escape', () => {
     render(<PhishingReportHost />);
-    act(() => requestPhishingReport([e1], 'inbox'));
+    act(() => requestPhishingReport(useEmailStore.getState, [e1], 'inbox'));
     expect(screen.getByRole('alertdialog').textContent).toContain('confirm_message');
     fireEvent.click(screen.getByTestId('phishing-report-cancel'));
     expect(screen.queryByTestId('phishing-report-dialog')).toBeNull();
-    act(() => requestPhishingReport([e1], 'inbox'));
+    act(() => requestPhishingReport(useEmailStore.getState, [e1], 'inbox'));
     fireEvent.keyDown(screen.getByRole('alertdialog'), { key: 'Escape' });
     expect(screen.queryByTestId('phishing-report-dialog')).toBeNull();
     expect(hoisted.client.sendEmail).not.toHaveBeenCalled();
   });
 
+  it('gives the focus to the menu’s button on close, not back to the menu item it was opened from', () => {
+    render(
+      <>
+        <button type="button" aria-haspopup="menu" aria-expanded="true">More</button>
+        <div role="menu"><button type="button" role="menuitem">Report phishing</button></div>
+        <PhishingReportHost />
+      </>,
+    );
+    screen.getByRole('menuitem').focus();
+    act(() => requestPhishingReport(useEmailStore.getState, [e1], 'inbox'));
+    fireEvent.click(screen.getByTestId('phishing-report-cancel'));
+    expect(document.activeElement).toBe(screen.getByText('More'));
+  });
+
   it('sends one report per message, moves each to Junk with $phishing, and undoes the move', async () => {
     render(<PhishingReportHost />);
-    act(() => requestPhishingReport([e1, e2], 'inbox'));
+    act(() => requestPhishingReport(useEmailStore.getState, [e1, e2], 'inbox'));
     await act(async () => { fireEvent.click(screen.getByTestId('phishing-report-confirm')); });
     expect(hoisted.client.sendEmail).toHaveBeenCalledTimes(2);
     expect((hoisted.client.sendEmail.mock.calls as unknown[][]).map((c) => c[1])).toEqual(['Phishing: Parcel', 'Phishing: Invoice']);
@@ -119,7 +138,7 @@ describe('Report phishing', () => {
   it('says so when the report went but the move to Junk failed', async () => {
     hoisted.store.markAsSpam.mockRejectedValueOnce(new Error('forbidden'));
     render(<PhishingReportHost />);
-    act(() => requestPhishingReport([e1], 'inbox'));
+    act(() => requestPhishingReport(useEmailStore.getState, [e1], 'inbox'));
     await act(async () => { fireEvent.click(screen.getByTestId('phishing-report-confirm')); });
     expect(hoisted.client.sendEmail).toHaveBeenCalledTimes(1);
     expect(useToastStore.getState().toasts.at(-1)).toMatchObject({ type: 'warning', title: 'not_moved' });
@@ -128,7 +147,7 @@ describe('Report phishing', () => {
   it('moves a message the list does not hold straight through its account', async () => {
     hoisted.store.emails = [];
     render(<PhishingReportHost />);
-    act(() => requestPhishingReport([e1], 'inbox'));
+    act(() => requestPhishingReport(useEmailStore.getState, [e1], 'inbox'));
     await act(async () => { fireEvent.click(screen.getByTestId('phishing-report-confirm')); });
     expect(hoisted.client.markAsSpam).toHaveBeenCalledWith('e1', undefined, true, ['$phishing']);
     await act(async () => { useToastStore.getState().toasts.at(-1)!.action!.onClick(); });
@@ -138,7 +157,7 @@ describe('Report phishing', () => {
   it('sends an ARF report raw when the admin picked ARF', async () => {
     setAddress('abuse@example.org', 'arf');
     render(<PhishingReportHost />);
-    act(() => requestPhishingReport([e1], 'inbox'));
+    act(() => requestPhishingReport(useEmailStore.getState, [e1], 'inbox'));
     await act(async () => { fireEvent.click(screen.getByTestId('phishing-report-confirm')); });
     await waitFor(() => expect(hoisted.client.submitRawEmail).toHaveBeenCalledTimes(1));
     expect(hoisted.client.sendEmail).not.toHaveBeenCalled();
@@ -149,7 +168,7 @@ describe('Report phishing', () => {
 
   it('says how many came back when only some could be moved back', async () => {
     render(<PhishingReportHost />);
-    act(() => requestPhishingReport([e1, e2], 'inbox'));
+    act(() => requestPhishingReport(useEmailStore.getState, [e1, e2], 'inbox'));
     await act(async () => { fireEvent.click(screen.getByTestId('phishing-report-confirm')); });
     hoisted.store.undoSpam.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
     await act(async () => { useToastStore.getState().toasts.at(-1)!.action!.onClick(); });
@@ -161,7 +180,7 @@ describe('Report phishing', () => {
 
   it('marks the reported messages for every open view, and unmarks them on Undo', async () => {
     render(<PhishingReportHost />);
-    act(() => requestPhishingReport([e1], 'inbox'));
+    act(() => requestPhishingReport(useEmailStore.getState, [e1], 'inbox'));
     await act(async () => { fireEvent.click(screen.getByTestId('phishing-report-confirm')); });
     expect(usePhishingReportStore.getState().reported).toEqual({ e1: true });
     await act(async () => { useToastStore.getState().toasts.at(-1)!.action!.onClick(); });
@@ -174,7 +193,7 @@ describe('Report phishing', () => {
     const off = emailHooks.onBeforeEmailSpamToggle.register('test-plugin', async () => false);
     try {
       render(<PhishingReportHost />);
-      act(() => requestPhishingReport([e1], 'inbox'));
+      act(() => requestPhishingReport(useEmailStore.getState, [e1], 'inbox'));
       await act(async () => { fireEvent.click(screen.getByTestId('phishing-report-confirm')); });
       expect(hoisted.client.sendEmail).toHaveBeenCalledTimes(1);
       expect(hoisted.client.markAsSpam).not.toHaveBeenCalled();
@@ -186,13 +205,13 @@ describe('Report phishing', () => {
 
   it('skips the user\u2019s own sent mail found by search', () => {
     render(<PhishingReportHost />);
-    act(() => requestPhishingReport([{ ...e1, mailboxIds: { 'sent-box': true } } as Email], null));
+    act(() => requestPhishingReport(useEmailStore.getState, [{ ...e1, mailboxIds: { 'sent-box': true } } as Email], null));
     expect(screen.queryByTestId('phishing-report-dialog')).toBeNull();
   });
 
   it('skips messages of your own folders', () => {
     render(<PhishingReportHost />);
-    act(() => requestPhishingReport([e1], 'sent'));
+    act(() => requestPhishingReport(useEmailStore.getState, [e1], 'sent'));
     expect(screen.queryByTestId('phishing-report-dialog')).toBeNull();
   });
 });

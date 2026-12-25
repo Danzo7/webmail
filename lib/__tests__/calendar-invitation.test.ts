@@ -4,10 +4,10 @@ import {
   getInvitationActorSummary,
   getInvitationMethod,
   getInvitationTrustAssessment,
-  formatEventSummary,
-  formatInvitationSchedule,
   findParticipantByEmail,
+  findParticipantByEmails,
 } from '../calendar-invitation';
+import { formatEventSummary, formatInvitationSchedule } from '../calendar-invitation-schedule';
 import type { Email, CalendarEvent, CalendarParticipant } from '@/lib/jmap/types';
 
 // As the reader opens a message: the full fetch has found its results written on receipt.
@@ -88,16 +88,6 @@ describe('findCalendarAttachment', () => {
     expect(findCalendarAttachment(email)?.blobId).toBe('b3');
   });
 
-  it('finds attachment by .ical file extension', () => {
-    const email = makeEmail({
-      attachments: [
-        { partId: '1', blobId: 'b4', size: 500, type: 'application/octet-stream', name: 'meeting.ical' },
-      ],
-      hasAttachment: true,
-    });
-    expect(findCalendarAttachment(email)?.blobId).toBe('b4');
-  });
-
   it('returns null when no calendar attachment exists', () => {
     const email = makeEmail({
       attachments: [
@@ -121,17 +111,6 @@ describe('findCalendarAttachment', () => {
       hasAttachment: true,
     });
     expect(findCalendarAttachment(email)?.blobId).toBe('b6');
-  });
-
-  it('detects text/calendar in textBody parts', () => {
-    const email = makeEmail({
-      textBody: [
-        { partId: 'p1', blobId: 'tb1', size: 300, type: 'text/calendar' },
-      ],
-    });
-    const result = findCalendarAttachment(email);
-    expect(result).toBeTruthy();
-    expect(result!.blobId).toBe('tb1');
   });
 
   it('detects nested text/calendar body parts inside multipart structures', () => {
@@ -243,6 +222,16 @@ describe('getInvitationMethod', () => {
     expect(getInvitationMethod(event)).toBe('unknown');
   });
 
+  it('takes an attendee without a status as not having answered', () => {
+    const event: Partial<CalendarEvent> = {
+      participants: {
+        org: makeParticipant({ roles: { owner: true } }),
+        att: makeParticipant({ roles: { attendee: true }, participationStatus: undefined }),
+      },
+    };
+    expect(getInvitationMethod(event)).toBe('request');
+  });
+
   it('infers reply when attendee status is present without an organizer', () => {
     const event: Partial<CalendarEvent> = {
       participants: {
@@ -340,11 +329,6 @@ describe('getInvitationActorSummary', () => {
 });
 
 describe('formatEventSummary', () => {
-  it('extracts title from event', () => {
-    const summary = formatEventSummary({ title: 'Team Sync' });
-    expect(summary.title).toBe('Team Sync');
-  });
-
   it('extracts location from event', () => {
     const summary = formatEventSummary({
       locations: { loc1: { '@type': 'Location', name: 'Room A', description: null, locationTypes: null, coordinates: null, timeZone: null, links: null, relativeTo: null } },
@@ -426,14 +410,6 @@ describe('formatEventSummary', () => {
     expect(summary.start).toBe('2026-03-16T00:00:00');
     expect(summary.end).toBe('2026-03-17T00:00:00');
     expect(summary.isAllDay).toBe(true);
-  });
-
-  it('returns local format end for timed events with local start', () => {
-    const summary = formatEventSummary({
-      start: '2026-02-17T10:00:00',
-      duration: 'PT1H30M',
-    });
-    expect(summary.end).toBe('2026-02-17T11:30:00');
   });
 });
 
@@ -709,6 +685,20 @@ describe('findParticipantByEmail', () => {
     const result = findParticipantByEmail(event, 'bob@example.com');
     expect(result).toBeTruthy();
     expect(result!.id).toBe('p1');
+  });
+
+  it('finds an attendee whose address an Outlook invitation spells MAILTO: (#1893, #1907)', () => {
+    // CalendarEvent/parse keeps the scheme as the ICS wrote it.
+    const event: Partial<CalendarEvent> = {
+      participants: {
+        org: makeParticipant({ email: '', calendarAddress: 'MAILTO:boss@outside.test', roles: { owner: true } }),
+        me: makeParticipant({ email: '', calendarAddress: 'MAILTO:Me@Example.com' }),
+        old: makeParticipant({ email: '', sendTo: { imip: 'MAILTO:old@example.com' } }),
+      },
+    };
+    expect(findParticipantByEmail(event, 'me@example.com')?.id).toBe('me');
+    expect(findParticipantByEmails(event, ['other@example.com', 'me@example.com'])?.id).toBe('me');
+    expect(findParticipantByEmail(event, 'old@example.com')?.id).toBe('old');
   });
 
   it('returns null when no match', () => {

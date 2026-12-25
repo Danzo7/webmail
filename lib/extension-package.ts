@@ -10,6 +10,7 @@ import { checkCredentials } from './plugin-secrets/credentials';
 import JSZip from 'jszip';
 import {
   ALL_PERMISSIONS,
+  MEDIA_PERMISSIONS,
   ALLOWED_PLUGIN_FILES,
   DEPRECATED_PERMISSIONS,
   MAX_PLUGIN_SIZE,
@@ -22,10 +23,14 @@ import {
   MAX_THEME_SKIN_BYTES,
 } from './plugin-types';
 import { sanitizeSkinCSS, sanitizeThemeCSS } from './theme-loader';
+import { stableJson } from './stable-json';
+import { compareVersions } from './version-compare';
+import { inflateEntry, ZipEntryTooLargeError } from './zip-entry';
+import { readThemeLayout } from './theme-layout';
 import { compileAdvancedTheme, isAdvancedManifest } from './theme-compiler';
 import { sanitizeApiPostPaths, sanitizeFrameOrigins, sanitizeHttpOrigins } from './extension-origins';
-
-export const EXTENSION_ID_RE = /^[a-z0-9][a-z0-9-]*[a-z0-9]$/;
+import { EXTENSION_ID_RE } from '@/lib/admin/extension-id';
+import { FIELD_TYPES, checkFieldExtras, checkOptions, listEntryProblem, listValue, selectValues, tidyListEntry, type PluginField } from './plugin-setting-fields';
 
 /** No real plugin or theme needs more files than this. */
 export const MAX_ZIP_ENTRIES = 200;
@@ -80,58 +85,17 @@ function findRoot(zip: JSZip): string {
   return '';
 }
 
-/**
- * Inflate one entry, stopping as soon as it passes `maxBytes`. The size in
- * the ZIP header is whatever the author wrote, so it can't be trusted to
- * stop a ZIP bomb; counting the inflated bytes can.
- */
+/** One entry of the package, unpacked; null when it isn't there, an error past `maxBytes`. */
 export async function readEntry(pkg: OpenedPackage, name: string, maxBytes = MAX_ENTRY_BYTES): Promise<Uint8Array | null> {
   const entry = pkg.zip.file(pkg.root + name);
   if (!entry || entry.dir) return null;
-  return new Promise<Uint8Array>((resolve, reject) => {
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    let done = false;
-    // internalStream is part of JSZip's API but missing from its typings.
-    const stream = (entry as unknown as { internalStream(type: 'uint8array'): JSZipStream }).internalStream('uint8array');
-    stream
-      .on('data', (chunk: Uint8Array) => {
-        if (done) return;
-        total += chunk.byteLength;
-        if (total > maxBytes) {
-          done = true;
-          stream.pause();
-          reject(new ExtensionPackageError(`${name} is larger than ${Math.round(maxBytes / 1024)} KB once unpacked`));
-          return;
-        }
-        chunks.push(chunk);
-      })
-      .on('error', (err: Error) => {
-        if (done) return;
-        done = true;
-        reject(new ExtensionPackageError(`Could not read ${name}: ${err.message}`));
-      })
-      .on('end', () => {
-        if (done) return;
-        done = true;
-        const out = new Uint8Array(total);
-        let offset = 0;
-        for (const c of chunks) {
-          out.set(c, offset);
-          offset += c.byteLength;
-        }
-        resolve(out);
-      })
-      .resume();
-  });
-}
-
-interface JSZipStream {
-  on(event: 'data', cb: (chunk: Uint8Array) => void): JSZipStream;
-  on(event: 'error', cb: (err: Error) => void): JSZipStream;
-  on(event: 'end', cb: () => void): JSZipStream;
-  pause(): JSZipStream;
-  resume(): JSZipStream;
+  try {
+    return await inflateEntry(entry, maxBytes);
+  } catch (err) {
+    throw new ExtensionPackageError(err instanceof ZipEntryTooLargeError
+      ? `${name} is larger than ${Math.round(maxBytes / 1024)} KB once unpacked`
+      : `Could not read ${name}: ${(err as Error).message}`);
+  }
 }
 
 export async function readText(pkg: OpenedPackage, name: string, maxBytes = MAX_ENTRY_BYTES): Promise<string | null> {
@@ -210,16 +174,7 @@ const VERSION_RE = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
 /** What an extension version looks like, for callers that take one from a request. */
 export const EXTENSION_VERSION_RE = /^(?=.{1,64}$)\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
 
-/** Compare dotted versions numerically; pre-release tags are ignored. */
-export function compareVersions(a: string, b: string): number {
-  const pa = a.split(/[-+]/)[0].split('.').map((n) => parseInt(n, 10) || 0);
-  const pb = b.split(/[-+]/)[0].split('.').map((n) => parseInt(n, 10) || 0);
-  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
-    const d = (pa[i] ?? 0) - (pb[i] ?? 0);
-    if (d !== 0) return d < 0 ? -1 : 1;
-  }
-  return 0;
-}
+export { compareVersions };
 
 function validateSettingsSchema(raw: unknown, errors: string[]): Record<string, SettingFieldSchema> | undefined {
   if (raw === undefined) return undefined;
@@ -228,6 +183,7 @@ function validateSettingsSchema(raw: unknown, errors: string[]): Record<string, 
     return undefined;
   }
   const out: Record<string, SettingFieldSchema> = {};
+  const keys = Object.keys(raw as Record<string, unknown>);
   for (const [key, field] of Object.entries(raw as Record<string, unknown>)) {
     const where = `settingsSchema.${key}`;
     if (!/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(key)) {
@@ -240,8 +196,8 @@ function validateSettingsSchema(raw: unknown, errors: string[]): Record<string, 
     }
     const f = field as Record<string, unknown>;
     const type = f.type;
-    if (type !== 'boolean' && type !== 'string' && type !== 'number' && type !== 'select') {
-      errors.push(`${where}.type must be boolean, string, number or select`);
+    if (!(FIELD_TYPES as readonly unknown[]).includes(type)) {
+      errors.push(`${where}.type must be boolean, string, number, select, secret or list`);
       continue;
     }
     if (typeof f.label !== 'string' || !f.label) {
@@ -252,15 +208,16 @@ function validateSettingsSchema(raw: unknown, errors: string[]): Record<string, 
       errors.push(`${where}.description must be a string`);
       continue;
     }
-    const entry: SettingFieldSchema = { type, label: f.label, default: f.default };
+    const entry: SettingFieldSchema = { type: type as SettingFieldSchema['type'], label: f.label, default: f.default };
     if (typeof f.description === 'string') entry.description = f.description;
+    const before = errors.length;
+    checkFieldExtras(f, where, keys, errors, entry);
+    if (errors.length > before) continue;
     if (type === 'select') {
-      if (!Array.isArray(f.options) || f.options.length === 0 || f.options.some((o) => typeof o !== 'string')) {
-        errors.push(`${where}.options must be a non-empty list of strings`);
-        continue;
-      }
-      entry.options = f.options as string[];
-      if (!entry.options.includes(f.default as string)) {
+      const options = checkOptions(f.options, where, errors);
+      if (!options) continue;
+      entry.options = options;
+      if (!selectValues(entry).includes(f.default as string)) {
         errors.push(`${where}.default must be one of its options`);
         continue;
       }
@@ -269,11 +226,22 @@ function validateSettingsSchema(raw: unknown, errors: string[]): Record<string, 
         errors.push(`${where}.default must be true or false`);
         continue;
       }
-    } else if (type === 'string') {
+    } else if (type === 'string' || type === 'secret') {
       if (typeof f.default !== 'string') {
         errors.push(`${where}.default must be a string`);
         continue;
       }
+    } else if (type === 'list') {
+      if (!Array.isArray(f.default) || f.default.some((v) => typeof v !== 'string')) {
+        errors.push(`${where}.default must be a list of strings`);
+        continue;
+      }
+      const bad = f.default.map((v) => tidyListEntry(entry, v as string)).find((v) => v && listEntryProblem(entry, v));
+      if (bad) {
+        errors.push(`${where}.default has "${bad}", which the field itself would refuse`);
+        continue;
+      }
+      entry.default = listValue(entry, f.default) ?? [];
     } else if (type === 'number') {
       for (const bound of ['min', 'max'] as const) {
         if (f[bound] !== undefined && (typeof f[bound] !== 'number' || !Number.isFinite(f[bound]))) {
@@ -296,20 +264,10 @@ function validateSettingsSchema(raw: unknown, errors: string[]): Record<string, 
   return out;
 }
 
-const CONFIG_FIELD_TYPES = new Set(['string', 'secret', 'boolean', 'number', 'select']);
+const CONFIG_FIELD_TYPES = new Set<string>(FIELD_TYPES);
 
-/** Admin-level setting a plugin declares (`configSchema`); mirrors PluginConfigField. */
-export interface ConfigFieldSchema {
-  type: 'string' | 'secret' | 'boolean' | 'number' | 'select';
-  label: string;
-  description?: string;
-  required?: boolean;
-  default?: unknown;
-  placeholder?: string;
-  options?: { label: string; value: string }[];
-  /** `type: 'string'` only: the admin form shows a full-width text box. */
-  multiline?: boolean;
-}
+/** Admin-level setting a plugin declares (`configSchema`): the same fields as a user setting, `default` optional. */
+export type ConfigFieldSchema = PluginField;
 
 function validateConfigSchema(raw: unknown, errors: string[]): Record<string, ConfigFieldSchema> | undefined {
   if (raw === undefined) return undefined;
@@ -318,6 +276,7 @@ function validateConfigSchema(raw: unknown, errors: string[]): Record<string, Co
     return undefined;
   }
   const out: Record<string, ConfigFieldSchema> = {};
+  const keys = Object.keys(raw as Record<string, unknown>);
   for (const [key, field] of Object.entries(raw as Record<string, unknown>)) {
     const where = `configSchema.${key}`;
     if (!/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(key)) {
@@ -326,13 +285,18 @@ function validateConfigSchema(raw: unknown, errors: string[]): Record<string, Co
     }
     const f = field as Record<string, unknown> | null;
     if (!f || typeof f !== 'object' || Array.isArray(f) || !CONFIG_FIELD_TYPES.has(f.type as string) || typeof f.label !== 'string') {
-      errors.push(`${where} needs a type (string, secret, boolean, number, select) and a label`);
+      errors.push(`${where} needs a type (string, secret, boolean, number, select, list) and a label`);
       continue;
     }
-    if (f.type === 'select' && (!Array.isArray(f.options) || f.options.some((o) => !o || typeof (o as { value?: unknown }).value !== 'string'))) {
-      errors.push(`${where}.options must be a list of { label, value }`);
-      continue;
+    // Checked, but kept as declared: the admin side has always passed
+    // unknown properties through.
+    const before = errors.length;
+    checkFieldExtras(f, where, keys, errors, {});
+    if (f.type === 'select' && !checkOptions(f.options, where, errors)) continue;
+    if (f.type === 'list' && f.default !== undefined && (!Array.isArray(f.default) || f.default.some((v) => typeof v !== 'string'))) {
+      errors.push(`${where}.default must be a list of strings`);
     }
+    if (errors.length > before) continue;
     out[key] = f as unknown as ConfigFieldSchema;
   }
   return out;
@@ -428,6 +392,7 @@ export function checkPluginManifest(m: Record<string, unknown>, opts: { appVersi
   // A string here used to slip past every check and then match by substring
   // ("crypto:full email:send" granted both).
   let permissions: string[] = [];
+  let required: string[] = [];
   if (m.permissions !== undefined) {
     if (!Array.isArray(m.permissions) || m.permissions.some((p) => typeof p !== 'string')) {
       errors.push('"permissions" must be a list of strings');
@@ -440,6 +405,7 @@ export function checkPluginManifest(m: Record<string, unknown>, opts: { appVersi
       }
       const unknown = permissions.filter((p) => !KNOWN_PERMISSIONS.has(p));
       if (unknown.length > 0) errors.push(`Unknown permissions: ${unknown.join(', ')} (this Bulwark version does not offer them)`);
+      required = permissions;
     }
   }
   // Permissions a plugin uses when the webmail offers them: the ones this
@@ -462,6 +428,15 @@ export function checkPluginManifest(m: Record<string, unknown>, opts: { appVersi
   if (tier !== 'privileged' && permissions.includes('keystore')) {
     warnings.push('Left out the "keystore" permission: it needs the privileged tier');
     permissions = permissions.filter((p) => p !== 'keystore');
+  }
+  // The microphone, camera and screen need that tier too. A plugin that can't
+  // do its job without them is refused; an optional one is left out.
+  if (tier !== 'privileged') {
+    for (const perm of MEDIA_PERMISSIONS.filter((p) => permissions.includes(p))) {
+      if (required.includes(perm)) errors.push(`The "${perm}" permission needs the privileged tier`);
+      else warnings.push(`Left out the "${perm}" permission: it needs the privileged tier`);
+      permissions = permissions.filter((p) => p !== perm);
+    }
   }
   if (tier === 'privileged' && !permissions.includes('crypto:full')) {
     errors.push('A privileged plugin must request the "crypto:full" permission');
@@ -514,16 +489,8 @@ export function suspiciousCode(code: string): string[] {
   return SUSPICIOUS_JS_PATTERNS.filter(({ pattern }) => pattern.test(code)).map(({ label }) => label);
 }
 
-export function canonicalJson(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
-  if (value && typeof value === 'object') {
-    const entries = Object.entries(value as Record<string, unknown>)
-      .filter(([, v]) => v !== undefined)
-      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-    return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(',')}}`;
-  }
-  return JSON.stringify(value);
-}
+/** What signatures and approvals are made over: a change of this text breaks them all. */
+export const canonicalJson = stableJson;
 
 /**
  * SHA-256 over the validated manifest and the code. An admin approval is
@@ -581,7 +548,7 @@ function validateBaseManifest(manifest: Record<string, unknown>): string[] {
   if (!manifest.type || typeof manifest.type !== 'string') errors.push('Missing or invalid "type"');
 
   // Validate ID format (alphanumeric + hyphens)
-  if (manifest.id && typeof manifest.id === 'string' && !/^[a-z0-9][a-z0-9-]*[a-z0-9]$/.test(manifest.id)) {
+  if (manifest.id && typeof manifest.id === 'string' && !EXTENSION_ID_RE.test(manifest.id)) {
     errors.push('ID must be lowercase alphanumeric with hyphens, min 2 chars');
   }
 
@@ -671,8 +638,12 @@ export async function readThemePackage(
     return fail([err instanceof ExtensionPackageError ? err.message : 'Invalid ZIP file']);
   }
 
-  const { result: manifest, errors: manifestErrors } = checkThemeManifest(manifestData);
-  if (!manifest) return fail(manifestErrors, warnings, null, pkg);
+  const { result: checked, errors: manifestErrors } = checkThemeManifest(manifestData);
+  if (!checked) return fail(manifestErrors, warnings, null, pkg);
+  // What this version doesn't know is left out, so one package fits older and newer ones.
+  const { layout, warnings: layoutWarnings } = readThemeLayout(manifestData.layout);
+  const manifest: ThemeManifest = { ...checked, layout };
+  warnings.push(...layoutWarnings);
 
   // theme.css is required for v1 themes, optional for v2 ones, whose CSS the
   // compiler can produce from the manifest alone.

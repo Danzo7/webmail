@@ -1,20 +1,23 @@
 "use client";
 
 import { useTranslations } from "next-intl";
-import { Users, Pencil, Trash2, UserMinus, Mail, MoreVertical, Printer } from "@/components/icons";
+import { UsersGroup, Pencil, Trash2, UserMinus, Mail, MoreVertical, Printer } from "@/components/icons";
 import { ContextMenu, ContextMenuItem, ContextMenuSeparator } from "@/components/ui/context-menu";
+import { useAddressMenu } from "@/components/email/address-context-menu";
 import { useContextMenu } from "@/hooks/use-context-menu";
 import { Avatar } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
 import { IconButton } from "@/components/ui/icon-button";
 import { ToolbarButton } from "@/components/ui/toolbar";
-import { cn } from "@/lib/utils";
+import { cn } from "@/lib/cn";
 import type { ContactCard } from "@/lib/jmap/types";
 import { getContactDisplayName, getContactPrimaryEmail } from "@/stores/contact-store";
 
 interface ContactGroupDetailProps {
   group: ContactCard;
   members: ContactCard[];
+  /** Members named by a mailto: address only, with no card (#1971). */
+  addressMembers?: string[];
   onEdit: () => void;
   onDelete: () => void;
   onRemoveMember: (memberId: string) => void;
@@ -24,12 +27,12 @@ interface ContactGroupDetailProps {
   /** Print the group and its members. */
   onPrint?: () => void;
   isMobile?: boolean;
-  className?: string;
 }
 
 export function ContactGroupDetail({
   group,
   members,
+  addressMembers = [],
   onEdit,
   onDelete,
   onRemoveMember,
@@ -37,27 +40,27 @@ export function ContactGroupDetail({
   onComposeGroup,
   onPrint,
   isMobile,
-  className,
 }: ContactGroupDetailProps) {
   const t = useTranslations("contacts");
   const tCommon = useTranslations("common");
   const groupName = getContactDisplayName(group);
   // Delete sits in a ⋮, as on a contact's page (R6).
   const menu = useContextMenu<null>();
-  const hasEmailMembers = members.some((m) => getContactPrimaryEmail(m).trim());
+  const { person, menu: addressMenu } = useAddressMenu((contact) => { if (contact) onSelectMember(contact.id); });
+  const hasEmailMembers = addressMembers.length > 0 || members.some((m) => getContactPrimaryEmail(m).trim());
 
   return (
-    <div className={cn("flex flex-col h-full overflow-y-auto", className)}>
+    <div className={"flex flex-col h-full overflow-y-auto"}>
       <div data-window-top-row="" className={cn("border-b border-border", isMobile ? "px-4 py-4" : "px-6 py-6")}>
         <div className={cn("flex gap-4", isMobile ? "flex-col" : "items-start justify-between")}>
           <div className="flex items-center gap-4">
             <div className={cn("rounded-full bg-primary/10 flex items-center justify-center", isMobile ? "w-12 h-12" : "w-14 h-14")}>
-              <Users className={cn("text-primary", isMobile ? "w-6 h-6" : "w-7 h-7")} />
+              <UsersGroup className={cn("text-primary", isMobile ? "w-6 h-6" : "w-8 h-8")} />
             </div>
             <div>
               <h2 className={cn("font-semibold", isMobile ? "text-lg" : "text-xl")}>{groupName}</h2>
               <p className="text-sm text-muted-foreground">
-                {t("groups.member_count", { count: members.length })}
+                {t("groups.member_count", { count: members.length + addressMembers.length })}
               </p>
             </div>
           </div>
@@ -109,7 +112,7 @@ export function ContactGroupDetail({
         <h3 className="text-sm font-medium text-muted-foreground mb-3">
           {t("groups.members_label")}
         </h3>
-        {members.length === 0 ? (
+        {members.length === 0 && addressMembers.length === 0 ? (
           <p className="text-sm text-muted-foreground py-4 text-center">
             {t("groups.no_members")}
           </p>
@@ -121,6 +124,8 @@ export function ContactGroupDetail({
               return (
                 <div
                   key={member.id}
+                  data-menu-row=""
+                  {...(mEmail ? person({ name: mName, email: mEmail }) : {})}
                   className="flex items-center gap-3 px-3 py-2.5 rounded-md hover:bg-muted group transition-colors"
                 >
                   <button
@@ -145,6 +150,13 @@ export function ContactGroupDetail({
                 </div>
               );
             })}
+            {addressMembers.map((address) => (
+              <div key={address} data-menu-row="" {...person({ email: address })} className="flex items-center gap-3 px-3 py-2.5">
+                <Avatar email={address} size="sm" />
+                <div dir="ltr" className="flex-1 min-w-0 text-sm truncate rtl:text-right">{address}</div>
+              </div>
+            ))}
+            {addressMenu}
           </div>
         )}
       </div>

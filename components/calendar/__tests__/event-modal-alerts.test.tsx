@@ -1,7 +1,8 @@
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent } from '@testing-library/react';
 import { describe, it, expect, vi } from 'vitest';
 import { EventModal } from '../event-modal';
 import type { Calendar, CalendarEvent, CalendarEventAlert } from '@/lib/jmap/types';
+import { savedData } from './helpers/event-editor';
 
 // #1209: the reminder rows edit the action (notification or email), and
 // alerts the rows can't show are saved back unchanged.
@@ -65,12 +66,6 @@ function renderEditor(event: CalendarEvent) {
   const onSave = vi.fn().mockResolvedValue(undefined);
   render(<EventModal event={event} startInEditMode calendars={calendars} onSave={onSave} onClose={vi.fn()} />);
   return onSave;
-}
-
-async function savedData(onSave: ReturnType<typeof vi.fn>): Promise<Partial<CalendarEvent>> {
-  fireEvent.click(screen.getByText('form.save'));
-  await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
-  return onSave.mock.calls[0][0];
 }
 
 describe('EventModal reminder actions', () => {
@@ -143,7 +138,7 @@ describe('EventModal calendar default alerts', () => {
     render(
       <EventModal calendars={withDefaults} defaultDate={new Date('2026-11-20T10:00:00')} defaultCalendarId="cal-1" onSave={onSave} onClose={vi.fn()} />,
     );
-    fireEvent.change(screen.getByPlaceholderText('form.title'), { target: { value: 'Sync' } });
+    fireEvent.change(screen.getByPlaceholderText('form.title_example'), { target: { value: 'Sync' } });
     return onSave;
   }
 
@@ -168,11 +163,11 @@ describe('EventModal calendar default alerts', () => {
   it('shows the defaults for the all-day state and the selected calendar', () => {
     renderNew();
 
-    fireEvent.click(screen.getByLabelText('form.all_day_event'));
+    fireEvent.click(screen.getByLabelText('events.all_day'));
     expect(screen.getByText('alerts.by_email(alerts.days_before(1))')).toBeTruthy();
     expect(screen.queryByText('alerts.minutes_before(15)')).toBeNull();
 
-    fireEvent.click(screen.getByLabelText('form.all_day_event'));
+    fireEvent.click(screen.getByLabelText('events.all_day'));
     fireEvent.change(screen.getByDisplayValue('Work'), { target: { value: 'cal-2' } });
     expect(screen.getByText('alerts.by_email(alerts.hours_before(1))')).toBeTruthy();
   });

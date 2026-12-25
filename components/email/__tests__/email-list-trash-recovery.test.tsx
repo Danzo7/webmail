@@ -62,7 +62,7 @@ describe('EmailList and Recover deleted items', () => {
 
   it('leaves it out of other folders', async () => {
     show('inbox');
-    await screen.findByText('no_more_emails');
+    await screen.findByRole('treegrid');
     expect(screen.queryByTestId('trash-recovery-link')).toBeNull();
   });
 });

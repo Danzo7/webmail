@@ -6,8 +6,10 @@ import { useAuthStore } from '@/stores/auth-store';
 import { useAccountStore } from '@/stores/account-store';
 import { useEmailStore } from '@/stores/email-store';
 import { useIdentityStore } from '@/stores/identity-store';
+import { useLocaleStore } from '@/stores/locale-store';
 import { useSettingsStore } from '@/stores/settings-store';
 import { emailHooks } from '../plugin-hooks';
+import { answerNoter, rememberConfirms, takeAnswer } from '../plugin-sandbox/confirm-memory';
 import { head, resolveHead, resetDialogLimits } from '../plugin-sandbox/host-dialog';
 import { resetPluginRateLimits } from '../plugin-sandbox/host-api-input';
 import { forwardApprovals, revokeForwardApproval } from '../plugin-sandbox/forward-approvals';
@@ -20,14 +22,9 @@ vi.mock('@/stores/toast-store', () => ({
 
 import { dispatchApiCall } from '../plugin-sandbox/host-api';
 import type { OutgoingEmail } from '../plugin-types';
+import { makePlugin } from './helpers/plugin';
 
-function plugin(perms: string[], id = 'e-invoice'): InstalledPlugin {
-  return {
-    id, name: 'E-Invoice', version: '1.0.0', author: 'test', description: '',
-    type: 'ui-extension', permissions: perms, grantedPermissions: perms, entrypoint: 'index.js',
-    enabled: true, status: 'running', settings: {},
-  };
-}
+const plugin = (perms: string[]) => makePlugin('e-invoice', perms, { name: 'E-Invoice', type: 'ui-extension' });
 
 const FORWARDER = plugin(['email:forward']);
 const call = (p: InstalledPlugin, method: string, ...args: unknown[]) => dispatchApiCall(p, method, args);
@@ -114,13 +111,28 @@ describe('api.email.forward', () => {
       { blobId: 'pdf-1', name: 'invoice.pdf', type: 'application/pdf', size: 5000, disposition: 'attachment' },
       { blobId: 'xml-1', name: 'xrechnung.xml', type: 'application/xml', size: 3000, disposition: 'attachment' },
     ]);
-    expect(client.batchUpdateKeywords).toHaveBeenCalledWith(['E1'], { 'keywords/$forwarded': true }, undefined);
+    // Forwarded and read, as when the user forwards it (#1756).
+    expect(client.batchUpdateKeywords).toHaveBeenCalledWith(['E1'], { 'keywords/$forwarded': true, 'keywords/$seen': true }, undefined);
     expect(forwardApprovals('e-invoice')).toEqual(['buchhaltung@firma.example']);
 
     // The next forward there goes out without a question.
     expect(await call(FORWARDER, 'email.forward', 'E1', { to: ['buchhaltung@firma.example'] })).toMatchObject({ sent: true });
     expect(head()).toBeNull();
     expect(sendEmail).toHaveBeenCalledTimes(2);
+  });
+
+  it('forwards with the language set to Auto, in the language of the interface', async () => {
+    useLocaleStore.setState({ locale: 'auto' });
+    document.documentElement.lang = 'de';
+    try {
+      const pending = call(FORWARDER, 'email.forward', 'E1', { to: ['buchhaltung@firma.example'] });
+      await answerDialog(true);
+      expect(await pending).toMatchObject({ sent: true });
+      expect(sendEmail.mock.calls[0][3]).toContain('\nVon: Supplier GmbH');
+    } finally {
+      document.documentElement.lang = '';
+      useLocaleStore.setState({ locale: '' });
+    }
   });
 
   it('forwards the words of an HTML-only mail, not its markup', async () => {
@@ -177,7 +189,19 @@ describe('api.email.forward', () => {
     expect(client.getEmail).toHaveBeenCalledWith('E1', 'team');
     expect(client.copyBlobs).toHaveBeenCalledWith('team', ['pdf-1', 'xml-1'], 'own');
     expect(sendEmail.mock.calls[0][11].map((a: { blobId: string }) => a.blobId)).toEqual(['copy-pdf-1', 'copy-xml-1']);
-    expect(client.batchUpdateKeywords).toHaveBeenCalledWith(['E1'], { 'keywords/$forwarded': true }, 'team');
+    expect(client.batchUpdateKeywords).toHaveBeenCalledWith(['E1'], { 'keywords/$forwarded': true, 'keywords/$seen': true }, 'team');
+  });
+
+  it('leaves the original unread with "Mark as read after replying or forwarding" off (#1756)', async () => {
+    useSettingsStore.setState({ markReadOnReply: false });
+    try {
+      const pending = call(FORWARDER, 'email.forward', 'E1', { to: ['books@example.com'] });
+      await answerDialog(true);
+      await pending;
+      expect(client.batchUpdateKeywords).toHaveBeenCalledWith(['E1'], { 'keywords/$forwarded': true }, undefined);
+    } finally {
+      useSettingsStore.setState({ markReadOnReply: true });
+    }
   });
 
   it('holds the forward for the undo delay like any other send', async () => {
@@ -200,6 +224,24 @@ describe('api.email.forward', () => {
       expect(sendEmail).not.toHaveBeenCalled();
     } finally {
       off.dispose();
+    }
+  });
+
+  it('gets no answer the user gave for a message in the composer', async () => {
+    const question = { pluginId: 'guardrail', kind: 'confirm', title: 'No subject', message: 'Send anyway?' };
+    const composer = rememberConfirms();
+    answerNoter(question)(true);
+    composer.replay();
+    const given: unknown[] = [];
+    const off = emailHooks.onBeforeEmailSend.register('guardrail', () => { given.push(takeAnswer(question)); return false; });
+    try {
+      const pending = call(FORWARDER, 'email.forward', 'E1', { to: ['a@x.example'] });
+      await answerDialog(true);
+      await pending;
+      expect(given).toEqual([null]);
+    } finally {
+      off.dispose();
+      composer.end();
     }
   });
 

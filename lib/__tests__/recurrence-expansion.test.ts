@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { afterEach, beforeEach, describe, it, expect } from 'vitest';
 import { parseISO } from 'date-fns';
 import { expandRecurringEvents, occurrencesBefore, seriesOccursAt } from '../recurrence-expansion';
 import { computeFireTime } from '../calendar-alerts';
@@ -139,6 +139,68 @@ describe('expandRecurringEvents', () => {
         '2025-01-06T09:00:00',
         '2025-01-20T09:00:00',
       ]);
+    });
+
+    // Weeks begin on firstDayOfWeek (default Monday), not on the start's weekday.
+    const everyOtherMoWe = rule({
+      '@type': 'RecurrenceRule',
+      frequency: 'weekly',
+      interval: 2,
+      byDay: [{ day: 'mo' }, { day: 'we' }],
+    });
+
+    it('puts a byDay before the start weekday in the same week (interval=2)', () => {
+      // Jan 8 is Wednesday; Jan 6 (its Monday) precedes the start; week of Jan 13 is skipped
+      const event = makeEvent({ start: '2025-01-08T09:00:00', recurrenceRules: [everyOtherMoWe] });
+      const result = expand(event, '2025-01-01T00:00:00', '2025-02-01T00:00:00');
+      expect(starts(result)).toEqual([
+        '2025-01-08T09:00:00',
+        '2025-01-20T09:00:00',
+        '2025-01-22T09:00:00',
+      ]);
+    });
+
+    it.each([
+      ['mo', ['1997-08-05T09:00:00', '1997-08-10T09:00:00', '1997-08-19T09:00:00', '1997-08-24T09:00:00']],
+      ['su', ['1997-08-05T09:00:00', '1997-08-17T09:00:00', '1997-08-19T09:00:00', '1997-08-31T09:00:00']],
+    ])('honours firstDayOfWeek=%s (RFC 5545 WKST example)', (firstDayOfWeek, expected) => {
+      const event = makeEvent({
+        start: '1997-08-05T09:00:00',
+        recurrenceRules: [rule({
+          '@type': 'RecurrenceRule',
+          frequency: 'weekly',
+          interval: 2,
+          count: 4,
+          byDay: [{ day: 'tu' }, { day: 'su' }],
+          firstDayOfWeek: firstDayOfWeek as CalendarRecurrenceRule['firstDayOfWeek'],
+        })],
+      });
+      const result = expand(event, '1997-08-01T00:00:00', '1997-10-01T00:00:00');
+      expect(starts(result)).toEqual(expected);
+    });
+
+    it('finds a byDay earlier in the week when the range ends before the start weekday', () => {
+      // Range is Monday Jan 20 only; the period's Wednesday lies past rangeEnd
+      const event = makeEvent({ start: '2025-01-08T09:00:00', recurrenceRules: [everyOtherMoWe] });
+      const result = expand(event, '2025-01-20T00:00:00', '2025-01-21T00:00:00');
+      expect(starts(result)).toEqual(['2025-01-20T09:00:00']);
+      expect(seriesOccursAt('2025-01-08T09:00:00', [everyOtherMoWe], '2025-01-20T09:00:00')).toBe(true);
+      expect(seriesOccursAt('2025-01-08T09:00:00', [everyOtherMoWe], '2025-01-13T09:00:00')).toBe(false);
+    });
+
+    it('keeps a byDay earlier in the week than the start up to until', () => {
+      // Next anchor (Wed Jan 15 09:00) is past until, but its Monday Jan 13 is not
+      const event = makeEvent({
+        start: '2025-01-08T09:00:00',
+        recurrenceRules: [rule({
+          '@type': 'RecurrenceRule',
+          frequency: 'weekly',
+          byDay: [{ day: 'mo' }, { day: 'we' }],
+          until: '2025-01-15T08:59:59',
+        })],
+      });
+      const result = expand(event, '2025-01-01T00:00:00', '2025-02-01T00:00:00');
+      expect(starts(result)).toEqual(['2025-01-08T09:00:00', '2025-01-13T09:00:00']);
     });
   });
 
@@ -617,21 +679,6 @@ describe('expandRecurringEvents', () => {
   });
 
   // -----------------------------------------------------------------------
-  // All-day events
-  // -----------------------------------------------------------------------
-  describe('all-day events', () => {
-    it('expands all-day weekly events', () => {
-      const event = makeEvent({
-        start: '2025-01-06T00:00:00',
-        showWithoutTime: true,
-        recurrenceRules: [rule({ '@type': 'RecurrenceRule', frequency: 'weekly' })],
-      });
-      const result = expand(event, '2025-01-06T00:00:00', '2025-01-28T00:00:00');
-      expect(result).toHaveLength(4); // 4 Mondays: 6, 13, 20, 27
-    });
-  });
-
-  // -----------------------------------------------------------------------
   // Edge cases
   // -----------------------------------------------------------------------
   describe('edge cases', () => {
@@ -780,6 +827,46 @@ describe('expandRecurringEvents', () => {
 // What the scope code asks when a series is split or changed: how much of
 // a COUNT the occurrences before a date use up, and whether a series still
 // has an occurrence at a recurrence id.
+describe('a start its own rule does not give', () => {
+  // Monday, repeating every Tuesday, 3 times.
+  const event = makeEvent({
+    recurrenceRules: [rule({ '@type': 'RecurrenceRule', frequency: 'weekly', byDay: [{ day: 'tu' }], count: 3 })],
+  });
+
+  it('is shown in a range that holds nothing else, and counts as the first occurrence', () => {
+    expect(starts(expand(event, '2025-01-06T00:00:00', '2025-01-07T00:00:00'))).toEqual(['2025-01-06T09:00:00']);
+    expect(starts(expand(event, '2025-01-14T00:00:00', '2025-02-01T00:00:00'))).toEqual(['2025-01-14T09:00:00']);
+    expect(starts(expand(event, '2025-01-01T00:00:00', '2025-02-01T00:00:00'))).toEqual([
+      '2025-01-06T09:00:00', '2025-01-07T09:00:00', '2025-01-14T09:00:00',
+    ]);
+  });
+});
+
+describe('yearly on a weekday without a month', () => {
+  const originalTZ = process.env.TZ;
+  beforeEach(() => { process.env.TZ = 'Europe/Berlin'; });
+  afterEach(() => {
+    if (originalTZ === undefined) delete process.env.TZ;
+    else process.env.TZ = originalTZ;
+  });
+
+  // All-day: midnight in summer time is the 23rd hour of the day before in winter time.
+  const yearly = (byDay: CalendarRecurrenceRule['byDay']) => makeEvent({
+    start: '2025-01-06T00:00:00',
+    showWithoutTime: true,
+    recurrenceRules: [rule({ '@type': 'RecurrenceRule', frequency: 'yearly', byDay })],
+  });
+
+  it('gives that weekday in every month', () => {
+    expect(expand(yearly([{ day: 'mo' }]), '2026-01-01T00:00:00', '2027-01-01T00:00:00')).toHaveLength(52);
+  });
+
+  it('counts a numbered weekday within the year', () => {
+    const out = expand(yearly([{ day: 'mo', nthOfPeriod: 20 }, { day: 'fr', nthOfPeriod: -1 }]), '2026-01-01T00:00:00', '2027-01-01T00:00:00');
+    expect(starts(out)).toEqual(['2026-05-18T00:00:00', '2026-12-25T00:00:00']);
+  });
+});
+
 describe('occurrencesBefore', () => {
   it('counts the occurrences before a date, the start included', () => {
     expect(occurrencesBefore('2026-12-07T10:00:00', rule({ frequency: 'weekly', count: 6 }), '2026-12-21T10:00:00')).toBe(2);
@@ -813,5 +900,74 @@ describe('seriesOccursAt', () => {
 
   it('knows all-day occurrences by their day', () => {
     expect(seriesOccursAt('2026-12-09T00:00:00', [rule({ frequency: 'weekly' })], '2026-12-23T00:00:00')).toBe(true);
+  });
+});
+
+describe('nominal days on recurring events', () => {
+  const event = makeEvent({
+    start: '2026-03-21T12:00:00',
+    duration: 'P1D',
+    timeZone: 'Europe/Berlin',
+    utcStart: '2026-03-21T11:00:00Z',
+    utcEnd: '2026-03-22T11:00:00Z',
+    recurrenceRules: [rule({ '@type': 'RecurrenceRule', frequency: 'weekly' })],
+  });
+
+  it('ends a day-long occurrence at the same local hour across the spring transition', () => {
+    const [occurrence] = expand(event, '2026-03-28T00:00:00', '2026-03-29T00:00:00');
+    expect(occurrence.utcEnd).toBe('2026-03-29T10:00:00.000Z');
+  });
+
+  it('computes end alarms in the event zone when utcEnd is absent', () => {
+    const start = makeEvent({ start: '2026-03-28T12:00:00', utcStart: '2026-03-28T11:00:00Z', duration: event.duration, timeZone: event.timeZone });
+    expect(computeFireTime(start, { '@type': 'OffsetTrigger', relativeTo: 'end', offset: 'PT0S' }))
+      .toBe(Date.parse('2026-03-29T10:00:00Z'));
+  });
+});
+
+// Daily expansion advanced a Date across the browser's DST gap and kept the
+// shifted time (02:30 became 03:30, midnight became 01:00); the implicit
+// byHour then rejected every later day, so the series ended at the gap.
+describe('daily recurrence across a DST gap', () => {
+  function daily(start: string, allDay: boolean, timeZone?: string): CalendarEvent {
+    return {
+      id: 'E1', uid: 'u1', title: 'Daily', calendarIds: { c: true },
+      start, duration: allDay ? 'P1D' : 'PT30M', showWithoutTime: allDay,
+      ...(timeZone ? { timeZone } : {}),
+      recurrenceRules: [{ '@type': 'RecurrenceRule', frequency: 'daily' }],
+    } as unknown as CalendarEvent;
+  }
+
+  let originalTZ: string | undefined;
+  beforeEach(() => {
+    originalTZ = process.env.TZ;
+  });
+  afterEach(() => {
+    if (originalTZ === undefined) delete process.env.TZ;
+    else process.env.TZ = originalTZ;
+  });
+
+  it('keeps a 02:30 series going past the spring-forward night (Berlin)', () => {
+    process.env.TZ = 'Europe/Berlin';
+    const out = expandRecurringEvents([daily('2026-03-01T02:30:00', false, 'Europe/Berlin')], '2026-03-01T00:00:00', '2026-04-01T00:00:00');
+    expect(out).toHaveLength(31);
+    expect(out.at(-1)!.start.slice(0, 16)).toBe('2026-03-31T02:30');
+  });
+
+  it('keeps an all-day series going after a midnight gap (Santiago)', () => {
+    process.env.TZ = 'America/Santiago';
+    const out = expandRecurringEvents([daily('2026-08-20T00:00:00', true)], '2026-09-07T00:00:00', '2026-09-14T00:00:00');
+    expect(out).toHaveLength(7);
+    expect(out.map((o) => o.start.slice(11, 16))).toEqual(Array(7).fill('00:00'));
+  });
+});
+
+describe('a long series with a count', () => {
+  it('still has its occurrences after more than 2000 periods', () => {
+    const daily = makeEvent({ start: '2018-01-01T09:00:00', recurrenceRules: [rule({ frequency: 'daily', count: 3000 })] });
+    expect(starts(expand(daily, '2026-03-01T00:00:00', '2026-03-03T00:00:00')).map((start) => start.slice(0, 10)))
+      .toEqual(['2026-03-01', '2026-03-02']);
+    expect(expand(daily, '2026-03-20T00:00:00', '2026-03-22T00:00:00')).toEqual([]);
+    expect(occurrencesBefore('2018-01-01T09:00:00', rule({ frequency: 'daily', count: 3000 }), '2025-01-01T09:00:00')).toBe(2557);
   });
 });

@@ -12,7 +12,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock('next-intl', () => {
   const t = Object.assign((key: string) => key, { raw: (key: string) => key });
-  return { useTranslations: () => t, useLocale: () => 'en' };
+  return { useTranslations: () => t, useLocale: () => 'en', useFormatter: () => ({ dateTime: String }) };
 });
 
 vi.mock('@/hooks/use-config', () => ({
@@ -52,19 +52,13 @@ beforeEach(() => {
 });
 
 describe('AccountSecuritySettings sign-in section', () => {
-  // settings-p2-18: the heading is "Two-step sign-in", the row's own name, not "Two-factor authentication".
-  it('heads two-step sign-in with the name of its row', () => {
-    signIn('basic', false);
-    render(<AccountSecuritySettings />);
-    expect(screen.queryByText('totp.section_title')).toBeNull();
-    expect(screen.getByRole('heading', { name: 'totp.label' })).toBeInTheDocument();
-  });
-
   it('shows password and two-factor to a password sign-in', () => {
     signIn('basic', false);
     render(<AccountSecuritySettings />);
     expect(screen.getByText('password.title')).toBeInTheDocument();
+    // settings-p2-18: the heading is "Two-step sign-in", the row's own name, not "Two-factor authentication".
     expect(screen.getByRole('heading', { name: 'totp.label' })).toBeInTheDocument();
+    expect(screen.queryByText('totp.section_title')).toBeNull();
   });
 
   it('shows them to a password plus TOTP sign-in, which runs on OAuth tokens (#1432)', () => {
@@ -72,6 +66,18 @@ describe('AccountSecuritySettings sign-in section', () => {
     render(<AccountSecuritySettings />);
     expect(screen.getByText('password.title')).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: 'totp.label' })).toBeInTheDocument();
+  });
+
+  it('drops the two-step setup when the switch goes off before the code was confirmed', () => {
+    signIn('basic', false);
+    render(<AccountSecuritySettings />);
+    const twoStep = screen.getByRole('switch', { name: 'totp.label' });
+    fireEvent.click(twoStep);
+    expect(screen.getByText('totp.setup_instructions')).toBeInTheDocument();
+    fireEvent.click(twoStep);
+    expect(twoStep).toHaveAttribute('aria-checked', 'false');
+    expect(screen.queryByText('totp.setup_instructions')).toBeNull();
+    expect(screen.queryByText('totp.disable_confirm_prompt')).toBeNull();
   });
 
   it.each([

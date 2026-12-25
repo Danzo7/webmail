@@ -1,9 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { InstalledPlugin } from '../plugin-types';
-import { ALL_PERMISSIONS } from '../plugin-types';
 import { toastHooks } from '../plugin-hooks';
 import { resetPluginRateLimits } from '../plugin-sandbox/host-api-input';
-import { HIGH_RISK_PERMISSIONS } from '../plugin-sandbox/permission-text';
 
 const toastInfo = vi.fn();
 vi.mock('@/stores/toast-store', () => ({
@@ -16,14 +14,9 @@ vi.mock('../plugin-sandbox/connect-dialog', () => ({
 }));
 
 import { dispatchApiCall } from '../plugin-sandbox/host-api';
+import { makePlugin } from './helpers/plugin';
 
-function plugin(id: string, perms = ['ui:notifications']): InstalledPlugin {
-  return {
-    id, name: id === 'rss' ? 'RSS Reader' : 'Other', version: '1.0.0', author: 'test', description: '',
-    type: 'hook', permissions: perms, grantedPermissions: perms, entrypoint: 'index.js',
-    enabled: true, status: 'running', settings: {},
-  };
-}
+const plugin = (id: string, perms = ['ui:notifications']) => makePlugin(id, perms, { name: id === 'rss' ? 'RSS Reader' : 'Other' });
 
 const RSS = plugin('rss');
 const call = (p: InstalledPlugin, ...args: unknown[]) => dispatchApiCall(p, 'notifications.show', args);
@@ -71,7 +64,7 @@ describe('api.notifications.show', () => {
     try {
       expect(await call(RSS, { title: 'Synced' })).toBe('toast');
       expect(FakeNotification.shown).toHaveLength(0);
-      expect(toastInfo).toHaveBeenCalledWith('Synced', { message: 'RSS Reader' });
+      expect(toastInfo).toHaveBeenCalledWith('Synced', { pluginId: 'rss', pluginName: 'RSS Reader', unprompted: true });
     } finally {
       useSettingsStore.setState({ doNotDisturb: false });
     }
@@ -81,7 +74,7 @@ describe('api.notifications.show', () => {
     FakeNotification.permission = 'default';
     expect(await call(RSS, { title: 'Synced' })).toBe('toast');
     expect(FakeNotification.shown).toHaveLength(0);
-    expect(toastInfo).toHaveBeenCalledWith('Synced', { message: 'RSS Reader' });
+    expect(toastInfo).toHaveBeenCalledWith('Synced', { pluginId: 'rss', pluginName: 'RSS Reader', unprompted: true });
   });
 
   it('falls back to a toast when the browser refuses page notifications', async () => {
@@ -92,7 +85,7 @@ describe('api.notifications.show', () => {
       }
     });
     expect(await call(RSS, { title: 'Synced', body: 'All feeds' })).toBe('toast');
-    expect(toastInfo).toHaveBeenCalledWith('Synced', { message: 'All feeds (RSS Reader)' });
+    expect(toastInfo).toHaveBeenCalledWith('Synced', { message: 'All feeds', pluginId: 'rss', pluginName: 'RSS Reader', unprompted: true });
   });
 
   it('tells only the sending plugin about a click', async () => {
@@ -123,8 +116,6 @@ describe('api.notifications.show', () => {
     await expect(call(RSS, { title: 'ok', icon: 'https://evil.example/x.png' })).rejects.toThrow(/unknown property "icon"/);
     await expect(call(plugin('rss', []), { title: 'ok' })).rejects.toThrow(/lacks permission "ui:notifications"/);
     expect(FakeNotification.shown).toHaveLength(0);
-    expect(ALL_PERMISSIONS).toContain('ui:notifications');
-    expect(HIGH_RISK_PERMISSIONS.has('ui:notifications')).toBe(false);
   });
 
   it('keeps a notification to one line', async () => {

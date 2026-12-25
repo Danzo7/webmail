@@ -42,19 +42,22 @@ export interface FitOptions {
   enabled?: boolean;
   /** Iframes at least this wide are left at 1:1. */
   viewportMax?: number;
-  /** Lower bound on the scale factor. */
-  minScale?: number;
+  /**
+   * The reading width is "About 80 characters": the body is held to that
+   * column (mailFrameCss), and a layout wider than it is let out.
+   */
+  readingMeasure?: boolean;
 }
 
 /**
  * The factor a body of `contentWidth` must be scaled by to fit `viewportWidth`,
  * or 1 when it should be left alone (already fits, not a narrow viewport, or
- * would have to shrink past `minScale`).
+ * would have to shrink past FIT_MIN_SCALE).
  */
 export function computeFitScale(
   contentWidth: number,
   viewportWidth: number,
-  { viewportMax = FIT_VIEWPORT_MAX, minScale = FIT_MIN_SCALE }: FitOptions = {},
+  { viewportMax = FIT_VIEWPORT_MAX }: FitOptions = {},
 ): number {
   if (!(contentWidth > 0) || !(viewportWidth > 0)) return 1;
   if (viewportWidth > viewportMax) return 1;
@@ -62,7 +65,7 @@ export function computeFitScale(
   // hair over clientWidth on content that visually fits.
   if (contentWidth <= viewportWidth + 1) return 1;
   const scale = viewportWidth / contentWidth;
-  return scale < minScale ? 1 : scale;
+  return scale < FIT_MIN_SCALE ? 1 : scale;
 }
 
 /** Undo a fit, leaving the body laid out at the iframe's own width. */
@@ -78,6 +81,32 @@ function measureContentWidth(doc: Document): number {
 }
 
 const RELEASED_ATTR = 'data-bulwark-fit-released';
+export const MEASURE_RELEASED_ATTR = 'data-bulwark-measure-released';
+
+function releaseReadingMeasure(body: HTMLElement): void {
+  body.removeAttribute(MEASURE_RELEASED_ATTR);
+  const narrowedTable = Array.from(body.querySelectorAll<HTMLElement>(`[${RELEASED_ATTR}]`)).some((table) => table.offsetWidth > 0);
+  if (narrowedTable || body.scrollWidth > body.clientWidth + 1 || pinnedWiderThan(body)) {
+    body.setAttribute(MEASURE_RELEASED_ATTR, '');
+  }
+}
+
+/**
+ * Whether a table pins itself wider than the body's text column. Chrome caps
+ * such a table at the column (the viewer's `max-width: 100%`), so it doesn't
+ * overflow, but a 600px newsletter squeezed into the column loses its layout.
+ */
+function pinnedWiderThan(body: HTMLElement): boolean {
+  const style = body.ownerDocument.defaultView?.getComputedStyle(body);
+  const column = body.clientWidth
+    - (parseFloat(style?.paddingLeft ?? '') || 0)
+    - (parseFloat(style?.paddingRight ?? '') || 0);
+  if (!(column > 0)) return false;
+  return Array.from(body.querySelectorAll('table')).some((table) => {
+    const width = fixedTableWidth(table);
+    return !!width && width.endsWith('px') && parseFloat(width) > column + 1;
+  });
+}
 
 /**
  * The width a table pins itself to - a `width="800"` attribute or an inline
@@ -86,8 +115,8 @@ const RELEASED_ATTR = 'data-bulwark-fit-released';
  */
 function fixedTableWidth(table: HTMLTableElement): string | null {
   const inline = table.style.width.trim();
-  if (inline) return /^\d*\.?\d+[a-z]+$/i.test(inline) ? inline : null;
-  const attr = /^\s*(\d*\.?\d+)(?:px)?\s*$/i.exec(table.getAttribute('width') ?? '');
+  if (inline) return /^(?:\d+|\d*\.\d+)[a-z]+$/i.test(inline) ? inline : null;
+  const attr = /^\s*(\d+|\d*\.\d+)(?:px)?\s*$/i.exec(table.getAttribute('width') ?? '');
   return attr ? `${attr[1]}px` : null;
 }
 
@@ -149,6 +178,7 @@ export function fitEmailBodyWidth(doc: Document, options: FitOptions = {}): numb
 
   // Measure the intrinsic layout, not the one a previous call left behind.
   clearFit(body);
+  if (options.readingMeasure) releaseReadingMeasure(body);
   releaseFixedWidthTables(doc);
   if (options.enabled === false) return 1;
 
@@ -182,7 +212,7 @@ export function fitEmailBodyWidth(doc: Document, options: FitOptions = {}): numb
 
   // Anchor the shrink at the inline start so the content stays flush with the
   // edge the reader's eye starts from.
-  const rtl = doc.defaultView?.getComputedStyle(body).direction === 'rtl';
+  const rtl = doc.defaultView?.getComputedStyle(body)?.direction === 'rtl';
   body.style.transformOrigin = rtl ? 'top right' : 'top left';
   body.style.transform = `scale(${scale})`;
   return scale;

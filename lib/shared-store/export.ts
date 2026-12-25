@@ -2,7 +2,7 @@ import { writeFile } from 'node:fs/promises';
 import { logger } from '@/lib/logger';
 import { ensureStateDir, getStatePath, isConfigReadOnly } from '@/lib/admin/paths';
 import { ADMIN_CONFIG_COLLECTION, ADMIN_STATE_COLLECTION, adminConfigOptions, adminStateOptions } from '@/lib/admin/admin-store';
-import { AUDIT_LOG_OPTIONS } from '@/lib/admin/audit';
+import { AUDIT_LOG_OPTIONS, readAuditLines } from '@/lib/admin/audit';
 import { GENERATED_SECRET_FILE, SHARED_SECRET_KEY } from '@/lib/auth/session-secret';
 import { SESSION_LIMITS_COLLECTION, sessionLimitsLayout } from '@/lib/auth/session-age';
 import { WOPI_COLLECTION, wopiRevocationsLayout } from '@/lib/wopi/revocation';
@@ -11,7 +11,10 @@ import { VAULT_COLLECTION } from '@/lib/plugin-secrets/vault';
 import { ARCHIVE_COLLECTION } from '@/lib/account-archive-storage';
 import { TELEMETRY_COLLECTION } from '@/lib/telemetry/state';
 import { VERSION_CHECK_COLLECTION } from '@/lib/version-check/state';
+import { BOOKINGS_COLLECTION } from '@/lib/calendar/booking-pages';
+import { POLLS_COLLECTION } from '@/lib/calendar/meeting-polls';
 import { DEVICES_COLLECTION } from '@/lib/devices/registry';
+import { LICENSE_COLLECTION } from '@/lib/license/state';
 import { getStore } from './index';
 import { exportSteps as extExportSteps } from './import/ext';
 import { localCollection, localLog } from './local';
@@ -59,7 +62,7 @@ export function exportCollection(name: string, options: CollectionOptions): Expo
 const auditStep: ExportStep = {
   name: 'audit',
   async run() {
-    const lines = await getStore().log('audit', AUDIT_LOG_OPTIONS).readAll();
+    const lines = await readAuditLines();
     const local = localLog('audit', AUDIT_LOG_OPTIONS);
     await local.clear();
     await local.appendMany(lines);
@@ -94,7 +97,10 @@ export const EXPORT_STEPS: ExportStep[] = [
   exportCollection('account-archives', ARCHIVE_COLLECTION),
   exportCollection('telemetry', TELEMETRY_COLLECTION),
   exportCollection('version-check', VERSION_CHECK_COLLECTION),
+  exportCollection('booking-pages', BOOKINGS_COLLECTION),
+  exportCollection('meeting-polls', POLLS_COLLECTION),
   exportCollection('devices', DEVICES_COLLECTION),
+  exportCollection('license', LICENSE_COLLECTION),
 ];
 
 export async function exportSharedData(steps: ExportStep[] = EXPORT_STEPS): Promise<Record<string, number>> {

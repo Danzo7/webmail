@@ -13,10 +13,12 @@
 
 import type { ComposerDraftData } from '@/components/email/email-composer';
 import { isAppLockedNow } from '@/lib/app-lock/state';
+import type { DocumentRef } from '@/lib/documents/types';
 import type { MessagePriority } from '@/lib/message-priority';
-import type { EmailRestorePoint } from '@/stores/email-store';
+import type { EmailRestorePoint } from '@/stores/email/types';
 import type { ComposePopoutPayload } from './compose-payload';
-import { canSealSessions, createSessionOpener, credentialFingerprint, type SealedAnswer } from './sealed';
+import { canSealSessions, createSessionOpener, credentialFingerprint, type SealedAnswer, type SessionRequestKey } from './sealed';
+import { generateUUID } from '@/lib/uuid';
 
 export const POPOUT_CHANNEL = 'bulwark:popout-windows';
 
@@ -43,7 +45,7 @@ export interface PopoutSentNotice {
   queued?: boolean;
   filingError?: boolean;
   rejectedRecipients?: string;
-  /** stores/email-store.ts PendingUndoSend. */
+  /** stores/email/types.ts PendingUndoSend. */
   pendingUndoSend?: {
     submissionId: string;
     emailId?: string;
@@ -65,8 +67,10 @@ export interface PopoutSentNotice {
  */
 export interface PopoutMovedNotice {
   kind: 'archive' | 'delete' | 'move';
-  /** Where the messages were (stores/email-store.ts EmailRestoreBatch), by login instead of client. */
+  /** Where the messages were (stores/email/types.ts EmailRestoreBatch), by login instead of client. */
   batches: Array<{ login: string | null; accountId?: string; points: EmailRestorePoint[] }>;
+  /** For `delete` when the message only left Trash/Junk and stayed in another folder (#2174). */
+  leftFolder?: string;
 }
 
 /**
@@ -91,7 +95,7 @@ export interface RescuedDraft {
   htmlBody?: string;
   inReplyTo?: string[];
   references?: string[];
-  options?: { priority?: MessagePriority; previousDraftAccountId?: string; classification?: string | null };
+  options?: { priority?: MessagePriority; previousDraftAccountId?: string; classification?: string | null; keywords?: string[] };
   /** The composer's state: where the text goes when the save fails. */
   state: ComposerDraftData;
   /** For a reload of that window to ask which draft id came of it. */
@@ -99,13 +103,14 @@ export interface RescuedDraft {
 }
 
 export type PopoutMessage =
-  | { type: 'session-request'; requestId: string; publicKey: JsonWebKey; accountId?: string; rejectedFingerprint?: string }
+  | { type: 'session-request'; requestId: string; publicKey: SessionRequestKey; accountId?: string; rejectedFingerprint?: string }
   | { type: 'session-answer'; requestId: string; sealed: SealedAnswer }
   | { type: 'handoff-request'; handoffId: string }
   | { type: 'handoff-answer'; handoffId: string; payload: ComposePopoutPayload | null }
   | { type: 'handoff-rendered'; handoffId: string }
   | { type: 'sent'; requestId: string; notice: PopoutSentNotice }
-  | { type: 'sent-ack'; requestId: string }
+  /** `flagged`: the main window writes the answered flag once the send's Undo time is over. */
+  | { type: 'sent-ack'; requestId: string; flagged?: boolean }
   | { type: 'moved'; requestId: string; notice: PopoutMovedNotice }
   | { type: 'moved-ack'; requestId: string }
   | { type: 'mail-changed'; accountId: string | null }
@@ -122,7 +127,18 @@ export type PopoutMessage =
   | { type: 'main-ping' }
   | { type: 'main-pong'; windowId: string; accountIds: string[] }
   | { type: 'main-gone'; windowId: string }
-  | { type: 'account-removed'; accountId: string };
+  | { type: 'account-removed'; accountId: string }
+  /** A sign-out is about to end every window (lib/save-drafts-everywhere.ts). */
+  | { type: 'save-drafts'; requestId: string; timeoutMs: number }
+  | { type: 'drafts-saving'; requestId: string; windowId: string }
+  /** `documents`: by name, the ones that weren't confirmed. */
+  | { type: 'drafts-saved'; requestId: string; windowId: string; ok: boolean; documents?: string[] }
+  /** Another window was asked for a document that is open here (lib/documents/across-windows.ts). */
+  | { type: 'document-show'; key: string }
+  | { type: 'document-closed'; key: string }
+  /** What a window shows that was opened in the click, before it was known (lib/documents/open-document.ts). */
+  | { type: 'document-awaited'; waitId: string }
+  | { type: 'document-given'; waitId: string; doc: DocumentRef | null };
 
 /** A pop-out closed and kept its draft: the main window says so, with Discard. */
 export interface DraftKeptNotice {
@@ -173,14 +189,6 @@ export function openPopoutChannel(onMessage: (message: PopoutMessage) => void): 
   };
 }
 
-function newId(): string {
-  return typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-    ? crypto.randomUUID()
-    : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
-}
-
-export { newId as newPopoutId };
-
 /** How long a pop-out waits for a main window before it goes on without one. */
 export const SESSION_ANSWER_MS = 3000;
 
@@ -199,7 +207,7 @@ export async function requestWindowSession(
   const opener = await createSessionOpener();
   const rejectedFingerprint = options.rejectedAuthHeader ? await credentialFingerprint(options.rejectedAuthHeader) : undefined;
   return new Promise((resolve) => {
-    const requestId = newId();
+    const requestId = generateUUID();
     let timer: ReturnType<typeof setTimeout> | null = null;
     const finish = (answer: SharedSessionAnswer | null) => {
       if (timer) clearTimeout(timer);
@@ -230,49 +238,101 @@ export async function requestWindowSession(
   });
 }
 
-/** Tells a main window what was sent. True when one took it over. */
-export function announceSentToMainWindow(notice: PopoutSentNotice, timeoutMs = 500): Promise<boolean> {
-  return announceToMainWindow((requestId) => ({ type: 'sent', requestId, notice }), 'sent-ack', timeoutMs);
+/**
+ * Tells a main window what was sent. `taken` when one took it over,
+ * `flagged` when it also writes the answered flag; it can't without a
+ * client for the logins the notice names.
+ */
+export async function announceSentToMainWindow(
+  notice: PopoutSentNotice,
+  timeoutMs = 500,
+  /**
+   * A main window that answers after `timeoutMs`, while the send is still
+   * held: it took the flag on after all (`flagged`), and the pop-out leaves it.
+   */
+  onLateAck?: (flagged: boolean) => void,
+): Promise<{ taken: boolean; flagged: boolean }> {
+  const holdLeft = notice.releasesAt ? Date.parse(notice.releasesAt) - Date.now() : NaN;
+  const late = onLateAck && holdLeft > timeoutMs
+    ? { until: holdLeft, take: (answer: Ack) => onLateAck(answer.type === 'sent-ack' && answer.flagged === true) }
+    : undefined;
+  const ack = await announceToMainWindow((requestId) => ({ type: 'sent', requestId, notice }), 'sent-ack', timeoutMs, late);
+  return { taken: !!ack, flagged: ack?.type === 'sent-ack' && ack.flagged === true };
 }
 
 /** Hands a move's Undo to a main window. True when one took it over. */
-export function announceMovedToMainWindow(notice: PopoutMovedNotice, timeoutMs = 500): Promise<boolean> {
-  return announceToMainWindow((requestId) => ({ type: 'moved', requestId, notice }), 'moved-ack', timeoutMs);
+export async function announceMovedToMainWindow(notice: PopoutMovedNotice, timeoutMs = 500): Promise<boolean> {
+  return !!await announceToMainWindow((requestId) => ({ type: 'moved', requestId, notice }), 'moved-ack', timeoutMs);
 }
 
-function announceToMainWindow(message: (requestId: string) => PopoutMessage, ack: 'sent-ack' | 'moved-ack', timeoutMs: number): Promise<boolean> {
+type Ack = Extract<PopoutMessage, { type: 'sent-ack' | 'moved-ack' }>;
+
+/**
+ * The main window's answer, or null when none took it over in time. With
+ * `late`, an answer after that still reaches `late.take` for `late.until` ms.
+ */
+function announceToMainWindow(
+  message: (requestId: string) => PopoutMessage,
+  ack: Ack['type'],
+  timeoutMs: number,
+  late?: { until: number; take: (answer: Ack) => void },
+): Promise<Ack | null> {
   return new Promise((resolve) => {
-    const requestId = newId();
+    const requestId = generateUUID();
     let timer: ReturnType<typeof setTimeout> | null = null;
-    const channel = openPopoutChannel((answer) => {
-      if (answer.type === ack && answer.requestId === requestId) finish(true);
+    let answered = false;
+    const channel = openPopoutChannel((message) => {
+      if (message.type !== 'sent-ack' && message.type !== 'moved-ack') return;
+      const answer: Ack = message;
+      if (answer.type !== ack || answer.requestId !== requestId) return;
+      if (answered) {
+        stop();
+        late?.take(answer);
+        return;
+      }
+      finish(answer);
     });
-    const finish = (taken: boolean) => {
+    const stop = () => {
       if (timer) clearTimeout(timer);
       channel?.close();
-      resolve(taken);
+    };
+    const finish = (answer: Ack | null) => {
+      answered = true;
+      stop();
+      resolve(answer);
     };
     if (!channel) {
-      resolve(false);
+      resolve(null);
       return;
     }
-    timer = setTimeout(() => finish(false), timeoutMs);
+    timer = setTimeout(() => {
+      if (!late) {
+        finish(null);
+        return;
+      }
+      answered = true;
+      resolve(null);
+      timer = setTimeout(stop, Math.max(0, late.until - timeoutMs));
+    }, timeoutMs);
     channel.post(message(requestId));
   });
 }
 
+/** Sends one message to the other windows, expecting no answer. */
+export function postToWindows(message: PopoutMessage): void {
+  const channel = openPopoutChannel(() => {});
+  channel?.post(message);
+  channel?.close();
+}
+
 /** Tells the main windows that this pop-out changed mail they may be showing. */
 export function announceMailChanged(accountId: string | null): void {
-  const channel = openPopoutChannel(() => {});
-  channel?.post({ type: 'mail-changed', accountId });
-  channel?.close();
+  postToWindows({ type: 'mail-changed', accountId });
 }
 
 /** Tells the main window that a closing pop-out kept its draft. */
 export function announceDraftKept(notice: DraftKeptNotice): void {
-  const channel = openPopoutChannel(() => {});
-  channel?.post({ type: 'draft-kept', requestId: newId(), notice });
-  channel?.close();
+  postToWindows({ type: 'draft-kept', requestId: generateUUID(), notice });
 }
 
 /**

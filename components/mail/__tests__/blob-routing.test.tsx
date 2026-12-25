@@ -3,9 +3,11 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Email, Mailbox, ThreadGroup } from '@/lib/jmap/types';
 import { JMAPClient } from '@/lib/jmap/client';
+import { SessionConnection } from '@/lib/jmap/core/session';
 import type { IJMAPClient } from '@/lib/jmap/client-interface';
 import { useAuthStore } from '@/stores/auth-store';
 import { useEmailStore } from '@/stores/email-store';
+import { usePolicyStore } from '@/stores/policy-store';
 import { useSettingsStore } from '@/stores/settings-store';
 import { usePluginStore } from '@/stores/plugin-store';
 import { useThemeStore } from '@/stores/theme-store';
@@ -15,7 +17,10 @@ import { threadKeyFor } from '@/lib/thread-utils';
 import { useToastStore } from '@/stores/toast-store';
 import { ToastContainer } from '@/components/ui/toast';
 
-const device = vi.hoisted(() => ({ mobile: false }));
+// A mail attachment download goes with a progress toast (lib/attachments/download-progress).
+const TRANSFER = expect.objectContaining({ onProgress: expect.any(Function), signal: expect.any(AbortSignal) });
+
+const { device, captureComposer } = vi.hoisted(() => ({ device: { mobile: false }, captureComposer: vi.fn() }));
 
 // Keep the real MailApp selection/download handlers and EmailViewer. Stub
 // unrelated shell UI and bootstrap requests so no server is contacted.
@@ -25,7 +30,12 @@ vi.mock('next/dynamic', () => ({ default: (load: () => Promise<React.ComponentTy
     return <Suspense fallback={null}><Component {...props} /></Suspense>;
   };
 } }));
-vi.mock('@/components/email/email-composer', () => ({ EmailComposer: () => null }));
+vi.mock('@/components/email/email-composer', () => ({
+  EmailComposer: (props: unknown) => {
+    captureComposer(props);
+    return null;
+  },
+}));
 vi.mock('@/components/layout/sidebar', () => ({ Sidebar: () => null }));
 vi.mock('@/components/layout/navigation-rail', () => ({ NavigationRail: () => null }));
 vi.mock('@/components/layout/calendar-event-notification-toaster', () => ({ CalendarEventNotificationToaster: () => null }));
@@ -49,6 +59,7 @@ vi.mock('@/hooks/use-pro-multi-account-mailboxes', () => ({ useProMultiAccountMa
 vi.mock('@/hooks/use-wopi-status', () => ({ useWopiStatus: () => null, canWopiOpen: () => false }));
 vi.mock('@/hooks/use-browser-navigation', () => ({ useBrowserNavigation: () => {} }));
 vi.mock('@/hooks/use-media-query', () => ({
+  useIsMobile: () => false,
   useDeviceDetection: () => ({ isMobile: device.mobile, isTablet: false, isDesktop: !device.mobile }),
   useMediaQuery: () => false,
   useIsDesktop: () => true,
@@ -83,7 +94,6 @@ const { MailApp } = await import('../mail-app');
 const { ConversationEmailBody } = await import('@/components/email/thread-conversation-view');
 const { EmailViewer } = await import('@/components/email/email-viewer');
 const { ProEmailTabBody } = await import('@/components/pro/pro-email-tab-body');
-const { ProFolderTabBody } = await import('@/components/pro/pro-folder-tab-body');
 
 const sharedMailbox = { id: 'nrichmond:inbox', originalId: 'inbox', name: 'Shared', isShared: true, accountId: 'nrichmond' } as Mailbox;
 const primaryMailbox = { id: 'inbox', name: 'Inbox', role: 'inbox' } as Mailbox;
@@ -109,7 +119,9 @@ function makeClient(accountId: string) {
   };
 }
 const connectedClients: JMAPClient[] = [];
+const networkRetryDelay = SessionConnection.NETWORK_RETRY_DELAY_MS;
 afterEach(() => {
+  SessionConnection.NETWORK_RETRY_DELAY_MS = networkRetryDelay;
   connectedClients.splice(0).forEach(client => client.disconnect());
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -120,6 +132,8 @@ let other: ReturnType<typeof makeClient>;
 const asClient = (c: ReturnType<typeof makeClient>) => c as unknown as IJMAPClient;
 
 beforeEach(() => {
+  // The one retry after a dropped connection comes at once here.
+  SessionConnection.NETWORK_RETRY_DELAY_MS = 0;
   device.mobile = false;
   useUIStore.setState({ isMobile: false });
   vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('Unexpected network request')));
@@ -130,6 +144,8 @@ beforeEach(() => {
   URL.revokeObjectURL = vi.fn();
   primary = makeClient('postal12345');
   other = makeClient('other-primary');
+  // The organisation's policy is in: without one a signed-in page downloads nothing.
+  usePolicyStore.setState({ loaded: true, source: 'server' });
   useAuthStore.setState({
     isAuthenticated: true, isLoading: false, client: asClient(primary) as never,
     activeAccountId: 'login-primary', identities: [],
@@ -305,6 +321,43 @@ describe('standard mail attachment download feedback', () => {
 });
 
 describe('standard mail UI blob routing', () => {
+  it('passes the shared JMAP owner separately from the login when forwarding from Unified Inbox', async () => {
+    captureComposer.mockClear();
+    const owner = 'nrichmond';
+    const login = 'login-primary';
+    const stub = message({ bodyValues: undefined, accountId: owner, accountLabel: 'Richmond', sourceClientAccountId: login, sourceAccountId: owner });
+    useEmailStore.setState({ emails: [stub], selectedEmail: null, isUnifiedView: true, selectedMailbox: '' });
+    render(<MailApp />);
+    fireEvent.click(screen.getByText('Select 0'));
+    await waitFor(() => expect(primary.getEmail).toHaveBeenCalledWith('email', owner, { throwOnError: true }));
+    await waitFor(() => expect(useEmailStore.getState().selectedEmail?.bodyValues).toBeDefined());
+
+    fireEvent.click((await screen.findAllByRole('button', { name: 'forward' }))[0]);
+    await waitFor(() => expect(captureComposer).toHaveBeenCalledWith(expect.objectContaining({
+      mode: 'forward',
+      replyTo: expect.objectContaining({
+        accountId: login,
+        sourceClientAccountId: login,
+        sourceAccountId: owner,
+        attachments: [expect.objectContaining({ blobId: 'same-blob' })],
+      }),
+    })));
+  });
+
+  it('resolves the owner when forwarding an unstamped message from a shared folder', async () => {
+    captureComposer.mockClear();
+    render(<MailApp />);
+
+    fireEvent.click((await screen.findAllByRole('button', { name: 'forward' }))[0]);
+    await waitFor(() => expect(captureComposer).toHaveBeenCalledWith(expect.objectContaining({
+      mode: 'forward',
+      replyTo: expect.objectContaining({
+        sourceClientAccountId: 'login-primary',
+        sourceAccountId: 'nrichmond',
+      }),
+    })));
+  });
+
   it.each([sharedMailbox.id, primaryMailbox.id])('uses the session downloadUrl for %s', async (mailboxId) => {
     const fetchMock = vi.mocked(fetch);
     const realClient = await connectDownloadClient('https://mail.example.com', 'test-login', 'postal12345');
@@ -382,20 +435,6 @@ describe('standard mail UI blob routing', () => {
     expect(fetchMock.mock.calls[1][1]?.headers).toEqual(expect.objectContaining({ Authorization: authorization }));
   });
 
-  it('downloads a direct shared-folder message/rfc822 part through its owner', async () => {
-    render(<MailApp />);
-    await downloadAttachment();
-    expect(primary.downloadBlob).toHaveBeenCalledWith('same-blob', expect.any(String), 'message/rfc822', 'nrichmond');
-    expect(other.downloadBlob).not.toHaveBeenCalled();
-  });
-
-  it('keeps primary-account downloads compatible', async () => {
-    useEmailStore.setState({ selectedMailbox: 'inbox' });
-    render(<MailApp />);
-    await downloadAttachment();
-    expect(primary.downloadBlob).toHaveBeenCalledWith('same-blob', expect.any(String), 'message/rfc822', undefined);
-  });
-
   it('exports the raw shared message through its owner', async () => {
     render(<MailApp />);
     await exportEmail();
@@ -407,11 +446,11 @@ describe('standard mail UI blob routing', () => {
     useEmailStore.setState({ emails: [stub], selectedEmail: automatic ? stub : null, isUnifiedView: true, selectedMailbox: '' });
     render(<MailApp />);
     if (!automatic) fireEvent.click(screen.getByText('Select 0'));
-    await waitFor(() => expect(other.getEmail).toHaveBeenCalledWith('email', 'nrichmond'));
+    await waitFor(() => expect(other.getEmail).toHaveBeenCalledWith('email', 'nrichmond', { throwOnError: true }));
     await waitFor(() => expect(useEmailStore.getState().selectedEmail?.bodyValues).toBeDefined());
     await downloadAttachment();
     await exportEmail();
-    expect(other.downloadBlob).toHaveBeenCalledWith('same-blob', expect.any(String), 'message/rfc822', 'nrichmond');
+    expect(other.downloadBlob).toHaveBeenCalledWith('same-blob', expect.any(String), 'message/rfc822', 'nrichmond', TRANSFER);
     expect(other.downloadBlob).toHaveBeenCalledWith('raw-blob', expect.any(String), 'message/rfc822', 'nrichmond', { kind: 'export' });
     expect(primary.downloadBlob).not.toHaveBeenCalled();
     expect(useEmailStore.getState().selectedEmail).toMatchObject({ sourceClientAccountId: 'login-other', sourceAccountId: 'nrichmond', accountLabel: 'Richmond' });
@@ -431,7 +470,7 @@ describe('standard mail UI blob routing', () => {
     fireEvent.click(screen.getByText('Preview fetch'));
     fireEvent.click(screen.getByText('Preview download'));
     expect(primary.fetchBlob).toHaveBeenCalledWith('same-blob', expect.any(String), 'image/png', 'nrichmond');
-    expect(primary.downloadBlob).toHaveBeenCalledWith('same-blob', expect.any(String), 'image/png', 'nrichmond');
+    expect(primary.downloadBlob).toHaveBeenCalledWith('same-blob', expect.any(String), 'image/png', 'nrichmond', TRANSFER);
     expect(other.downloadBlob).not.toHaveBeenCalled();
   });
 
@@ -443,33 +482,33 @@ describe('standard mail UI blob routing', () => {
     await downloadAttachment();
     act(() => useEmailStore.setState({ selectedEmail: second }));
     await downloadAttachment();
-    expect(other.downloadBlob).toHaveBeenCalledWith('same-blob', expect.any(String), 'message/rfc822', 'owner-a');
-    expect(primary.downloadBlob).toHaveBeenCalledWith('same-blob', expect.any(String), 'message/rfc822', 'owner-b');
+    expect(other.downloadBlob).toHaveBeenCalledWith('same-blob', expect.any(String), 'message/rfc822', 'owner-a', TRANSFER);
+    expect(primary.downloadBlob).toHaveBeenCalledWith('same-blob', expect.any(String), 'message/rfc822', 'owner-b', TRANSFER);
   });
 
   it('keeps a direct shared-folder message unstamped so its thread key matches the row', async () => {
     useEmailStore.setState({ selectedEmail: message({ bodyValues: undefined }) });
     render(<MailApp />);
-    await waitFor(() => expect(primary.getEmail).toHaveBeenCalledWith('email', 'nrichmond'));
+    await waitFor(() => expect(primary.getEmail).toHaveBeenCalledWith('email', 'nrichmond', { throwOnError: true }));
     await waitFor(() => expect(useEmailStore.getState().selectedEmail?.bodyValues).toBeDefined());
     const selected = useEmailStore.getState().selectedEmail!;
     expect(threadKeyFor(selected)).toBe(threadKeyFor(useEmailStore.getState().emails[0]));
     await downloadAttachment();
-    expect(primary.downloadBlob).toHaveBeenCalledWith('same-blob', expect.any(String), 'message/rfc822', 'nrichmond');
+    expect(primary.downloadBlob).toHaveBeenCalledWith('same-blob', expect.any(String), 'message/rfc822', 'nrichmond', TRANSFER);
   });
 
   it('keeps an unstamped all-folders search hit on the primary account', async () => {
     useEmailStore.setState({ searchQuery: 'Hello', searchMailboxId: '*' });
     render(<MailApp />);
     await downloadAttachment();
-    expect(primary.downloadBlob).toHaveBeenCalledWith('same-blob', expect.any(String), 'message/rfc822', undefined);
+    expect(primary.downloadBlob).toHaveBeenCalledWith('same-blob', expect.any(String), 'message/rfc822', undefined, TRANSFER);
   });
 
   it('uses the browsing login for a direct shared folder on another login', async () => {
     useEmailStore.setState({ viewingAccountId: 'login-other', accountMailboxes: { 'login-other': [sharedMailbox] } });
     render(<MailApp />);
     await downloadAttachment();
-    expect(other.downloadBlob).toHaveBeenCalledWith('same-blob', expect.any(String), 'message/rfc822', 'nrichmond');
+    expect(other.downloadBlob).toHaveBeenCalledWith('same-blob', expect.any(String), 'message/rfc822', 'nrichmond', TRANSFER);
     expect(primary.downloadBlob).not.toHaveBeenCalled();
   });
 
@@ -478,7 +517,7 @@ describe('standard mail UI blob routing', () => {
     useEmailStore.setState({ emails: [row], selectedEmail: message() });
     render(<MailApp />);
     fireEvent.click(screen.getByText('List attachment 0'));
-    expect(other.downloadBlob).toHaveBeenCalledWith('same-blob', 'attached.eml', 'message/rfc822', 'nrichmond');
+    expect(other.downloadBlob).toHaveBeenCalledWith('same-blob', 'attached.eml', 'message/rfc822', 'nrichmond', TRANSFER);
     expect(primary.downloadBlob).not.toHaveBeenCalled();
   });
 
@@ -498,10 +537,10 @@ describe('standard mail UI blob routing', () => {
     render(<MailApp />);
     await downloadAttachment();
     act(() => useEmailStore.getState().selectEmail(second));
-    await waitFor(() => expect(other.getEmail).toHaveBeenCalledWith('email', 'owner-b'));
+    await waitFor(() => expect(other.getEmail).toHaveBeenCalledWith('email', 'owner-b', { throwOnError: true }));
     await waitFor(() => expect(useEmailStore.getState().selectedEmail?.bodyValues).toBeDefined());
     await downloadAttachment();
-    expect(other.downloadBlob).toHaveBeenCalledWith('same-blob', expect.any(String), 'message/rfc822', 'owner-b');
+    expect(other.downloadBlob).toHaveBeenCalledWith('same-blob', expect.any(String), 'message/rfc822', 'owner-b', TRANSFER);
   });
 
   it('fetches inline images with the shared owner', async () => {
@@ -744,13 +783,12 @@ describe('conversation blob routing', () => {
 type ProBlobAction = 'download' | 'preview click' | 'CID' | 'export';
 const proBlobActions: ProBlobAction[] = ['download', 'preview click', 'CID', 'export'];
 const proRoutes = [
-  { label: 'direct shared folder', secondary: false, owner: 'nrichmond', selection: 'null', unified: false },
+  { label: 'shared folder', secondary: false, owner: 'nrichmond', selection: 'null', unified: false },
   { label: 'secondary shared folder', secondary: true, owner: 'nrichmond', selection: 'unrelated', unified: false },
-  { label: 'primary folder', secondary: false, owner: 'postal12345', selection: 'null', unified: false },
-  { label: 'secondary primary folder', secondary: true, owner: 'secondary-primary', selection: 'unrelated', unified: false },
+  { label: 'own folder', secondary: false, owner: 'postal12345', selection: 'null', unified: false },
+  { label: 'secondary own folder', secondary: true, owner: 'secondary-primary', selection: 'unrelated', unified: false },
   { label: 'Unified tab, null selection', secondary: true, owner: 'nrichmond', selection: 'null', unified: true },
   { label: 'Unified tab, unrelated selection', secondary: true, owner: 'nrichmond', selection: 'unrelated', unified: true },
-  { label: 'explicit secondary email tab', secondary: true, owner: 'nrichmond', selection: 'null', unified: false, emailTab: true },
 ];
 
 async function openProMessage(route: typeof proRoutes[number], action: ProBlobAction) {
@@ -774,16 +812,8 @@ async function openProMessage(route: typeof proRoutes[number], action: ProBlobAc
     isUnifiedView: route.unified, selectedMailbox: route.unified ? '__unified_inbox__' : sharedMailbox.id,
     accountMailboxes: { 'login-primary': [primaryMailbox, sharedMailbox], 'login-other': [primaryMailbox, sharedMailbox] },
   });
-  if (route.unified || route.emailTab) {
-    // The unified list opens a row's tab with the login the row names, as
-    // the list's open handler does.
-    render(<ProEmailTabBody tabId="reader" data={{ accountId: route.owner, clientAccountId: 'login-other', emailId: full.id, mailboxId: '__unified_inbox__', title: full.subject! }} />);
-  } else {
-    const mailbox = route.owner === 'nrichmond' ? sharedMailbox : primaryMailbox;
-    vi.spyOn(origin, 'getEmails').mockResolvedValue({ emails: [full], total: 1, hasMore: false });
-    render(<ProFolderTabBody tabId="folder" data={{ accountId: route.secondary ? 'login-other' : 'login-primary', mailboxId: mailbox.id, title: mailbox.name }} />);
-    fireEvent.click(await screen.findByText('Pro message'));
-  }
+  // A list opens a row's tab with the login and account the row is from.
+  render(<ProEmailTabBody tabId="reader" data={{ accountId: route.owner, clientAccountId: route.secondary ? 'login-other' : 'login-primary', emailId: full.id, mailboxId: route.unified ? '__unified_inbox__' : null, title: full.subject! }} />);
   if (action === 'CID') await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
   else await findAttachmentOpener('photo.png');
   return { a, b, origin, fetchMock, full };
@@ -793,7 +823,6 @@ async function actOnProBlob(action: ProBlobAction) {
   if (action === 'download') await downloadAttachment();
   if (action === 'preview click') {
     fireEvent.click(await findAttachmentOpener('photo.png'));
-    // Preserve Pro's existing action: Preview clicks download, with no modal.
     expect(screen.queryByText('Preview fetch')).not.toBeInTheDocument();
   }
   if (action === 'export') await exportEmail();
@@ -804,33 +833,52 @@ function expectProBlob(route: typeof proRoutes[number], action: ProBlobAction, i
   expectBlobRequest(`https://${host}.example.com/download/${route.owner}/${blobPath}`, `${host}-login`, index);
 }
 
+// In Pro a preview is a tab, which fetches with what it was given and nothing else.
+async function expectPreviewTab(route: typeof proRoutes[number]) {
+  const { useProTabStore } = await import('@/stores/pro-tab-store');
+  await waitFor(() => expect(useProTabStore.getState().tabs.find((tab) => tab.kind === 'document')?.documentData).toMatchObject({
+    kind: 'attachment', id: 'same-blob', owner: route.owner, login: route.secondary ? 'login-other' : 'login-primary', name: 'photo.png', preview: true,
+  }));
+}
+
 describe('Pro blob routing', () => {
-  it("opens a compose tab with the typed text for a notification's Reply, once, when the message is in", async () => {
+  let shellGone = () => {};
+  beforeEach(async () => {
+    shellGone = (await import('@/lib/pro-shell')).noteProShell();
+    (await import('@/stores/pro-tab-store')).useProTabStore.setState({ tabs: [] });
+  });
+  afterEach(() => shellGone());
+
+  it("opens the reply with the typed text for a notification's Reply, once, when the message is in", async () => {
     const { requestTabReply } = await import('@/lib/pwa-notify/tab-reply');
     const { useProTabStore } = await import('@/stores/pro-tab-store');
     const { a } = await conversationClients();
     vi.spyOn(a, 'getEmail').mockResolvedValue(message());
     useEmailStore.setState({ emails: [], selectedEmail: null, isUnifiedView: false, selectedMailbox: 'inbox' });
     useAuthStore.setState({ client: a, activeAccountId: 'login-primary' });
-    const composeTabs = () => useProTabStore.getState().tabs.filter((tab) => tab.kind === 'compose');
-    const before = composeTabs().length;
+    const data = { accountId: '', emailId: 'email', mailboxId: null, title: 'Loading' };
+    useProTabStore.setState({ tabs: [{ id: 'reader', kind: 'email', labelKey: '', closeable: true, paneId: 'main', emailData: data }] });
+    const reply = () => useProTabStore.getState().tabs.find((tab) => tab.id === 'reader')?.composeData;
 
     requestTabReply('email', 'Typed on the toast');
-    const view = render(<ProEmailTabBody tabId="reader" data={{ accountId: '', emailId: 'email', mailboxId: null, title: 'Loading' }} />);
-    await waitFor(() => expect(composeTabs()).toHaveLength(before + 1));
-    expect(composeTabs().at(-1)?.composeData).toMatchObject({ mode: 'reply', sourceEmailId: 'email', initialDraftText: 'Typed on the toast' });
+    const view = render(<ProEmailTabBody tabId="reader" data={data} />);
+    await waitFor(() => expect(reply()).toMatchObject({ mode: 'reply', sourceEmailId: 'email', initialDraftText: 'Typed on the toast' }));
 
-    view.rerender(<ProEmailTabBody tabId="reader" data={{ accountId: '', emailId: 'email', mailboxId: null, title: 'Hello' }} />);
-    expect(composeTabs()).toHaveLength(before + 1);
+    act(() => useProTabStore.getState().undockReply('reader'));
+    view.rerender(<ProEmailTabBody tabId="reader" data={{ ...data, title: 'Hello' }} />);
+    expect(reply()).toBeUndefined();
   });
 
   it.each(proRoutes.flatMap(route => proBlobActions.map(action => ({ ...route, action }))))(
     '$label: $action uses the message owner and authenticated client', async route => {
       const { origin, fetchMock } = await openProMessage(route, route.action);
       await actOnProBlob(route.action);
-      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
-      expectProBlob(route, route.action);
-      if (route.owner === 'nrichmond') expect(origin.getEmail).toHaveBeenCalledWith('email', route.owner);
+      if (route.action === 'preview click') await expectPreviewTab(route);
+      else {
+        await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+        expectProBlob(route, route.action);
+      }
+      if (route.owner === 'nrichmond') expect(origin.getEmail).toHaveBeenCalledWith('email', route.owner, { throwOnError: true });
     },
   );
 
@@ -848,6 +896,7 @@ describe('Pro blob routing', () => {
       act(() => useAuthStore.setState({ client: route.secondary ? a : b, activeAccountId: route.secondary ? 'login-primary' : 'login-other' }));
       await act(async () => {});
       await actOnProBlob(route.action);
+      if (route.action === 'preview click') { await expectPreviewTab(route); return; }
       await waitFor(() => expect(fetchMock).toHaveBeenCalled());
       for (let index = 0; index < fetchMock.mock.calls.length; index++) expectProBlob(route, route.action, index);
     },
@@ -860,7 +909,7 @@ describe('Pro blob routing', () => {
     const wrongClient = vi.spyOn(a, 'getEmail');
     useEmailStore.setState({ emails: [message({ sourceClientAccountId: 'login-other', sourceAccountId: 'nrichmond' })], selectedEmail: null, isUnifiedView: true });
     render(<ProEmailTabBody tabId="reader" data={{ accountId: 'nrichmond', clientAccountId: 'login-other', emailId: 'email', mailboxId: null, title: 'Loading' }} />);
-    await waitFor(() => expect(b.getEmail).toHaveBeenCalledWith('email', 'nrichmond'));
+    await waitFor(() => expect(b.getEmail).toHaveBeenCalledWith('email', 'nrichmond', { throwOnError: true }));
     act(() => {
       useEmailStore.setState({ emails: [], selectedEmail: message({ id: 'unrelated' }), isUnifiedView: false, selectedMailbox: 'inbox' });
       useAuthStore.setState({ client: b, activeAccountId: 'login-other' });

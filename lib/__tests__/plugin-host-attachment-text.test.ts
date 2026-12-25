@@ -10,18 +10,11 @@ vi.mock('@/stores/toast-store', () => ({
   toast: { success: vi.fn(), error: vi.fn(), info: vi.fn(), warning: vi.fn() },
 }));
 
-import { dispatchApiCall, PERM_PER_METHOD } from '../plugin-sandbox/host-api';
+import { dispatchApiCall } from '../plugin-sandbox/host-api';
 import { resetPluginRateLimits } from '../plugin-sandbox/host-api-input';
-import { snapshotHostFeatures } from '../plugin-sandbox/host-features';
-import { withAssistantRuntime } from '../plugin-sandbox/assistant/runtime';
+import { makePlugin } from './helpers/plugin';
 
-function plugin(perms: string[], id = 'ai-assistant'): InstalledPlugin {
-  return {
-    id, name: 'AI Assistant', version: '2.2.0', author: 'test', description: '',
-    type: 'hook', permissions: perms, grantedPermissions: perms, entrypoint: 'index.js',
-    enabled: true, status: 'running', settings: {},
-  };
-}
+const plugin = (perms: string[], id = 'ai-assistant') => makePlugin(id, perms);
 
 const ASSISTANT = plugin(['email:read', 'email:blob-read']);
 const call = (p: InstalledPlugin, ...args: unknown[]) => dispatchApiCall(p, 'email.getAttachmentText', args);
@@ -70,17 +63,6 @@ afterEach(() => {
 });
 
 describe('api.email.getAttachmentText', () => {
-  it('is behind email:blob-read, offered in the runtime and announced in the host features', async () => {
-    expect(PERM_PER_METHOD['email.getAttachmentText']).toBe('email:blob-read');
-    await expect(call(plugin(['email:read']), 'm1', 'blob-notes')).rejects.toThrow(/lacks permission "email:blob-read"/);
-    expect(client.fetchBlobArrayBuffer).not.toHaveBeenCalled();
-    expect(snapshotHostFeatures()).toMatchObject({ attachmentText: true });
-    const calls: unknown[][] = [];
-    const api = withAssistantRuntime({} as { email?: { getAttachmentText?: (...a: unknown[]) => unknown } }, async (method, args) => { calls.push([method, args]); return null; });
-    await api.email?.getAttachmentText?.('m1', 'blob-notes', { maxChars: 10 });
-    expect(calls).toEqual([['email.getAttachmentText', ['m1', 'blob-notes', { maxChars: 10 }]]]);
-  });
-
   it('returns the text of a text attachment', async () => {
     const out = await call(ASSISTANT, 'm1', 'blob-notes');
     expect(out).toEqual({

@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { NextRequest } from 'next/server';
+import { stalwartAuthenticated } from './helpers/stalwart-login';
 
 // A provider's token answer is never written to the log. An answer without
 // access_token can still hold a refresh or id token, and an error body can
@@ -24,9 +25,14 @@ vi.mock('@/lib/admin/config-manager', () => ({
 }));
 
 let jar = new Map<string, string>();
+/** Reading a cookie fails like a garbled record that quotes the sign-in code. */
+let cookiesGarbled = false;
 vi.mock('next/headers', () => ({
   cookies: async () => ({
-    get: (name: string) => (jar.has(name) ? { name, value: jar.get(name)! } : undefined),
+    get: (name: string) => {
+      if (cookiesGarbled) throw new SyntaxError(`Unexpected token 'C', "{"code":CODE-SECRET}" is not valid JSON`);
+      return jar.has(name) ? { name, value: jar.get(name)! } : undefined;
+    },
     set: (name: string, value: string) => { jar.set(name, value); },
     delete: (name: string | { name: string }) => { jar.delete(typeof name === 'string' ? name : name.name); },
     getAll: () => [...jar].map(([name, value]) => ({ name, value })),
@@ -73,6 +79,7 @@ describe('what goes into the log from a token answer', () => {
   beforeEach(() => {
     vi.resetModules();
     jar = new Map();
+    cookiesGarbled = false;
     logged.length = 0;
     vi.stubGlobal('fetch', vi.fn(provider));
   });
@@ -127,9 +134,11 @@ describe('what goes into the log from a token answer', () => {
     expect(logText()).toContain('200');
   });
 
-  it('logs nothing of a sign-in completion body that is not JSON', async () => {
-    // Short enough for the parser to quote it whole.
-    const body = '{"code":CODE-SECRET}';
+  it('logs nothing of a sign-in completion whose pending record is garbled', async () => {
+    // A body that isn't JSON is answered with 400 before anything is read;
+    // a parser error further in still must not reach the log.
+    cookiesGarbled = true;
+    const body = JSON.stringify({ code: 'CODE-SECRET', state: 'state-1' });
     const { POST } = await import('@/app/api/auth/sso/complete/route');
     await POST(new NextRequest('https://webmail.example/api/auth/sso/complete', {
       method: 'POST',
@@ -149,8 +158,8 @@ describe('what goes into the log from a token answer', () => {
   it("logs the status of a password sign-in's refused or garbled token answer, nothing of its body", async () => {
     const { stalwartPasswordLogin } = await import('@/lib/auth/stalwart-password-login');
     let answer = () => Response.json({ error: 'invalid_grant', error_description: 'the grant RT-SENT-SECRET was revoked' }, { status: 400 });
-    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => (String(input).endsWith('/api/auth')
-      ? Response.json({ type: 'authenticated', client_code: 'login-code', iss: 'https://mail.example' })
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => (String(input).endsWith('/api/auth')
+      ? Response.json(stalwartAuthenticated(init?.body, 'login-code'))
       : answer())));
     const login = () => stalwartPasswordLogin({
       serverUrl: 'https://mail.example',

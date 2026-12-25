@@ -1,15 +1,9 @@
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ToastContainer } from '../toast';
 import { toast, useToastStore } from '@/stores/toast-store';
 import { useBottomControls } from '@/hooks/use-bottom-controls';
 import { ContextMenu, ContextMenuItem } from '../context-menu';
-
-function Toasts() {
-  const toasts = useToastStore((s) => s.toasts);
-  const removeToast = useToastStore((s) => s.removeToast);
-  return <ToastContainer toasts={toasts} onClose={removeToast} />;
-}
+import { Toasts } from '@/lib/__tests__/helpers/toasts';
 
 const toastContainer = () => document.querySelector('[data-toast-container]') as HTMLElement;
 const card = (title: string) => screen.getByText(title).closest('.toast-item') as HTMLElement;
@@ -24,31 +18,17 @@ describe('toast layout', () => {
     vi.restoreAllMocks();
   });
 
-  it('stacks the newest toast at the bottom, at the end corner', () => {
+  it('stacks the newest toast at the bottom', () => {
     render(<Toasts />);
     act(() => { toast.info('First'); });
     act(() => { toast.info('Second'); });
     const container = toastContainer();
-    expect(container).toHaveClass('flex-col', 'end-5', 'max-sm:inset-x-3');
     expect(container).not.toHaveClass('flex-col-reverse');
-    expect(container.className).not.toMatch(/\bright-5\b/);
     const titles = Array.from(container.querySelectorAll('.toast-item p:first-child')).map((p) => p.textContent);
     expect(titles).toEqual(['First', 'Second']);
   });
 
   // Where it stands above docked boxes and beside panels: toast-placement.test.tsx.
-  it('starts in the bottom end corner, across the bottom on a phone', () => {
-    render(<Toasts />);
-    expect(toastContainer()).toHaveClass('bottom-5', 'end-5', 'max-sm:inset-x-3', 'max-sm:bottom-3');
-  });
-
-  it('names the close button and hides it on a phone', () => {
-    render(<Toasts />);
-    act(() => { toast.success('Saved'); });
-    const close = screen.getByRole('button', { name: 'close' });
-    expect(close).toHaveClass('max-sm:hidden');
-  });
-
   // #1599: in Russian "Send now" and "Undo send" took the whole width and
   // left the text a word per line. The buttons sit in a wrapping row with
   // the text, which keeps a minimum width, so long labels take the next line.
@@ -269,5 +249,15 @@ describe('toasts and the focused element', () => {
     act(() => { vi.advanceTimersByTime(20); });
     expect(toastContainer()).not.toHaveAttribute('data-dodging');
     expect(toastContainer().style.top).toBe('');
+  });
+
+  // A name or title without spaces (an address, a link) ran past the card's
+  // edge, which hides what overflows (#1834).
+  it('wraps a long word in the title and message instead of cutting it off', () => {
+    render(<Toasts />);
+    const long = 'alexander.example@long-company-name.example.org';
+    act(() => { toast.warning(`${long} cancelled "Planning"`, long); });
+    expect(screen.getByText(`${long} cancelled "Planning"`)).toHaveClass('wrap-anywhere');
+    expect(screen.getByText(long)).toHaveClass('wrap-anywhere');
   });
 });

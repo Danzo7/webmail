@@ -2,7 +2,7 @@ import { downloadAllowed, downloadAllowedQuietly } from "@/lib/download-guard";
 import { localExportClient } from "@/lib/mail-export/local-store-client";
 import { runExport, type ExportFolder, type ExportFormat } from "@/lib/mail-export/engine";
 import { guardedSink, type ExportSink } from "@/lib/mail-export/sinks";
-import { scopeDecided } from "@/lib/offline/offline-mode";
+import { scopeDecided } from "@/lib/offline/availability";
 import { isOfflineNow, useOfflineStore } from "@/lib/offline/state";
 import { getStore } from "@/lib/store/client/api";
 import type { StoreSession } from "@/lib/store/engine/transport";
@@ -14,17 +14,12 @@ import { useAccountSubjects } from "@/lib/org/account-subjects";
 const MAIL_CAPABILITY = "urn:ietf:params:jmap:mail";
 
 /**
- * Whether the organisation has said what applies to this account, down to its
- * groups. A start offline may not have heard it, and a group or domain scope may
- * forbid what Everyone may do: not known means no.
+ * Whether the organisation lets this account export. A start offline may not have
+ * heard what applies to it, and a group or domain scope may forbid what Everyone may
+ * do: not known means no.
  */
-export function localExportDecided(account: string): boolean {
-  return scopeDecided(account);
-}
-
-/** Whether the organisation lets this account export. */
 export function localExportAllowed(account: string): boolean {
-  return localExportDecided(account) && downloadAllowedQuietly("export", account);
+  return scopeDecided(account) && downloadAllowedQuietly("export", account);
 }
 
 function clientOf(account: string) {

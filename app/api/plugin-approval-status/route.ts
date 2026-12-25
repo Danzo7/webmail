@@ -2,21 +2,27 @@ import { NextRequest, NextResponse } from 'next/server';
 import { rejectCrossOriginRequest } from '@/lib/security/same-origin';
 import { configManager } from '@/lib/admin/config-manager';
 import { cookies } from 'next/headers';
-import { decryptSession } from '@/lib/auth/crypto';
+import { decryptSession, sessionAuthHeader } from '@/lib/auth/crypto';
 import { sessionCookieName } from '@/lib/auth/session-cookie';
 import { readCurrentStalwartAuthContext, rememberedSessionPastMaxAge } from '@/lib/stalwart/auth-context';
+import { requestChecks } from '@/lib/stalwart/credential-liveness';
+import { slotLoginLiveness } from '@/lib/stalwart/credentials';
 import { MAX_ACCOUNT_SLOTS } from '@/lib/account-utils';
-import { logger } from '@/lib/logger';
-import { storeUnavailableResponse } from '@/lib/admin/store-unavailable-response';
+import { storedDataUnavailableResponse } from '@/lib/stored-data-errors';
 import {
   ApprovalLimitError,
   getApprovalStatus,
   requestApproval,
   saveApprovalBundle,
+  withdrawApproval,
   type ApprovalEntry,
 } from '@/lib/admin/plugin-approvals';
 import { ExtensionPackageError, packageHash, readPluginPackage } from '@/lib/extension-package';
 import { MAX_PLUGIN_SIZE } from '@/lib/plugin-types';
+import { isApprovalBundleHash, isApprovalPluginId } from '@/lib/admin/extension-id';
+import { internalServerError } from '@/lib/api/responses';
+import { readBodyCapped } from '@/lib/security/capped-body';
+import { noStore } from '@/lib/api/no-store';
 
 /**
  * GET /api/plugin-approval-status?pluginId=X&bundleHash=Y
@@ -28,23 +34,31 @@ import { MAX_PLUGIN_SIZE } from '@/lib/plugin-types';
  * POST same path with the plugin ZIP as multipart `file` creates a pending
  * approval entry (or returns the existing one) for the package hash the
  * server computes, and keeps the ZIP for the admin to review.
+ *
+ * DELETE same path with ?pluginId=X&bundleHash=Y withdraws the caller's own
+ * pending request: they removed the plugin before an admin decided.
  */
 
-async function resolveUsername(): Promise<string | null> {
+async function resolveUsername(request: NextRequest): Promise<string | null> {
   const cookieStore = await cookies();
+  // A login the mail server refuses names nobody.
+  const checks = requestChecks();
+  const refused = async (slot: number, login: { serverUrl: string; authHeader: string }) =>
+    (await slotLoginLiveness(request, cookieStore, slot, login, checks)) === 'refused';
   for (let slot = 0; slot < MAX_ACCOUNT_SLOTS; slot++) {
     // The context first: a token sign-in may have claimed a bare name, and
     // only the context knows the account it resolved to. Neither counts once
     // its session is past the maximum session length.
-    const ctx = await readCurrentStalwartAuthContext(cookieStore, slot);
-    if (ctx?.username) return ctx.accountName ?? ctx.username;
+    const ctx = await readCurrentStalwartAuthContext(cookieStore, slot, request);
+    if (ctx?.username && !(await refused(slot, ctx))) return ctx.accountName ?? ctx.username;
     // The remembered session: the account the sign-in resolved, sealed in
     // it. A token login with a bare name and no account names nobody: two
     // users called `john` on different domains must not share one requester.
     const token = cookieStore.get(sessionCookieName(slot))?.value;
     if (token) {
       const sess = decryptSession(token);
-      if (!sess?.username || await rememberedSessionPastMaxAge(sess)) continue;
+      if (!sess?.username || await rememberedSessionPastMaxAge(sess, request)) continue;
+      if (await refused(slot, { serverUrl: sess.serverUrl, authHeader: sessionAuthHeader(sess) })) continue;
       if (sess.accountName) return sess.accountName;
       if (sess.token !== undefined && !sess.username.includes('@')) continue;
       return sess.username;
@@ -56,40 +70,32 @@ async function resolveUsername(): Promise<string | null> {
 // The largest package plus room for the multipart framing around it.
 const MAX_UPLOAD_BYTES = MAX_PLUGIN_SIZE + 64 * 1024;
 
-function isValidId(s: unknown): s is string {
-  return typeof s === 'string' && /^[a-z0-9][a-z0-9-]*[a-z0-9]$/.test(s) && s.length <= 64;
-}
-function isValidHash(s: unknown): s is string {
-  return typeof s === 'string' && /^[a-f0-9]{16,128}$/i.test(s);
-}
-
-export async function GET(request: NextRequest) {
+export const GET = noStore(async function GET(request: NextRequest) {
   try {
-    const username = await resolveUsername();
+    const username = await resolveUsername(request);
     if (!username) return NextResponse.json({ error: 'unauthenticated' }, { status: 401 });
 
     const pluginId = request.nextUrl.searchParams.get('pluginId');
     const bundleHash = request.nextUrl.searchParams.get('bundleHash');
-    if (!isValidId(pluginId) || !isValidHash(bundleHash)) {
+    if (!isApprovalPluginId(pluginId) || !isApprovalBundleHash(bundleHash)) {
       return NextResponse.json({ error: 'invalid pluginId or bundleHash' }, { status: 400 });
     }
     const status = await getApprovalStatus(pluginId, bundleHash);
     return NextResponse.json(status, { headers: { 'Cache-Control': 'no-store' } });
   } catch (err) {
-    const unavailable = storeUnavailableResponse(err);
+    const unavailable = storedDataUnavailableResponse(err);
     if (unavailable) return unavailable;
-    logger.error('plugin-approval-status GET', { error: err instanceof Error ? err.message : String(err) });
-    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
+    return internalServerError('plugin-approval-status GET', err);
   }
-}
+});
 
-export async function POST(request: NextRequest) {
+export const POST = noStore(async function POST(request: NextRequest) {
   // CSRF gate (GHSA-9mvj-98f5-9q6g): this handler acts with the caller's
   // session cookie, which SameSite=Lax still sends from a same-site page.
   const crossOrigin = rejectCrossOriginRequest(request);
   if (crossOrigin) return crossOrigin;
   try {
-    const username = await resolveUsername();
+    const username = await resolveUsername(request);
     if (!username) return NextResponse.json({ error: 'unauthenticated' }, { status: 401 });
 
     // Only take packages while users may install their own plugins and
@@ -101,8 +107,10 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Plugin approval requests are turned off' }, { status: 403 });
     }
 
-    // formData() buffers the whole body; refuse what can't be a package first.
-    if (Number(request.headers.get('content-length') ?? 0) > MAX_UPLOAD_BYTES) {
+    // formData() buffers the whole body, and a chunked request names no
+    // length: read at most what a package can be, then parse that.
+    const body = await readBodyCapped(request, MAX_UPLOAD_BYTES);
+    if (!body) {
       return NextResponse.json({ error: 'Plugin package too large' }, { status: 413 });
     }
 
@@ -111,12 +119,17 @@ export async function POST(request: NextRequest) {
     // the hash the server computed, not to anything the client claims.
     let file: File | null = null;
     try {
-      const form = await request.formData();
+      const form = await new Response(body, {
+        headers: { 'content-type': request.headers.get('content-type') ?? '' },
+      }).formData();
       const value = form.get('file');
       file = value instanceof File ? value : null;
     } catch { /* not multipart */ }
     if (!file) {
       return NextResponse.json({ error: 'Send the plugin ZIP as "file"' }, { status: 400 });
+    }
+    if (file.size > MAX_PLUGIN_SIZE) {
+      return NextResponse.json({ error: 'Plugin package too large' }, { status: 413 });
     }
     const bytes = new Uint8Array(await file.arrayBuffer());
 
@@ -157,9 +170,28 @@ export async function POST(request: NextRequest) {
       decidedAt: entry.decidedAt,
     });
   } catch (err) {
-    const unavailable = storeUnavailableResponse(err);
+    const unavailable = storedDataUnavailableResponse(err);
     if (unavailable) return unavailable;
-    logger.error('plugin-approval-status POST', { error: err instanceof Error ? err.message : String(err) });
-    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
+    return internalServerError('plugin-approval-status POST', err);
   }
-}
+});
+
+export const DELETE = noStore(async function DELETE(request: NextRequest) {
+  const crossOrigin = rejectCrossOriginRequest(request);
+  if (crossOrigin) return crossOrigin;
+  try {
+    const username = await resolveUsername(request);
+    if (!username) return NextResponse.json({ error: 'unauthenticated' }, { status: 401 });
+    const pluginId = request.nextUrl.searchParams.get('pluginId');
+    const bundleHash = request.nextUrl.searchParams.get('bundleHash');
+    if (!isApprovalPluginId(pluginId) || !isApprovalBundleHash(bundleHash)) {
+      return NextResponse.json({ error: 'invalid pluginId or bundleHash' }, { status: 400 });
+    }
+    const withdrawn = await withdrawApproval(pluginId, bundleHash, username);
+    return NextResponse.json({ withdrawn }, { headers: { 'Cache-Control': 'no-store' } });
+  } catch (err) {
+    const unavailable = storedDataUnavailableResponse(err);
+    if (unavailable) return unavailable;
+    return internalServerError('plugin-approval-status DELETE', err);
+  }
+});

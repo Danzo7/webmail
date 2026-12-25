@@ -1,7 +1,7 @@
 import React from 'react';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { InstalledPlugin } from '@/lib/plugin-types';
+import { fakePlugin, offerPlugin } from './fake-plugin-offer';
 
 // The app-page slot: a plugin's page at /apps/<pluginId>/<pageId>, inside the
 // app's own frame.
@@ -37,21 +37,8 @@ const { dispatchApiCall } = await import('@/lib/plugin-sandbox/host-api');
 const { clearSidePanel } = await import('@/lib/plugin-sandbox/side-panels');
 const { PluginSidePanel } = await import('../plugin-side-panels');
 
-function activate(id: string, slots: string[], fill = false) {
-  const permissions = ['ui:app-page', 'ui:sidebar-widget'];
-  const plugin: InstalledPlugin = {
-    id, name: 'Kanban', version: '1.0.0', author: '', description: '', type: 'ui-extension',
-    permissions, grantedPermissions: permissions, entrypoint: 'index.js',
-    enabled: true, status: 'running', settings: {},
-  };
-  registry.register({
-    plugin, code: '', tier: 'untrusted',
-    background: { evaluateShouldShow: vi.fn(async () => true) } as never,
-    slotOffers: slots.map((name) => ({ name: name as never, order: 100, hasShouldShow: false, fill })),
-    hookDisposables: [],
-  });
-  return plugin;
-}
+const activate = (id: string, slots: string[], fill = false) =>
+  offerPlugin(fakePlugin(id, 'Kanban', ['ui:app-page', 'ui:sidebar-widget']), slots, { fill: fill ? slots : [] });
 
 beforeEach(() => {
   createSlotInstance.mockClear();
@@ -81,7 +68,7 @@ describe('plugin pages', () => {
     const opts = createSlotInstance.mock.calls[0][0] as { slot: string; extraProps: Record<string, unknown>; plugin: { id: string } };
     expect(opts.slot).toBe('app-page');
     expect(opts.plugin.id).toBe('kanban');
-    expect(opts.extraProps).toEqual({ pageId: 'board', path: 'cards/42' });
+    expect(opts.extraProps).toEqual({ pageId: 'board', path: 'cards/42', deviceType: 'desktop', hostShowsTitle: false });
     expect(createSlotInstance.mock.calls[0][0]).toMatchObject({ fill: false });
   });
 
@@ -99,13 +86,29 @@ describe('plugin pages', () => {
     expect(page?.querySelector('[data-plugin-iframe-fill]')).toHaveStyle({ flex: '1 1 0%', minHeight: 0 });
   });
 
+  it('keeps a row above the page for the window controls, named after it, outside Mountain View (#55 in plugins)', () => {
+    activate('kanban', ['app-page']);
+    act(() => pages.setPluginPages('kanban', 'Kanban', [{ id: 'board', title: 'Board' }]));
+    const { container, unmount } = render(<PluginPageApp linkSegments={['kanban', 'board']} />);
+
+    const row = container.querySelector('[data-window-only]');
+    expect(row).toHaveTextContent('Board');
+    // Above the plugin's frame, not inside it.
+    expect(row?.compareDocumentPosition(container.querySelector('[data-plugin-page="kanban/board"]')!)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    unmount();
+
+    mountainView = true;
+    const mv = render(<PluginPageApp linkSegments={['kanban', 'board']} />);
+    expect(mv.container.querySelector('[data-window-only]')).toBeNull();
+  });
+
   it('passes an empty path for the page itself', async () => {
     activate('kanban', ['app-page']);
     act(() => pages.setPluginPages('kanban', 'Kanban', [{ id: 'board', title: 'Board' }]));
     render(<PluginPageApp linkSegments={['kanban', 'board']} />);
 
     await waitFor(() => expect(createSlotInstance).toHaveBeenCalled());
-    expect((createSlotInstance.mock.calls[0][0] as { extraProps: unknown }).extraProps).toEqual({ pageId: 'board', path: '' });
+    expect((createSlotInstance.mock.calls[0][0] as { extraProps: unknown }).extraProps).toEqual({ pageId: 'board', path: '', deviceType: 'desktop', hostShowsTitle: false });
   });
 
   it('says the page is not available, with a way back to Mail, once the plugin is gone', () => {
@@ -152,7 +155,8 @@ describe('plugin side panels on a plugin page', () => {
     await act(async () => { answer = await dispatchApiCall(plugin, 'ui.setPanel', ['side-panel', 'toggle']); });
     expect(answer).toBe(true);
     const panel = screen.getByRole('complementary', { name: 'Upcoming for me' });
-    expect(panel).toHaveClass('w-[300px]', 'shrink-0');
+    expect(panel).toHaveClass('shrink-0');
+    expect(panel.style.width).toBe('300px');
     // Beside the page's column, in the same row: the page gives up the width.
     const page = container.querySelector('[data-plugin-page="kanban/board"]')!;
     const row = panel.parentElement!;

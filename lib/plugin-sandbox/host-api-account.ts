@@ -2,20 +2,28 @@
 // accounts they reach (permission account:read): their own account and
 // address, which accounts are team (group) mailboxes, and people from the
 // server's directory. And a small piece of shared data a plugin may keep in a
-// mail account (api.accountData, Stalwart 1.0 metadata).
+// mail account (api.accountData, Stalwart 1.0 metadata). Also the user's
+// sign-ins (account:read) and sender identities, signing out, and returning
+// from an impersonated session.
 //
 // Stalwart uses the account id as the principal id, so the user's own
 // account id names them in the directory and in keywords other members see.
 
 import type { IJMAPClient } from '../jmap/client-interface';
 import type { InstalledPlugin } from '../plugin-types';
+import type { ApiMethods } from './api-method';
+import { useAuthStore } from '@/stores/auth-store';
 import { useAccountStore } from '@/stores/account-store';
 import { useIdentityStore } from '@/stores/identity-store';
-import { resolveEmailBlobContext } from '@/stores/email-store';
+import { returnToOwnAccount } from '@/lib/impersonation/return-client';
+import { isPopoutWindow } from '@/lib/popout/window-role';
+import { resolveEmailBlobContext } from '@/stores/email/routing';
 import { directoryScopeFor, inDirectoryScope, principalAddress } from '@/lib/directory-scope';
 import { isValidMetadataKey, MetadataTooLargeError, metadataValueBytes } from '../jmap/bulwark-metadata';
 import { confirmGroups, mailAccountKind, type MailAccountKind } from './account-kind';
 import { readObject, readString, sessionClient, withinRate } from './host-api-input';
+import { frontMailView } from '@/stores/email/front-view';
+import { mapFor } from '@/lib/map-for';
 
 export interface PluginSelfView {
   /** The user's own JMAP account id, which Stalwart also uses as their principal id. */
@@ -75,7 +83,7 @@ export async function doUserGetMailAccounts(): Promise<PluginMailAccountView[]> 
   const client = sessionClient('user.getMailAccounts');
   await confirmGroups(client);
   const own = client.getAccountId();
-  const open = resolveEmailBlobContext({}, client);
+  const open = resolveEmailBlobContext(frontMailView().getState, {}, client);
   const openId = open.client === client ? open.accountId || own : null;
   return mailAccountIds(client).map((accountId) => {
     const info = client.getAccountInfo?.(accountId);
@@ -122,34 +130,29 @@ const directoryLoads = new WeakMap<object, Map<string, Promise<DirectoryCache>>>
 async function loadDirectory(client: IJMAPClient, accountId: string): Promise<DirectoryCache> {
   const cached = directories.get(client)?.get(accountId);
   if (cached && Date.now() - cached.at < DIRECTORY_TTL_MS) return cached;
-  let loads = directoryLoads.get(client);
-  if (!loads) {
-    loads = new Map();
-    directoryLoads.set(client, loads);
-  }
+  const loads = mapFor(directoryLoads, client);
   const running = loads.get(accountId);
   if (running) return running;
-  const inFlight = loads;
   const load = (async () => {
     let complete = false;
     let principals: Array<{ id: string; type?: string; name?: string; description?: string | null; email?: string | null }> = [];
     if (client.supportsPrincipals()) {
-      if (typeof client.listPrincipals === 'function') {
-        const listing = await client.listPrincipals(accountId);
-        complete = listing.status === 'ok';
-        principals = listing.principals;
-      } else {
-        principals = await client.getPrincipals(accountId);
-        complete = true;
-      }
+      const listing = await client.listPrincipals(accountId);
+      complete = listing.status === 'ok';
+      principals = listing.principals;
     }
     // The admin policy's directory rules apply here as in the app's own lists
     // (loadScopedPrincipalDirectory): a list they can't be applied to comes
     // back empty and incomplete, and isn't kept for the next lookup.
+    // One narrowed without all of the account's domains isn't kept either.
     let scoped = true;
     try {
       const scope = await directoryScopeFor(client, principals);
       if (scope) principals = principals.filter((p) => inDirectoryScope(principalAddress(p), scope));
+      if (scope?.incomplete) {
+        complete = false;
+        scoped = false;
+      }
     } catch {
       principals = [];
       complete = false;
@@ -166,15 +169,10 @@ async function loadDirectory(client: IJMAPClient, accountId: string): Promise<Di
       })),
     };
     if (!scoped) return entry;
-    let byAccount = directories.get(client);
-    if (!byAccount) {
-      byAccount = new Map();
-      directories.set(client, byAccount);
-    }
-    byAccount.set(accountId, entry);
+    mapFor(directories, client).set(accountId, entry);
     return entry;
-  })().finally(() => { inFlight.delete(accountId); });
-  inFlight.set(accountId, load);
+  })().finally(() => { loads.delete(accountId); });
+  loads.set(accountId, load);
   return load;
 }
 
@@ -265,7 +263,77 @@ export async function doAccountDataSet(plugin: InstalledPlugin, accountArg: unkn
   try {
     await client.setBulwarkMetadata(accountId, key, value);
   } catch (error) {
-    if (error instanceof MetadataTooLargeError) throw new Error(`${method}: the server has no room for the value (${error.message})`);
-    throw new Error(`${method}: ${error instanceof Error ? error.message : 'could not save'}`);
+    if (error instanceof MetadataTooLargeError) throw new Error(`${method}: the server has no room for the value (${error.message})`, { cause: error });
+    throw new Error(`${method}: ${error instanceof Error ? error.message : 'could not save'}`, { cause: error });
   }
 }
+
+// ─── Sign-ins and identities ──────────────────────────────────
+
+interface AccountResponse {
+  id: string;
+  label: string;
+  serverUrl: string;
+  username: string;
+  displayName: string;
+  email: string;
+  avatarColor: string;
+  isConnected: boolean;
+  isDefault: boolean;
+  isActive: boolean;
+}
+function doUserGetAccounts(): AccountResponse[] {
+  const state = useAccountStore.getState();
+  const activeAccountId = state.activeAccountId;
+
+  // we remove sensitive fields from the account entries before returning to the plugin
+  // we add a new field isActive to indicate which account is currently active
+  const accounts = state.accounts.map((account) => ({
+    id: account.id,
+    label: account.label,
+    serverUrl: account.serverUrl,
+    username: account.username,
+    displayName: account.displayName,
+    email: account.email,
+    avatarColor: account.avatarColor,
+    isConnected: account.isConnected,
+    isDefault: account.isDefault,
+    isActive: account.id === activeAccountId,
+  }));
+
+  return accounts;
+}
+
+/**
+ * "Return to my account" for a plugin's impersonation banner (#1538): the
+ * same POST /api/auth/impersonate/return as the core strip, falling back to
+ * signing out when the server has nothing to return to. The plugin learns
+ * nothing from it; the session it returns to stays on the server. Refused
+ * outside an impersonated session, so the permission is no way to sign the
+ * user out, and in a pop-out, which doesn't own the account list.
+ */
+async function doUserReturnToOwnAccount(): Promise<void> {
+  if (isPopoutWindow()) throw new Error('user.returnToOwnAccount: not available in a pop-out window');
+  const accounts = useAccountStore.getState();
+  if (!accounts.getActiveAccount()?.impersonated) {
+    throw new Error('user.returnToOwnAccount: the session is not an impersonation');
+  }
+  await returnToOwnAccount();
+}
+
+export const ACCOUNT_METHODS: ApiMethods = {
+  'user.getAccounts': { permission: 'account:read', run: () => doUserGetAccounts() },
+  // The user's own account (principal id) and address, and which mail
+  // accounts are team (group) mailboxes.
+  'user.getSelf': { permission: 'account:read', run: () => doUserGetSelf() },
+  'user.getMailAccounts': { permission: 'account:read', run: () => doUserGetMailAccounts() },
+  // People from the server's directory: names and addresses of others.
+  'user.findPeople': { permission: 'directory:read', run: (plugin, args) => doUserFindPeople(plugin, args[0]) },
+  // A plugin's own value in a mail account's shared Inbox metadata.
+  'accountData.get': { permission: 'email:read', run: (plugin, args) => doAccountDataGet(plugin, args[0]) },
+  'accountData.set': { permission: 'email:write', run: (plugin, args) => doAccountDataSet(plugin, args[0], args[1]) },
+  'user.getIdentities': { permission: 'identity:read', run: () => useIdentityStore.getState().identities },
+  'user.logout': { permission: 'auth:emit', run: () => useAuthStore.getState().logout() },
+  // Only in an impersonated session; see doUserReturnToOwnAccount.
+  'user.returnToOwnAccount': { permission: 'auth:impersonation-return', run: () => doUserReturnToOwnAccount() },
+};

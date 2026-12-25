@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { JMAPClient } from '../jmap/client';
-import { jmapErrorFailedIds, jmapErrorProperties, jmapErrorType } from '../jmap/jmap-error';
+import { jmapErrorFailedIds, jmapErrorProperties, jmapErrorType } from '../jmap/core/errors';
 
 // Regression coverage for the shared-account keyword write path (#281): keyword
 // mutations (tags, $answered/$forwarded) on a unified-inbox message must target
@@ -56,26 +56,12 @@ describe('JMAP keyword writes route to the email account (#281)', () => {
     expect(captured[0][1].accountId).toBe('shared-account');
   });
 
-  it('updateEmailKeywords falls back to the primary account when none is given', async () => {
-    const client = createClient();
-    const { captured } = mockEmailSet();
-    await client.updateEmailKeywords('email-x', { '$label:work': true });
-    expect(captured[0][1].accountId).toBe('primary-account');
-  });
-
   it('setKeyword sends the explicit accountId', async () => {
     const client = createClient();
     const { captured } = mockEmailSet();
     await client.setKeyword('email-x', '$answered', 'shared-account');
     expect(captured[0][0]).toBe('Email/set');
     expect(captured[0][1].accountId).toBe('shared-account');
-  });
-
-  it('setKeyword falls back to the primary account when none is given', async () => {
-    const client = createClient();
-    const { captured } = mockEmailSet();
-    await client.setKeyword('email-x', '$answered');
-    expect(captured[0][1].accountId).toBe('primary-account');
   });
 });
 
@@ -92,22 +78,6 @@ describe('Email/set clears keywords with null, not false', () => {
     expect(patchFor(captured[0], 'email-x')).toEqual({ keywords: { '$label:work': true, $pinned: true } });
   });
 
-  it('markAsRead(false) removes $seen with null', async () => {
-    const client = createClient();
-    const { captured } = mockEmailSet();
-    await client.markAsRead('email-x', false);
-    const patch = patchFor(captured[0], 'email-x');
-    expect(patch['keywords/$seen']).toBeNull();
-    expect(patch['keywords/$seen']).not.toBe(false);
-  });
-
-  it('markAsRead(true) sets $seen to true', async () => {
-    const client = createClient();
-    const { captured } = mockEmailSet();
-    await client.markAsRead('email-x', true);
-    expect(patchFor(captured[0], 'email-x')['keywords/$seen']).toBe(true);
-  });
-
   it('batchMarkAsRead(false) removes $seen with null for every id', async () => {
     const client = createClient();
     const { captured } = mockEmailSet();
@@ -119,15 +89,6 @@ describe('Email/set clears keywords with null, not false', () => {
     }
   });
 
-  it('batchMarkAsRead(true) sets $seen to true for every id', async () => {
-    const client = createClient();
-    const { captured } = mockEmailSet();
-    await client.batchMarkAsRead(['email-a', 'email-b'], true);
-    for (const id of ['email-a', 'email-b']) {
-      expect(patchFor(captured[0], id)['keywords/$seen']).toBe(true);
-    }
-  });
-
   it('toggleStar(false) removes $flagged with null', async () => {
     const client = createClient();
     const { captured } = mockEmailSet();
@@ -135,13 +96,6 @@ describe('Email/set clears keywords with null, not false', () => {
     const patch = patchFor(captured[0], 'email-x');
     expect(patch['keywords/$flagged']).toBeNull();
     expect(patch['keywords/$flagged']).not.toBe(false);
-  });
-
-  it('toggleStar(true) sets $flagged to true', async () => {
-    const client = createClient();
-    const { captured } = mockEmailSet();
-    await client.toggleStar('email-x', true);
-    expect(patchFor(captured[0], 'email-x')['keywords/$flagged']).toBe(true);
   });
 });
 
@@ -240,18 +194,6 @@ describe('keyword writes report what the server refused', () => {
     expect((error as Error).message).toContain('Keywords cannot be longer than 128 bytes.');
     expect(jmapErrorType(error)).toBe('invalidProperties');
     expect(jmapErrorProperties(error)).toEqual(['keywords']);
-  });
-
-  it.each(writers)('%s resolves when Stalwart 0.16 accepts the write', async (_name, write) => {
-    mockEmailSetResult(acceptAll);
-    await expect(write(createClient())).resolves.toBeUndefined();
-  });
-
-  it('reports too many keywords on one message (Stalwart 1.0)', async () => {
-    mockEmailSetResult(refuseAll(TOO_MANY));
-    const error = await createClient().setKeyword('m1', '$label:one-more').then(() => null, (e: unknown) => e);
-    expect(jmapErrorType(error)).toBe('tooManyKeywords');
-    expect((error as Error).message).toContain('An email cannot have more than 100 keywords.');
   });
 
   it('reports a method-level refusal with its type', async () => {

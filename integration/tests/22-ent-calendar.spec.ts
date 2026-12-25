@@ -1,9 +1,9 @@
-import { test, expect, type Browser, type Page } from '@playwright/test';
+import { test, expect, type Browser, type Locator, type Page } from '@playwright/test';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { networkInterfaces } from 'node:os';
 import {
-  ENT, ENT_SERVER, adminContext, getPolicy, jmapAs, putPolicy, rawMessage, requireEntEnv, shot, userPage, withPolicy,
+  ENT, adminContext, getPolicy, jmapAs, putPolicy, rawMessage, requireEntEnv, shot, userPage, withPolicy,
 } from './helpers/ent';
 import { calendarItem, expandSharedFolders, folderRow, openCalendar } from './helpers/app';
 
@@ -128,6 +128,19 @@ async function carolMail(marker: string) {
     ['Email/get', { accountId: carol.accountId, '#ids': { resultOf: 'q', name: 'Email/query', path: '/ids' }, properties: ['subject', 'from', 'blobId'] }, 'g'],
   ], [CORE, MAIL]);
   return got.list as Array<{ id: string; subject: string; blobId: string; from: Array<{ email: string }> }>;
+}
+
+/** The answer to the invitation `title` as carol gets it: the raw message, unfolded. */
+async function replyToCarol(title: string): Promise<string> {
+  let raw = '';
+  await expect.poll(async () => {
+    for (const m of await carolMail(title)) {
+      const text = (await rawMessage(ENT.carol, m.blobId)).replace(/\r?\n[ \t]/g, '');
+      if (/METHOD:REPLY/.test(text)) { raw = text; return true; }
+    }
+    return false;
+  }, { timeout: 60_000 }).toBe(true);
+  return raw;
 }
 
 async function destroyMail(email: string, marker: string) {
@@ -302,24 +315,13 @@ test('a delegate answers for the calendar\'s owner: the organiser gets a REPLY w
     await bar.getByRole('button', { name: 'Accept' }).click();
 
     // Carol's inbox: the REPLY from alice with bob in SENT-BY.
-    let raw = '';
-    await expect.poll(async () => {
-      for (const m of await carolMail(title)) {
-        const text = (await rawMessage(ENT.carol, m.blobId)).replace(/\r?\n[ \t]/g, '');
-        if (/METHOD:REPLY/.test(text)) { raw = text; return true; }
-      }
-      return false;
-    }, { timeout: 60_000 }).toBe(true);
+    const raw = await replyToCarol(title);
     const attendee = raw.split(/\r?\n/).find((l) => l.startsWith('ATTENDEE') && /ent-alice@example\.org/i.test(l)) ?? '';
     expect(attendee).toMatch(/PARTSTAT=ACCEPTED/);
     expect(attendee).toMatch(/SENT-BY="mailto:ent-bob@example\.org"/i);
     expect(raw).toMatch(/^From:.*ent-alice@example\.org/im);
     // Her copy changes alice.
-    await expect.poll(async () => {
-      const event = await getEvent(invite.carol, invite.id);
-      const p = Object.values(event.participants as Record<string, { email: string; participationStatus: string }>).find((x) => x.email === ENT.alice);
-      return p?.participationStatus;
-    }, { timeout: 30_000 }).toBe('accepted');
+    await expect.poll(() => statusIn(invite.carol, invite.id, ENT.alice), { timeout: 30_000 }).toBe('accepted');
     // Alice's own view says who answered.
     const ownerView = await getEvent(alice, aliceCopy);
     const aliceP = Object.values(ownerView.participants as Record<string, { email: string; sentBy?: string }>).find((x) => x.email === ENT.alice);
@@ -334,7 +336,7 @@ test('a delegate answers for the calendar\'s owner: the organiser gets a REPLY w
   }
 });
 
-test('with the delegate invited too: both answers on 1.0, the owner\'s refused on 0.16', async ({ browser }) => {
+test('with the delegate invited too: both answers', async ({ browser }) => {
   test.setTimeout(240_000);
   const alice = await jmapAs(ENT.alice);
   const bob = await jmapAs(ENT.bob);
@@ -347,24 +349,17 @@ test('with the delegate invited too: both answers on 1.0, the owner\'s refused o
   try {
     // The copy in alice's calendar; bob's own is listed too.
     await openEventInAgenda(page, title, ENT.alice);
-    if (ENT_SERVER === '0.16') {
-      await expect(page.getByTestId('answer-note-also_invited')).toBeVisible({ timeout: 30_000 });
-      await expect(page.getByTestId('answer-for-owner')).toHaveCount(0);
-    } else {
-      await expect(page.getByTestId('answer-for-owner')).toBeVisible({ timeout: 30_000 });
-      await expect(page.getByTestId('answer-self')).toBeVisible();
-    }
+    await expect(page.getByTestId('answer-for-owner')).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByTestId('answer-self')).toBeVisible();
     await shot(page, 'b-answer-both-invited');
-    if (ENT_SERVER !== '0.16') {
-      // Both answers: alice accepts through bob, bob declines for himself.
-      await page.getByTestId('answer-for-owner').getByRole('button', { name: 'Accept' }).click();
-      await expect.poll(async () => statusIn(invite.carol, invite.id, ENT.alice), { timeout: 60_000 }).toBe('accepted');
-      await openEventInAgenda(page, title, ENT.alice);
-      await page.getByTestId('answer-self').getByRole('button', { name: 'Decline' }).click();
-      // Carol's copy changed the right attendee each time.
-      await expect.poll(async () => statusIn(invite.carol, invite.id, ENT.bob), { timeout: 60_000 }).toBe('declined');
-      expect(await statusIn(invite.carol, invite.id, ENT.alice)).toBe('accepted');
-    }
+    // Both answers: alice accepts through bob, bob declines for himself.
+    await page.getByTestId('answer-for-owner').getByRole('button', { name: 'Accept' }).click();
+    await expect.poll(async () => statusIn(invite.carol, invite.id, ENT.alice), { timeout: 60_000 }).toBe('accepted');
+    await openEventInAgenda(page, title, ENT.alice);
+    await page.getByTestId('answer-self').getByRole('button', { name: 'Decline' }).click();
+    // Carol's copy changed the right attendee each time.
+    await expect.poll(async () => statusIn(invite.carol, invite.id, ENT.bob), { timeout: 60_000 }).toBe('declined');
+    expect(await statusIn(invite.carol, invite.id, ENT.alice)).toBe('accepted');
   } finally {
     await closePage(page);
     await share(alice, bob.accountId, null).catch(() => {});
@@ -388,14 +383,7 @@ test('a member answers for a group mailbox as the group, without SENT-BY', async
     const bar = page.getByTestId('answer-for-owner');
     await expect(bar).toBeVisible({ timeout: 30_000 });
     await bar.getByRole('button', { name: 'Accept' }).click();
-    let raw = '';
-    await expect.poll(async () => {
-      for (const m of await carolMail(title)) {
-        const text = (await rawMessage(ENT.carol, m.blobId)).replace(/\r?\n[ \t]/g, '');
-        if (/METHOD:REPLY/.test(text)) { raw = text; return true; }
-      }
-      return false;
-    }, { timeout: 60_000 }).toBe(true);
+    const raw = await replyToCarol(title);
     const attendee = raw.split(/\r?\n/).find((l) => l.startsWith('ATTENDEE') && /ent-team@example\.org/i.test(l)) ?? '';
     expect(attendee).toMatch(/PARTSTAT=ACCEPTED/);
     expect(attendee).not.toMatch(/SENT-BY/i);
@@ -423,14 +411,7 @@ test('an invitation in the team mailbox is answered from the banner as the team,
     await expect(row).toBeVisible({ timeout: 60_000 });
     await row.click();
     await page.getByRole('button', { name: 'Accept', exact: true }).first().click();
-    let raw = '';
-    await expect.poll(async () => {
-      for (const m of await carolMail(title)) {
-        const text = (await rawMessage(ENT.carol, m.blobId)).replace(/\r?\n[ \t]/g, '');
-        if (/METHOD:REPLY/.test(text)) { raw = text; return true; }
-      }
-      return false;
-    }, { timeout: 60_000 }).toBe(true);
+    const raw = await replyToCarol(title);
     const attendee = raw.split(/\r?\n/).find((l) => l.startsWith('ATTENDEE') && /ent-team@example\.org/i.test(l)) ?? '';
     expect(attendee).toMatch(/PARTSTAT=ACCEPTED/);
     expect(attendee).not.toMatch(/SENT-BY/i);
@@ -479,13 +460,14 @@ async function oooEvent(alice: J) {
   return id ? getEvent(alice, id) : null;
 }
 
+const resetReply = (j: J) => call(j, [['VacationResponse/set', { accountId: j.accountId, update: { singleton: { isEnabled: false, fromDate: null, toDate: null } } }, '0']], [CORE, VAC]);
+
 const datetimeLocal = (d: Date) => local(d).slice(0, 16);
 
 test('the out-of-office busy event appears, moves with the dates and goes away when switched off', async ({ browser }) => {
   test.setTimeout(240_000);
   const alice = await jmapAs(ENT.alice);
-  const resetReply = () => call(alice, [['VacationResponse/set', { accountId: alice.accountId, update: { singleton: { isEnabled: false, fromDate: null, toDate: null } } }, '0']], [CORE, VAC]);
-  await resetReply();
+  await resetReply(alice);
   const leftover = await findByUid(alice, `bulwark-ooo-${alice.accountId}`);
   await destroyEvents(alice, [leftover]);
   const from = new Date(); from.setDate(from.getDate() + 10); from.setHours(9, 0, 0, 0);
@@ -497,18 +479,13 @@ test('the out-of-office busy event appears, moves with the dates and goes away w
     // The date fields are text with a placeholder until they're clicked.
     const fromField = page.getByPlaceholder('Right away');
     const toField = page.getByPlaceholder('Until you turn it off');
-    const dates = {
-      nth: (i: number) => ({
-        fill: async (value: string) => {
-          const field = i === 0 ? fromField : toField;
-          await field.click();
-          await field.fill(value);
-          await field.press('Tab');
-        },
-      }),
+    const fill = async (field: Locator, value: string) => {
+      await field.click();
+      await field.fill(value);
+      await field.press('Tab');
     };
-    await dates.nth(0).fill(datetimeLocal(from));
-    await dates.nth(1).fill(datetimeLocal(to));
+    await fill(fromField, datetimeLocal(from));
+    await fill(toField, datetimeLocal(to));
     const block = page.getByTestId('vacation-block-calendar');
     await expect(block).toBeChecked();
     await page.locator('[data-settings-section="reply"]').getByRole('switch').first().click();
@@ -520,7 +497,7 @@ test('the out-of-office busy event appears, moves with the dates and goes away w
     await shot(page, 'b-ooo-settings');
 
     // New end date: the event moves along.
-    await dates.nth(1).fill(datetimeLocal(later));
+    await fill(toField, datetimeLocal(later));
     await expect.poll(async () => (await oooEvent(alice))?.duration ?? null, { timeout: 45_000 }).toBe('P4DT8H');
 
     // Reply off before it started: the event goes away.
@@ -528,7 +505,7 @@ test('the out-of-office busy event appears, moves with the dates and goes away w
     await expect.poll(async () => await oooEvent(alice), { timeout: 45_000 }).toBeNull();
   } finally {
     await closePage(page);
-    await resetReply().catch(() => {});
+    await resetReply(alice).catch(() => {});
     const left = await findByUid(alice, `bulwark-ooo-${alice.accountId}`).catch(() => null);
     await destroyEvents(alice, [left]);
   }
@@ -555,7 +532,7 @@ test('the out-of-office checkbox fits a phone', async ({ browser }) => {
     await shot(page, 'b-ooo-phone');
   } finally {
     await closePage(page);
-    await call(alice, [['VacationResponse/set', { accountId: alice.accountId, update: { singleton: { isEnabled: false, fromDate: null, toDate: null } } }, '0']], [CORE, VAC]).catch(() => {});
+    await resetReply(alice).catch(() => {});
   }
 });
 
@@ -565,7 +542,6 @@ test('an organisation lock that never blocks the calendar shows locked and creat
   const admin = await adminContext(browser);
   const from = new Date(); from.setDate(from.getDate() + 15); from.setHours(9, 0, 0, 0);
   const to = new Date(from); to.setDate(to.getDate() + 2);
-  const resetReply = () => call(alice, [['VacationResponse/set', { accountId: alice.accountId, update: { singleton: { isEnabled: false, fromDate: null, toDate: null } } }, '0']], [CORE, VAC]);
   await destroyEvents(alice, [await findByUid(alice, `bulwark-ooo-${alice.accountId}`)]);
   await call(alice, [['VacationResponse/set', { accountId: alice.accountId, update: { singleton: {
     isEnabled: false, fromDate: from.toISOString().replace(/\.\d+Z$/, 'Z'), toDate: to.toISOString().replace(/\.\d+Z$/, 'Z'),
@@ -591,7 +567,7 @@ test('an organisation lock that never blocks the calendar shows locked and creat
     });
   } finally {
     await admin.close();
-    await resetReply().catch(() => {});
+    await resetReply(alice).catch(() => {});
     await destroyEvents(alice, [await findByUid(alice, `bulwark-ooo-${alice.accountId}`).catch(() => null)]);
   }
 });
@@ -617,7 +593,7 @@ function icsServer(title: string): Promise<{ server: Server; url: string; hits: 
   // An intranet address of this PC: the server reaches admin feeds on the
   // intranet, never on loopback.
   const lan = Object.values(networkInterfaces()).flat()
-    .find((i) => i && i.family === 'IPv4' && !i.internal && /^(10.|192.168.|172.(1[6-9]|2d|3[01]).)/.test(i.address))?.address;
+    .find((i) => i && i.family === 'IPv4' && !i.internal && /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(i.address))?.address;
   if (!lan) throw new Error('no intranet IPv4 address on this PC for the feed server');
   return new Promise((resolve) => server.listen(0, lan, () => {
     const { port } = server.address() as AddressInfo;

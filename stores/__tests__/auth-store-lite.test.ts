@@ -23,6 +23,7 @@ import {
   saveLiteRefreshToken,
 } from '@/lib/auth/lite-tokens';
 import { readLiteOAuthFlow, saveLiteOAuthFlow } from '@/lib/auth/lite-oauth';
+import { stalwartAuthenticated } from '@/lib/__tests__/helpers/stalwart-login';
 
 type FetchInput = Parameters<typeof fetch>[0];
 type FetchInit = Parameters<typeof fetch>[1];
@@ -51,6 +52,8 @@ function stalwartFetch(options: {
   tokenAnswer?: () => Response;
   /** Advertise an RFC 7009 revocation endpoint in the metadata document. */
   revocation?: boolean;
+  /** Stalwart's own metadata document with these scopes (a Stalwart older than 1.0.3 lacks `full`). */
+  scopes?: string[];
 } = {}) {
   const calls: string[] = [];
   const revoked: string[] = [];
@@ -63,6 +66,7 @@ function stalwartFetch(options: {
     // a sign-out in one test's cleanup may still be looking when the next
     // test starts.
     if (url.startsWith(`${SERVER}/.well-known/`)) {
+      if (options.scopes) return jsonResponse({ issuer: SERVER, token_endpoint: `${SERVER}/auth/token`, scopes_supported: options.scopes });
       return options.revocation
         ? jsonResponse({ issuer: SERVER, revocation_endpoint: `${SERVER}/auth/revoke` })
         : new Response('not found', { status: 404 });
@@ -74,7 +78,7 @@ function stalwartFetch(options: {
     }
     if (url === `${SERVER}/api/auth`) {
       if (options.loginStatus) return new Response('nope', { status: options.loginStatus });
-      return jsonResponse(options.loginAnswer ?? { type: 'authenticated', client_code: 'CODE' });
+      return jsonResponse(options.loginAnswer ?? stalwartAuthenticated(init?.body, 'CODE'));
     }
     if (url === `${SERVER}/auth/token`) {
       const params = new URLSearchParams(String(init?.body));
@@ -174,7 +178,7 @@ describe('auth-store in the static Lite build', () => {
     expect(dump).not.toContain('"pw"');
     expect(dump).not.toContain('RT-1');
     expect(dump).not.toContain('AT-1');
-    expect(readLiteBasicSession(0)).toBeNull();
+    expect(await readLiteBasicSession(0)).toBeNull();
   });
 
   it('a TOTP login without "remember me" keeps the refresh token with the tab only', async () => {
@@ -206,7 +210,7 @@ describe('auth-store in the static Lite build', () => {
     expect(sessionStorage.getItem('bulwark-lite:refresh:0')).not.toContain('RT-1');
     expect(readLiteRefreshToken(0)?.refreshToken).toBe('RT-1');
     expect(localStorage.getItem('bulwark-lite:refresh:0')).toBeNull();
-    expect(readLiteBasicSession(0)).toBeNull();
+    expect(await readLiteBasicSession(0)).toBeNull();
   });
 
   it('signs in with an address on an IDN domain as typed, using its ASCII form (#1100)', async () => {
@@ -241,13 +245,13 @@ describe('auth-store in the static Lite build', () => {
     expect(ok).toBe(true);
     expect(calls).toEqual([`POST ${SERVER}/api/auth`]);
     expect(useAuthStore.getState().authMode).toBe('basic');
-    expect(readLiteBasicSession(0)).toEqual({ serverUrl: SERVER, username: 'alice', password: 'pw' });
+    expect(await readLiteBasicSession(0)).toEqual({ serverUrl: SERVER, username: 'alice', password: 'pw' });
     expect(localStorage.getItem('bulwark-lite:basic:0')).toBeNull();
     expect(liteStorageKeys().filter((k) => k.startsWith('bulwark-lite:refresh:'))).toEqual([]);
   });
 
   it('a Basic account without "remember me" is restored from the tab session instead of being evicted', async () => {
-    saveLiteBasicSession(0, { serverUrl: SERVER, username: 'alice', password: 'pw' });
+    await saveLiteBasicSession(0, { serverUrl: SERVER, username: 'alice', password: 'pw' });
     const id = registerAccount('basic');
     useAccountStore.getState().updateAccount(id, { rememberMe: false });
     stalwartFetch();
@@ -294,6 +298,15 @@ describe('auth-store in the static Lite build', () => {
     expect(useAuthStore.getState().client?.getAuthHeader()).toBe(`Basic ${btoa('alice:pw')}`);
   });
 
+  it('names a Stalwart older than 1.0.3 at a sign-in with a code', async () => {
+    stalwartFetch({ loginStatus: 400, scopes: ['openid', 'offline_access'] });
+
+    const ok = await useAuthStore.getState().login(SERVER, 'alice', 'pw', '123456', true);
+
+    expect(ok).toBe(false);
+    expect(useAuthStore.getState().error).toBe('server_too_old');
+  });
+
   it('keeps no password in web storage when token login exists but failed', async () => {
     stalwartFetch({ loginStatus: 500 });
 
@@ -301,7 +314,7 @@ describe('auth-store in the static Lite build', () => {
 
     expect(ok).toBe(true);
     expect(useAuthStore.getState().authMode).toBe('basic');
-    expect(readLiteBasicSession(0)).toBeNull();
+    expect(await readLiteBasicSession(0)).toBeNull();
     expect(liteStorageKeys()).toEqual([]);
   });
 
@@ -315,7 +328,7 @@ describe('auth-store in the static Lite build', () => {
     expect(useAuthStore.getState().authMode).toBe('basic');
     expect(connectSpy).toHaveBeenCalledTimes(1);
     expect(readLiteRefreshToken(0)).toBeNull();
-    expect(readLiteBasicSession(0)).toEqual({ serverUrl: SERVER, username: 'alice', password: 'pw' });
+    expect(await readLiteBasicSession(0)).toEqual({ serverUrl: SERVER, username: 'alice', password: 'pw' });
     expect(localStorage.getItem('bulwark-lite:basic:0')).toBeNull();
   });
 
@@ -363,19 +376,7 @@ describe('auth-store in the static Lite build', () => {
     expect(readLiteRefreshToken(0)?.refreshToken).toBe('RT-2');
   });
 
-  it('restores a tab-scoped Basic session from sessionStorage', async () => {
-    saveLiteBasicSession(0, { serverUrl: SERVER, username: 'alice', password: 'pw' });
-    registerAccount('basic');
-    const { calls } = stalwartFetch();
-
-    await useAuthStore.getState().checkAuth();
-
-    expect(calls).toEqual([]);
-    expect(useAuthStore.getState().isAuthenticated).toBe(true);
-    expect(useAuthStore.getState().client?.getAuthHeader()).toBe(`Basic ${btoa('alice:pw')}`);
-  });
-
-  it('evicts an account whose refresh token the server rejected', async () => {
+  it('requires sign-in again for an account whose refresh token the server rejected', async () => {
     saveLiteRefreshToken(0, { serverUrl: SERVER, username: 'alice', refreshToken: 'RT-dead' }, true);
     const id = registerAccount('oauth');
     stalwartFetch({ refreshAnswer: () => jsonResponse({ error: 'invalid_grant' }, 400) });
@@ -383,7 +384,7 @@ describe('auth-store in the static Lite build', () => {
     await useAuthStore.getState().checkAuth();
 
     expect(useAuthStore.getState().isAuthenticated).toBe(false);
-    expect(useAccountStore.getState().getAccountById(id)).toBeUndefined();
+    expect(useAccountStore.getState().getAccountById(id)).toMatchObject({ awaitingSignIn: true, isConnected: false });
     expect(readLiteRefreshToken(0)).toBeNull();
   });
 
@@ -440,7 +441,7 @@ describe('auth-store in the static Lite build', () => {
   it('logoutAll clears every Lite slot', async () => {
     saveLiteRefreshToken(0, { serverUrl: SERVER, username: 'a', refreshToken: 'r0' }, true);
     saveLiteRefreshToken(1, { serverUrl: SERVER, username: 'b', refreshToken: 'r1' }, false);
-    saveLiteBasicSession(2, { serverUrl: SERVER, username: 'c', password: 'p' });
+    await saveLiteBasicSession(2, { serverUrl: SERVER, username: 'c', password: 'p' });
     const { calls } = stalwartFetch();
 
     await useAuthStore.getState().logoutAll();
@@ -570,6 +571,17 @@ describe('auth-store in the static Lite build', () => {
       expect(sessionStorage.getItem('bulwark-lite:refresh:0')).not.toBeNull();
       expect(localStorage.getItem('bulwark-lite:access:0')).toBeNull();
       expect(sessionStorage.getItem('bulwark-lite:access:0')).not.toBeNull();
+    });
+
+    it('records "remember me" as the login page parked it with the flow', async () => {
+      providerFetch();
+      saveLiteOAuthFlow({ tokenEndpoint: PROVIDER_TOKEN, clientId: 'app-client', redirectUri: REDIRECT, persistent: false });
+
+      expect(await useAuthStore.getState().loginWithOAuth(SERVER, 'CODE', 'VERIFIER', REDIRECT)).toBe(true);
+
+      const accountId = useAuthStore.getState().activeAccountId!;
+      expect(useAccountStore.getState().getAccountById(accountId)?.rememberMe).toBe(false);
+      expect(useAuthStore.getState().rememberMe).toBe(false);
     });
 
     it('refuses a callback it did not start', async () => {

@@ -2,6 +2,7 @@
 
 import { create } from "zustand";
 import { uiHooks } from "@/lib/plugin-hooks";
+import { storedWidth } from "@/lib/boot-skeleton/stored-width";
 
 export type ActiveView = "sidebar" | "list" | "viewer";
 
@@ -22,6 +23,17 @@ export const READING_PANE_MIN_HEIGHT = 240;
 // A composer below the list needs room for its fields and some of the body. In
 // rem because those fields grow with the text size.
 export const COMPOSER_PANE_MIN_HEIGHT = '30rem';
+
+const PANE_LIMITS = {
+  folders: [SIDEBAR_MIN, SIDEBAR_MAX],
+  list: [EMAIL_LIST_MIN, EMAIL_LIST_MAX],
+  listHeight: [EMAIL_LIST_HEIGHT_MIN, EMAIL_LIST_HEIGHT_MAX],
+} as const;
+
+export function clampPaneSize(pane: keyof typeof PANE_LIMITS, size: number): number {
+  const [min, max] = PANE_LIMITS[pane];
+  return Math.min(max, Math.max(min, size));
+}
 
 /**
  * The list pane's CSS size: the size the user dragged it to, as long as that
@@ -73,19 +85,35 @@ interface UIState {
   resetEmailListWidth: () => void;
   resetEmailListHeight: () => void;
   persistColumnWidths: () => void;
-  setSidebarCollapsed: (collapsed: boolean) => void;
   /** Folds or unfolds the folder sidebar in the layout drawn now (compact or full). */
   toggleSidebarCollapsed: () => void;
   beginComposing: () => void;
   endComposing: () => void;
 
   // Navigation helpers
-  showEmailList: () => void;
-  showEmailViewer: () => void;
   goBack: () => void;
 }
 
-// Column widths are hydrated from localStorage by the page component on mount
+/**
+ * The pane sizes the user dragged, read when the store is made so the first
+ * render draws the panes at the sizes the page skeleton showed them at
+ * (lib/boot-skeleton/boot-script.ts reads the same key the same way). The
+ * server, and a browser without storage, start from the defaults.
+ */
+function storedColumnWidths(): Pick<UIState, "sidebarWidth" | "emailListWidth" | "emailListHeight"> {
+  let stored: Record<string, unknown> = {};
+  if (typeof window !== "undefined") {
+    try {
+      const parsed = JSON.parse(localStorage.getItem("column-widths") || "null");
+      if (parsed && typeof parsed === "object") stored = parsed;
+    } catch { /* corrupt or blocked: the defaults */ }
+  }
+  return {
+    sidebarWidth: storedWidth(stored.sidebarWidth, SIDEBAR_DEFAULT, SIDEBAR_MIN, SIDEBAR_MAX),
+    emailListWidth: storedWidth(stored.emailListWidth, EMAIL_LIST_DEFAULT, EMAIL_LIST_MIN, EMAIL_LIST_MAX),
+    emailListHeight: storedWidth(stored.emailListHeight, EMAIL_LIST_HEIGHT_DEFAULT, EMAIL_LIST_HEIGHT_MIN, EMAIL_LIST_HEIGHT_MAX),
+  };
+}
 
 export const useUIStore = create<UIState>((set, get) => ({
   // Initial state (SSR-safe defaults)
@@ -94,9 +122,7 @@ export const useUIStore = create<UIState>((set, get) => ({
   isMobile: false,
   isCompact: false,
   isDesktop: true,
-  sidebarWidth: SIDEBAR_DEFAULT,
-  emailListWidth: EMAIL_LIST_DEFAULT,
-  emailListHeight: EMAIL_LIST_HEIGHT_DEFAULT,
+  ...storedColumnWidths(),
   sidebarCollapsed: false,
   compactSidebarExpanded: false,
   composingCount: 0,
@@ -155,7 +181,6 @@ export const useUIStore = create<UIState>((set, get) => ({
     } catch { /* localStorage may be unavailable */ }
   },
 
-  setSidebarCollapsed: (collapsed) => set({ sidebarCollapsed: collapsed }),
   toggleSidebarCollapsed: () => set((state) => (state.isCompact
     ? { compactSidebarExpanded: !state.compactSidebarExpanded }
     : { sidebarCollapsed: !state.sidebarCollapsed })),
@@ -163,20 +188,6 @@ export const useUIStore = create<UIState>((set, get) => ({
   endComposing: () => set((state) => ({ composingCount: Math.max(0, state.composingCount - 1) })),
 
   // Navigation helpers for mobile
-  showEmailList: () => {
-    const { isMobile } = get();
-    if (isMobile) {
-      set({ activeView: "list", sidebarOpen: false });
-    }
-  },
-
-  showEmailViewer: () => {
-    const { isMobile } = get();
-    if (isMobile) {
-      set({ activeView: "viewer" });
-    }
-  },
-
   goBack: () => {
     const { activeView, isMobile } = get();
     if (!isMobile) return;

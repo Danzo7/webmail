@@ -160,7 +160,7 @@ vi.mock('@/lib/plugin-hooks', () => ({
     onRecipientChipsChange: { transform: async (chips: unknown) => chips },
     onDraftChange: { emit: () => {} },
     onBeforeDraftAutoSave: { transform: async (draft: unknown) => draft },
-    onBeforeEmailSend: { size: 1, intercept: async () => true, interceptOutcome: hoisted.interceptOutcome },
+    onBeforeEmailSend: { size: 1, intercept: async () => true, interceptOutcome: hoisted.interceptOutcome, interceptOutcomeTogether: hoisted.interceptOutcome },
     onComposeSend: { takeOver: hoisted.takeOver },
     onTransformOutgoingEmail: { transform: hoisted.transform },
   },
@@ -175,8 +175,10 @@ vi.mock('@/lib/email-sanitization', () => ({
   sanitizeSignatureHtmlForDisplay: (v: string) => v,
   sanitizeEmailHtml: (v: string) => v,
   sanitizePluginBodyHtml: (v: string) => v,
+}));
+vi.mock('@/lib/html-escape', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/html-escape')>()),
   escapeHtml: (v: string) => v,
-  parseHtmlSafely: (html: string) => new DOMParser().parseFromString(html, 'text/html'),
 }));
 
 vi.mock('@/lib/email-threading', () => ({

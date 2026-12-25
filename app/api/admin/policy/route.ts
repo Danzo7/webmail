@@ -3,14 +3,19 @@ import { completePolicy, configManager, isPolicyConflict } from '@/lib/admin/con
 import { cookies } from 'next/headers';
 import { requireAdminAuth, getClientIP, verifyCurrentAdminSession } from '@/lib/admin/session';
 import { auditLog } from '@/lib/admin/audit';
-import { logger } from '@/lib/logger';
 import { ADMIN_SESSION_COOKIE, POLICY_DOMAINS_HEADER, POLICY_SCOPE_HEADER, type SettingsPolicy } from '@/lib/admin/types';
 import { canSeeInstanceDetails, signedInIdentity } from '@/lib/auth/instance-details';
 import { bearerIdentity } from '@/lib/auth/bearer-identity';
 import { isStoreUnavailable, storeUnavailableResponse } from '@/lib/auth/store-unavailable';
 import { scopesVisibleTo } from '@/lib/admin/policy-scopes';
-import { configReadOnlyResponse } from '@/lib/admin/config-read-only-response';
+import { configWriteErrorResponse } from '@/lib/admin/config-read-only-response';
 import { stripFeedUrls } from '@/lib/admin/company-feeds';
+import { SnapshotTooLarge } from '@/lib/admin/policy-history';
+import { validProtectionLists } from '@/lib/org/data-protection';
+import { signInThemeFor } from '@/lib/admin/sign-in-theme';
+import { sanitizeOrganisationPolicy } from '@/lib/admin/organisation-policy';
+import { readJsonBody } from '@/lib/api/json-body';
+import { internalServerError, invalidJsonBody } from '@/lib/api/responses';
 
 /** The policy version as an HTTP entity tag. */
 function policyETag(version: string): string {
@@ -74,19 +79,25 @@ export async function GET(request: NextRequest) {
       // The login page needs the theme policy and gates; the plugin lists,
       // push relays, sidebar app URLs and hidden account names map the
       // deployment and are only used after signing in, when the client fetches
-      // the policy again.
+      // the policy again. The admin's theme for the sign-in page comes along
+      // (#1846): without it, a browser that never signed in shows the stock colours.
+      const signInTheme = await signInThemeFor(policy).catch(() => undefined);
       return NextResponse.json(
         {
           ...policy,
+          signInTheme,
           forceEnabledPlugins: [],
-          approvedPlugins: [],
           pushRelays: [],
           pushRelayUrl: '',
           pushRelayUrlLocked: false,
           defaultSidebarApps: [],
           // Signatures, domain lists and scopes describe the organisation
-          // and only apply once someone is signed in.
-          organisation: undefined,
+          // and only apply once someone is signed in. No install prompt is the
+          // one switch the login page needs too (#1959): the install card
+          // shows there. Only its everyone-level value, and only when on.
+          organisation: sanitizeOrganisationPolicy(policy.organisation).devices.noInstallPrompt
+            ? { devices: { noInstallPrompt: true } }
+            : undefined,
           scopes: [],
           directorySameDomainOnly: false,
           directoryHiddenLocalparts: [],
@@ -98,7 +109,7 @@ export async function GET(request: NextRequest) {
     // shared by several organisations one doesn't see another's settings.
     // Without a session secret the server can't tell who is asking and
     // answers with all of them (documented).
-    const identity = await signedInIdentity();
+    const identity = await signedInIdentity(request);
     if (identity !== null && !identity.admin) return userPolicyResponse(policy, identity.addresses);
     // Without a session secret only the admin dashboard's own session tells
     // the admin apart; everyone else gets the feeds without their addresses,
@@ -116,8 +127,7 @@ export async function GET(request: NextRequest) {
   } catch (error) {
     // A Bearer token can't be checked without the shared store (its budget).
     if (isStoreUnavailable(error)) return storeUnavailableResponse();
-    logger.error('Policy read error', { error: error instanceof Error ? error.message : 'Unknown error' });
-    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
+    return internalServerError('Policy read error', error);
   }
 }
 
@@ -159,13 +169,18 @@ export async function PUT(request: NextRequest) {
     if ('error' in result) return result.error;
 
     const ip = getClientIP(request);
-    const policy = await request.json() as SettingsPolicy;
+    const json = await readJsonBody(request);
+    if (json === undefined) return invalidJsonBody();
+    const policy = json as SettingsPolicy;
 
     if (!policy || typeof policy !== 'object') {
       return NextResponse.json({ error: 'Invalid policy object' }, { status: 400 });
     }
 
     // Basic validation
+    if (!validProtectionLists(policy)) {
+      return NextResponse.json({ error: 'Invalid data protection rules' }, { status: 400 });
+    }
     if (policy.restrictions && typeof policy.restrictions !== 'object') {
       return NextResponse.json({ error: 'restrictions must be an object' }, { status: 400 });
     }
@@ -192,12 +207,16 @@ export async function PUT(request: NextRequest) {
     try {
       version = await configManager.setPolicy(policy, { ifVersion: ifMatchVersion(request) });
     } catch (error) {
+      if (error instanceof SnapshotTooLarge) {
+        return NextResponse.json({ error: 'The current policy exceeds the 8 MiB history limit. Back it up and disable history before saving.' }, { status: 413 });
+      }
       if (isPolicyConflict(error)) {
         return NextResponse.json({ error: error.message }, { status: 409 });
       }
       throw error;
     }
     await auditLog('policy.update', {
+      ...(process.env.ADMIN_POLICY_HISTORY === 'true' && { version }),
       restrictionCount: Object.keys(policy.restrictions || {}).length,
       // Entries the sanitizer dropped never reach users, so log what stuck.
       defaultSidebarAppCount: configManager.getPolicy().defaultSidebarApps?.length ?? 0,
@@ -208,9 +227,8 @@ export async function PUT(request: NextRequest) {
     const saved = completePolicy(policy);
     return NextResponse.json({ ok: true, policy: { ...saved, scopes: saved.scopes ?? [] } }, { headers: { ETag: policyETag(version) } });
   } catch (error) {
-    const readOnly = configReadOnlyResponse(error);
+    const readOnly = configWriteErrorResponse(error);
     if (readOnly) return readOnly;
-    logger.error('Policy update error', { error: error instanceof Error ? error.message : 'Unknown error' });
-    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
+    return internalServerError('Policy update error', error);
   }
 }

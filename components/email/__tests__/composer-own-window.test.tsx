@@ -1,5 +1,5 @@
 import React from 'react';
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { NextIntlClientProvider } from 'next-intl';
 import { EmailComposer, type ComposerDraftData, type ComposerPopOut } from '../email-composer';
@@ -75,11 +75,11 @@ beforeEach(async () => {
     getAllConnectedClients: () => new Map([['login', client]]),
   });
   useIdentityStore.setState({ identities: [{ id: 'me', email: 'me@example.test', name: 'Me', mayDelete: false } as never] });
-  useSettingsStore.setState({ defaultSendDelay: 0 } as never);
   useToastStore.getState().clearToasts();
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   cleanup();
   client.disconnect();
   useAuthStore.setState(original.auth);
@@ -99,6 +99,15 @@ function mount(props: Partial<Props>) {
 
 const subjectField = () => screen.getByPlaceholderText(en.email_composer.subject_placeholder);
 
+/**
+ * Runs the autosave, which waits two seconds after the last change, on a fake
+ * clock started before that change; the rest of the test runs on real time.
+ */
+async function autosave() {
+  await act(async () => { await vi.advanceTimersByTimeAsync(2500); });
+  vi.useRealTimers();
+}
+
 function target(shown = true): ComposerPopOut & { handed: ComposerDraftData[]; cancelled: number } {
   const handed: ComposerDraftData[] = [];
   const window = {
@@ -113,11 +122,22 @@ function target(shown = true): ComposerPopOut & { handed: ComposerDraftData[]; c
 const DRAFT: ComposerDraftData = { to: '', cc: '', bcc: '', subject: 'Old', body: '', showCc: false, showBcc: false, selectedIdentityId: null, subAddressTag: '', mode: 'compose', draftId: null };
 
 describe('"Move to the main window" in quick compose', () => {
-  it('shows an arrow going in, not the arrows of leaving full screen', () => {
+  it('shows the window going back in, not the arrows of leaving full screen', () => {
     mount({ popOut: vi.fn(() => target()), popOutToMainLabel: 'Move to the main window' });
     const svg = screen.getByTestId('composer-back-to-main').querySelector('svg');
-    expect(svg?.getAttribute('class')).toContain('tabler-icon-login');
-    expect(svg?.getAttribute('class')).not.toContain('minimize');
+    expect(svg?.getAttribute('class')).toContain('tabler-icon-window-minimize');
+    expect(svg?.getAttribute('class')).not.toMatch(/tabler-icon-minimize\b/);
+  });
+
+  it('sits before Discard in the header, with Discard right before Send', () => {
+    mount({ popOut: vi.fn(() => target()), popOutToMainLabel: 'Move to the main window' });
+    const header = within(document.querySelector<HTMLElement>('[data-composer-header]')!);
+    const toMain = header.getByTestId('composer-back-to-main');
+    const discard = header.getByTestId('composer-discard');
+    const send = header.getByTestId('composer-send');
+    expect(toMain.compareDocumentPosition(discard) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(discard.compareDocumentPosition(send) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(discard.nextElementSibling).toBe(send);
   });
 });
 
@@ -266,8 +286,10 @@ describe('a composer that is all its window shows', () => {
     rejectSave = true;
     const rescueDraft = vi.fn(() => true);
     mount({ ownWindow: { rescueDraft } });
+    vi.useFakeTimers();
     fireEvent.change(subjectField(), { target: { value: 'Server down' } });
-    await waitFor(() => expect(creations).toHaveLength(1), { timeout: 4000 });
+    await autosave();
+    expect(creations).toHaveLength(1);
     await waitFor(() => expect(unload().defaultPrevented).toBe(true));
     expect(rescueDraft).not.toHaveBeenCalled();
   });
@@ -286,8 +308,10 @@ describe('a composer that is all its window shows', () => {
     deferSave = true;
     const rescueDraft = vi.fn(() => true);
     mount({ ownWindow: { rescueDraft } });
+    vi.useFakeTimers();
     fireEvent.change(subjectField(), { target: { value: 'Saving' } });
-    await waitFor(() => expect(creations).toHaveLength(1), { timeout: 4000 });
+    await autosave();
+    expect(creations).toHaveLength(1);
     expect(unload().defaultPrevented).toBe(true);
     expect(rescueDraft).not.toHaveBeenCalled();
     finishSave?.();
@@ -317,8 +341,10 @@ describe('a composer that is all its window shows', () => {
   });
 
   it('saves text handed in unsaved by itself, untouched', async () => {
+    vi.useFakeTimers();
     mount({ ownWindow: {}, initialData: { ...DRAFT, subject: 'Autosaved after the move', unsaved: true } });
-    await waitFor(() => expect(creations.map((draft) => draft.subject)).toEqual(['Autosaved after the move']), { timeout: 4000 });
+    await autosave();
+    expect(creations.map((draft) => draft.subject)).toEqual(['Autosaved after the move']);
   });
 
   it('keeps the draft to itself when a plugin has a say in what is saved', async () => {
@@ -357,8 +383,10 @@ describe('a composer that is all its window shows', () => {
   it('does not ask again, or save again, once the autosave has it', async () => {
     const onDraftSaved = vi.fn();
     mount({ ownWindow: { onDraftSaved } });
+    vi.useFakeTimers();
     fireEvent.change(subjectField(), { target: { value: 'Autosaved' } });
-    await waitFor(() => expect(creations).toHaveLength(1), { timeout: 4000 });
+    await autosave();
+    expect(creations).toHaveLength(1);
     await waitFor(() => expect(onDraftSaved).toHaveBeenCalled());
     // Says where it lives: a reload after a crash has only the address to go by.
     expect(onDraftSaved.mock.calls[0][1]).toEqual(expect.objectContaining({ localAccountId: expect.anything() }));
@@ -366,9 +394,18 @@ describe('a composer that is all its window shows', () => {
     expect(creations).toHaveLength(1);
   });
 
-  it('keeps today\'s behaviour outside a window of its own: no prompt', () => {
+  // A request started as the page goes is dropped with it, so the text typed since the
+  // last save was lost on a reload. The browser's question keeps the page while it saves.
+  it('outside a window of its own, asks and saves while the server lacks what was typed, and not after', async () => {
     mount({});
     fireEvent.change(subjectField(), { target: { value: 'In the main window' } });
+    expect(unload().defaultPrevented).toBe(true);
+    await waitFor(() => expect(creations.map((draft) => draft.subject)).toEqual(['In the main window']));
+    await waitFor(() => expect(unload().defaultPrevented).toBe(false));
+  });
+
+  it('outside a window of its own, asks nothing about a message nobody wrote in', () => {
+    mount({});
     expect(unload().defaultPrevented).toBe(false);
   });
 
@@ -396,8 +433,10 @@ describe('back online', () => {
     mount({});
     onLine = false;
     act(() => { window.dispatchEvent(new Event('offline')); });
+    vi.useFakeTimers();
     fireEvent.change(subjectField(), { target: { value: 'Written on a train' } });
-    await waitFor(() => expect(creations).toHaveLength(1), { timeout: 4000 });
+    await autosave();
+    expect(creations).toHaveLength(1);
 
     rejectSave = false;
     onLine = true;

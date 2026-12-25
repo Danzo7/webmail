@@ -1,13 +1,12 @@
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent } from '@testing-library/react';
 import { describe, it, expect, vi } from 'vitest';
 import { EventModal } from '../event-modal';
 import type { Calendar, CalendarEvent } from '@/lib/jmap/types';
+import { openMoreOptions, savedData } from './helpers/event-editor';
 
 // Show as (busy/free) and Visibility (public/private/secret) in the event
 // editor, #1712. Only the calendar's owner may set privacy, so a calendar
 // shared with the user offers no Visibility field.
-
-vi.mock('../participant-availability', () => ({ ParticipantAvailability: () => null }));
 
 const rights = {
   mayReadFreeBusy: true, mayReadItems: true, mayWriteAll: true, mayWriteOwn: true,
@@ -22,13 +21,7 @@ const event = {
   participants: null, alerts: null, recurrenceRules: null, freeBusyStatus: 'busy', privacy: 'public',
 } as unknown as CalendarEvent;
 
-const select = (key: string) => document.querySelector(`select[id$="${key}"]`) as HTMLSelectElement | null;
-
-async function savedData(onSave: ReturnType<typeof vi.fn>): Promise<Partial<CalendarEvent>> {
-  fireEvent.click(screen.getByText('form.save'));
-  await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
-  return onSave.mock.calls[0][0];
-}
+const select = (key: string) => (openMoreOptions(), document.querySelector(`select[id$="${key}"]`) as HTMLSelectElement | null);
 
 describe('EventModal Show as and Visibility', () => {
   it('saves a new event as free and private', async () => {

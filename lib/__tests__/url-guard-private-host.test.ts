@@ -11,6 +11,7 @@ import type { AddressInfo } from 'node:net';
 // still pinned at connect time.
 
 const lookup = vi.fn();
+vi.mock('@/lib/security/host-lookup', () => ({ lookupHost: (...args: unknown[]) => lookup(...args) }));
 vi.mock('node:dns/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:dns/promises')>();
   return {
@@ -61,11 +62,15 @@ describe('fetchPublicUrl with allowPrivateHost', () => {
   });
 
   it('lets an intranet name through to an intranet address', async () => {
-    lookup.mockResolvedValue([{ address: '10.255.255.1', family: 4 }]);
+    // Nothing answers there. A refusal would come right after the lookup;
+    // without one the connection is tried, and the test calls it off then.
+    const connecting = new AbortController();
+    lookup.mockImplementation(async () => {
+      setTimeout(() => connecting.abort(), 20);
+      return [{ address: '10.255.255.1', family: 4 }];
+    });
     const { fetchPublicUrl, DisallowedUrlError } = await import('@/lib/security/url-guard');
-    // Nothing answers there: the connection is tried (the guard lets it
-    // through) and runs out of time.
-    const error = await fetchPublicUrl('http://calendar:8080/team.ics', { signal: AbortSignal.timeout(300) }, { allowPrivateHost: 'calendar' })
+    const error = await fetchPublicUrl('http://calendar:8080/team.ics', { signal: connecting.signal }, { allowPrivateHost: 'calendar' })
       .catch((e: unknown) => e);
     expect(error).toBeInstanceOf(Error);
     expect(error).not.toBeInstanceOf(DisallowedUrlError);

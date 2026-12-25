@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import { runImport, uploadWindowEnd, quotaFrom, FolderResolver, type ImportProgress, type ImportOptions } from '@/lib/mail-import/engine';
 import { checkpointKey, deleteCheckpoint, readCheckpoint } from '@/lib/mail-import/checkpoints';
+import { UNREADABLE_FILE } from '@/lib/mail-import/sources';
 import type { IJMAPClient, UploadedEmailImport } from '@/lib/jmap/client-interface';
 import type { Mailbox } from '@/lib/jmap/types';
 
@@ -269,6 +270,14 @@ describe('runImport', () => {
     expect(result).toMatchObject({ phase: 'done', imported: 3, failed: 0 });
   });
 
+  it('takes uploads that fail together as one connection drop', async () => {
+    const fake = fakeClient({ networkErrors: 2 });
+    const pauses = new Set<number>();
+    const result = await runImport(options(fake.client, [file(mbox(6))], { onProgress: (p) => { if (p.pausedUntil) pauses.add(p.pausedUntil); } }));
+    expect([...pauses]).toEqual([T0 + 30_000]);
+    expect(result).toMatchObject({ phase: 'done', imported: 6, failed: 0 });
+  });
+
   it('resumes without importing again what came in after a slow message', async () => {
     // m2 is a slow upload; the messages after it are imported first.
     const fake = fakeClient({ delay: (text) => (text.startsWith('Subject: m2\n') ? 300 : 1) });
@@ -356,6 +365,35 @@ describe('runImport', () => {
     expect(result.foldersCreated).toBe(2);
   });
 
+  it('leaves a damaged mbox of a ZIP out, names it, and imports the rest', async () => {
+    const { zipSync } = await import('fflate');
+    const enc = new TextEncoder();
+    const zip = zipSync({ 'a.mbox': enc.encode(mbox(2)), 'broken.mbox': enc.encode(mbox(3)), 'c.mbox': enc.encode(mbox(1)) });
+    // Deflate64 in the central directory, as Windows Explorer packs very large files.
+    const view = new DataView(zip.buffer, zip.byteOffset);
+    const central = [...zip.keys()].filter((at) => at + 4 <= zip.length && view.getUint32(at, true) === 0x02014b50);
+    view.setUint16(central[1] + 10, 9, true);
+    const fake = fakeClient();
+    const result = await runImport(options(fake.client, [new File([zip as BlobPart], 'mail.zip')]));
+    expect(result).toMatchObject({ phase: 'done', imported: 3, failed: 1, failures: [{ label: 'broken.mbox', reason: UNREADABLE_FILE }] });
+    expect(result.retryable).toBeUndefined();
+  });
+
+  it('leaves out the message a damaged mbox of a ZIP breaks off in', async () => {
+    const { zipSync } = await import('fflate');
+    // The last message is long and hardly packs, so the entry breaks off in the middle of it.
+    let seed = 7;
+    const noise = Array.from({ length: 6000 }, () => (seed = (seed * 48271) % 2147483647).toString(36).repeat(3)).join('\n');
+    const zip = zipSync({ 'cut.mbox': new TextEncoder().encode(`${mbox(3)}${noise}\n`) });
+    const view = new DataView(zip.buffer, zip.byteOffset);
+    const central = [...zip.keys()].find((at) => at + 4 <= zip.length && view.getUint32(at, true) === 0x02014b50)!;
+    view.setUint32(central + 20, Math.floor(view.getUint32(central + 20, true) * 0.6), true);
+    const fake = fakeClient();
+    fake.client.getMaxSizeUpload = () => 10_000_000;
+    const result = await runImport(options(fake.client, [new File([zip as BlobPart], 'mail.zip')]));
+    expect(result).toMatchObject({ imported: 2, failed: 1, failures: [{ label: 'cut.mbox', reason: UNREADABLE_FILE }] });
+  });
+
   it('puts everything into the target when folders are not kept', async () => {
     const { ZipWriter } = await import('@/lib/mail-export/zip-writer');
     const parts: Uint8Array[] = [];
@@ -377,6 +415,16 @@ describe('runImport', () => {
     // Names in the languages Outlook ships most often.
     await expect(folders.resolve(['Éléments supprimés'])).resolves.toBe('bin');
     await expect(folders.resolve(['Bandeja de entrada'])).resolves.toBe('in');
+  });
+
+  it('brings an exported "Team notes" back into the existing hidden folder', async () => {
+    const all = [mailbox('in', 'Inbox', { role: 'inbox' }), mailbox('notes', 'Team notes')];
+    const getMailboxes = vi.fn(async (_id?: string, options?: { includeHidden?: boolean }) =>
+      (options?.includeHidden ? all : all.filter((m) => m.name !== 'Team notes')));
+    const createMailbox = vi.fn();
+    const folders = new FolderResolver({ getMailboxes, createMailbox } as unknown as IJMAPClient, 'team', null);
+    await expect(folders.resolve(['Team notes'])).resolves.toBe('notes');
+    expect(createMailbox).not.toHaveBeenCalled();
   });
 
   it('reads the hour window and the quota from the server', () => {

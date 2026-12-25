@@ -3,6 +3,9 @@ import type { Mailbox } from "@/lib/jmap/types";
 import { mboxEntry } from "./mbox-writer";
 import { ZipWriter, type ZipEntryStream } from "./zip-writer";
 import type { ExportFile, ExportSink } from "./sinks";
+import { isNetworkFailure } from "@/lib/jmap/core/interceptor";
+import { errorMessage, isAbort } from "@/lib/error-message";
+import { base64ToBytes } from "@/lib/base64url";
 
 /**
  * Exports folders as mbox (mboxrd) or as a ZIP of .eml files, streamed into a
@@ -107,10 +110,6 @@ function leftoverOf(aborted: { leftover?: string } | void | undefined): string |
   return aborted ? aborted.leftover : undefined;
 }
 
-function isAbort(error: unknown): boolean {
-  return (error as { name?: string } | null)?.name === "AbortError";
-}
-
 function cancelled(): DOMException {
   return new DOMException("Export cancelled", "AbortError");
 }
@@ -124,21 +123,15 @@ function defaultSleep(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-function decodeBase64(base64: string): Uint8Array {
-  const fromBase64 = (Uint8Array as unknown as { fromBase64?: (s: string) => Uint8Array }).fromBase64;
-  if (fromBase64) return fromBase64(base64);
-  const binary = atob(base64);
-  const out = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
-  return out;
-}
+/** Names Windows keeps for devices, also with an extension behind them. */
+const DEVICE_NAME = /^(con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³])(?=\s*(\.|$))/i;
 
 /** A name that is safe as a file or folder name on every system. */
 export function safeName(name: string, fallback: string, max = 80): string {
   // eslint-disable-next-line no-control-regex
   const clean = name.replace(/[\u0000-\u001f\u007f<>:"/\\|?*]+/g, " ").replace(/\s+/g, " ").trim().replace(/^\.+|\.+$/g, "");
   const cut = Array.from(clean).slice(0, max).join("").trim();
-  return cut || fallback;
+  return cut.replace(DEVICE_NAME, "$1_") || fallback;
 }
 
 /**
@@ -231,9 +224,9 @@ export async function runExport(options: ExportOptions): Promise<ExportProgress>
           await pause(Math.max(1000, (error as { retryAfterMs?: number }).retryAfterMs ?? 60_000));
           continue;
         }
-        const message = error instanceof Error ? error.message : String(error);
+        const message = errorMessage(error);
         const busy = /maxConcurrentRequests/.test(message);
-        if ((busy || /network|Failed to fetch|timed out/i.test(message)) && attempt < RETRY_DELAYS_MS.length) {
+        if ((busy || isNetworkFailure(error) || /network|Failed to fetch|timed out/i.test(message)) && attempt < RETRY_DELAYS_MS.length) {
           await sleep(RETRY_DELAYS_MS[attempt]);
           continue;
         }
@@ -255,7 +248,7 @@ export async function runExport(options: ExportOptions): Promise<ExportProgress>
         const result = client.getBlobsAsBase64
           ? await withRetry(() => client.getBlobsAsBase64!(batch.map((r) => r.blobId), accountId, { sized: true }))
           : null;
-        if (result) for (const [blobId, base64] of result.data) out.set(blobId, decodeBase64(base64));
+        if (result) for (const [blobId, base64] of result.data) out.set(blobId, base64ToBytes(base64));
       } catch (error) {
         if (isAbort(error) || signal.aborted) throw cancelled();
         // Fall back to downloads for this batch.
@@ -400,7 +393,7 @@ export async function runExport(options: ExportOptions): Promise<ExportProgress>
       progress.phase = "cancelled";
     } else {
       progress.phase = "failed";
-      progress.error = error instanceof Error ? error.message : String(error);
+      progress.error = errorMessage(error);
       progress.errorCode = (error as { name?: string } | null)?.name;
       progress.errorLimit = (error as { limit?: number } | null)?.limit;
     }

@@ -1,7 +1,8 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import React from 'react';
-import type { FilterRule, SieveCapabilities } from '@/lib/jmap/sieve-types';
+import type { FilterRule } from '@/lib/jmap/sieve-types';
+import type { SieveCapabilities } from '@/lib/jmap/core/sieve';
 import { getBrowserTimeZone } from '@/lib/timezone';
 import { useAuthStore } from '@/stores/auth-store';
 import { useEmailStore } from '@/stores/email-store';
@@ -28,7 +29,8 @@ afterAll(() => {
 });
 
 const toastError = vi.hoisted(() => vi.fn());
-vi.mock('@/stores/toast-store', () => ({ toast: { error: toastError, success: vi.fn(), info: vi.fn() } }));
+const toastSuccess = vi.hoisted(() => vi.fn());
+vi.mock('@/stores/toast-store', () => ({ toast: { error: toastError, success: toastSuccess, info: vi.fn() } }));
 
 const CAPABILITIES: SieveCapabilities = {
   implementation: 'Stalwart',
@@ -61,6 +63,7 @@ let updateSieveScript: ReturnType<typeof vi.fn>;
 
 beforeEach(() => {
   toastError.mockClear();
+  toastSuccess.mockClear();
   updateSieveScript = vi.fn(async () => {});
   useSettingsStore.setState({ timeZone: 'Europe/Berlin', dateLocale: 'en-GB', timeFormat: '24h' });
   useAuthStore.setState({ client: { updateSieveScript, getSieveAccountId: () => 'primary' } as never });
@@ -101,13 +104,31 @@ async function saveAndReadBack(dialog: ReturnType<typeof within>) {
   return { stored: useFilterStore.getState().rules[0], script: updateSieveScript.mock.calls[0][1] as string };
 }
 
+describe('the note that the auto-reply is on', () => {
+  it('goes by an included "vacation" script, not by an included "managed"', () => {
+    const noteFor = (state: Record<string, unknown>) => {
+      useFilterStore.setState(state);
+      showSettings(rule());
+      const shown = screen.queryByText('vacation_active') !== null;
+      cleanup();
+      return shown;
+    };
+    // Up to Stalwart 1.1 the filters include "vacation" only while it is on.
+    expect(noteFor({ includeVacation: true, vacationScriptName: 'vacation' })).toBe(true);
+    expect(noteFor({ includeVacation: false, vacationScriptName: 'vacation' })).toBe(false);
+    // An include of Stalwart 1.2's "managed" stays while it is off.
+    expect(noteFor({ includeVacation: true, vacationScriptName: 'managed' })).toBe(false);
+  });
+});
+
 describe('saving an edited rule on the settings page', () => {
   it('drops an end that was cleared, along with a moved start', async () => {
     // 1 Oct 05:14 - 07:14 in Berlin; then the start goes to 2 Oct 05:14 and
     // the end is cleared in the picker.
     const dialog = openSettings(rule({ activeFrom: '2026-10-01T03:14:00.000Z', activeUntil: '2026-10-01T05:14:00.000Z' }));
-    fireEvent.change(dialog.getByLabelText('period_start'), { target: { value: '2026-10-02T05:14' } });
-    fireEvent.change(dialog.getByLabelText('period_end'), { target: { value: '' } });
+    const part = (field: string, which: string) => within(dialog.getByRole('group', { name: field })).getByLabelText(which);
+    fireEvent.change(part('period_start', 'date_of'), { target: { value: '2026-10-02' } });
+    fireEvent.change(part('period_end', 'date_of'), { target: { value: '' } });
     const { stored, script } = await saveAndReadBack(dialog);
 
     expect(stored.activeFrom).toBe('2026-10-02T03:14:00.000Z');
@@ -183,5 +204,38 @@ describe('saving an edited rule on the settings page', () => {
     const { stored } = await saveAndReadBack(dialog);
 
     expect(stored).toMatchObject({ ...period, includeSpam: true, name: 'ZRTEST', enabled: true });
+  });
+});
+
+describe('undo of a deleted rule', () => {
+  it('brings that rule back to its place and keeps what changed since', async () => {
+    showSettings(rule());
+    act(() => useFilterStore.setState({ rules: ['a', 'b', 'c'].map((id) => rule({ id, name: id })) }));
+    fireEvent.click(screen.getByText('b'));
+    fireEvent.click(within(screen.getByRole('dialog')).getByText('delete_rule'));
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith('filters_deleted', expect.anything()));
+    fireEvent.click(screen.getByRole('switch', { name: 'c' }));
+    await waitFor(() => expect(updateSieveScript).toHaveBeenCalledTimes(2));
+
+    await act(async () => { toastSuccess.mock.calls[0][1].action.onClick(); });
+    await waitFor(() => expect(updateSieveScript).toHaveBeenCalledTimes(3));
+    expect(useFilterStore.getState().rules.map((r) => [r.id, r.enabled])).toEqual([['a', true], ['b', true], ['c', false]]);
+  });
+});
+
+describe('a script from the raw editor the server refuses', () => {
+  it('keeps the rules listed, and what was typed in the editor', async () => {
+    useSettingsStore.setState({ showAdvancedSettings: true });
+    showSettings(rule());
+    act(() => useFilterStore.setState({ rawScript: '# stored' }));
+    updateSieveScript.mockRejectedValue(new Error('invalid script'));
+    fireEvent.click(screen.getByTestId('filter-raw-editor'));
+    fireEvent.change(screen.getByDisplayValue('# stored'), { target: { value: 'broken {' } });
+    fireEvent.click(within(screen.getByRole('dialog')).getByText('save'));
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith('filters_save_failed'));
+
+    expect(screen.getByDisplayValue('broken {')).toBeInTheDocument();
+    expect(useFilterStore.getState()).toMatchObject({ isOpaque: false, rawScript: '# stored', error: null });
+    expect(screen.getByText('ZRTEST')).toBeInTheDocument();
   });
 });

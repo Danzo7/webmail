@@ -1,7 +1,8 @@
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, it, expect, vi, beforeEach } from 'vitest';
 import type { Email, Mailbox } from '@/lib/jmap/types';
 import type { IJMAPClient } from '@/lib/jmap/client-interface';
+import { ATTACHMENT_DRAG_MIME, parseAttachmentDragPayload } from '@/lib/attachment-drag-payload';
 
 // Attachments always sit right under the message header and its security
 // warnings (forged sender, reported phishing, the plugins' S/MIME and PGP
@@ -107,7 +108,7 @@ const follows = (a: Element, b: Element) => !!(b.compareDocumentPosition(a) & No
 
 function fakePrintWindow() {
   const write = vi.fn();
-  const win = { closed: false, opener: {}, document: { write, close: () => {} }, focus: () => {}, print: () => {}, close: () => {} };
+  const win = { closed: false, opener: {}, document: { write, close: () => {}, querySelectorAll: () => [] }, focus: () => {}, print: () => {}, close: () => {} };
   return { write, win: win as unknown as Window };
 }
 
@@ -132,8 +133,33 @@ describe('the reader (reading pane, pop-outs, Pro tabs)', () => {
     expect(follows(body, sections[0])).toBe(true);
     // And under the sender and recipients.
     expect(follows(sections[0], screen.getAllByText('show_details')[0])).toBe(true);
-    // No jump link, no second copy after the body.
-    expect(screen.queryByTestId('attachments-jump')).toBeNull();
+  });
+
+  it('carries a blob token when an attachment is dragged to another window', async () => {
+    render(<EmailViewer
+      email={mail()}
+      mailboxes={mailboxes}
+      selectedMailbox="inbox"
+      blobSource={{ client, accountId: 'account-1', clientAccountId: 'login-a' }}
+    />);
+    const tile = (await screen.findByText('Invoice-2026-089')).closest('[data-testid="attachment"]')!;
+    const data = new Map<string, string>();
+    const dataTransfer = {
+      setData: (type: string, value: string) => data.set(type, value),
+      effectAllowed: 'none',
+    };
+
+    fireEvent.dragStart(tile, { dataTransfer });
+
+    expect(dataTransfer.effectAllowed).toBe('copyMove');
+    expect(parseAttachmentDragPayload(data.get(ATTACHMENT_DRAG_MIME))).toMatchObject({
+      blobId: 'blob-pdf',
+      name: 'Invoice-2026-089.pdf',
+      type: 'application/pdf',
+      size: 51200,
+      sourceAccountId: 'login-a',
+      sourceJmapAccountId: 'account-1',
+    });
   });
 
   it('shows security warnings before the attachments, and other notices after them', async () => {
@@ -147,13 +173,15 @@ describe('the reader (reading pane, pop-outs, Pro tabs)', () => {
     expect(follows(notice, strip)).toBe(true);
   });
 
-  it('keeps them on top whatever an older build stored as their position', async () => {
-    useSettingsStore.setState({ attachmentPosition: 'below-message' } as never);
-    const { container } = render(<EmailViewer email={mail()} mailboxes={mailboxes} selectedMailbox="inbox" />);
-    const notice = await screen.findByTestId('external-content-notice');
-    const sections = container.querySelectorAll('[data-testid="reader-attachments"]');
-    expect(sections).toHaveLength(1);
-    expect(follows(notice, sections[0])).toBe(true);
+  // The sender check is one of the reader's notices: the icon plain on its
+  // first line, no tinted chip, no label above the text.
+  it("draws the sender check as the reader's other notices", async () => {
+    render(<EmailViewer email={dangerous()} mailboxes={mailboxes} selectedMailbox="inbox" />);
+    const forged = await screen.findByTestId('sender-check-warning');
+    expect(forged.hasAttribute('data-reader-notice')).toBe(true);
+    expect(forged.firstElementChild?.tagName.toLowerCase()).toBe('svg');
+    expect(forged.querySelector('.shadow-sm, .rounded-full')).toBeNull();
+    expect(forged.innerHTML).not.toContain('0.6875rem');
   });
 
   it('draws no strip for a message whose only attachments are inline images', async () => {

@@ -1,6 +1,6 @@
 // @vitest-environment node
-import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { generateKeyPairSync, randomBytes } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -10,6 +10,7 @@ import { importLocalData } from '../import';
 import { exportSharedData } from '../export';
 import { separateFakeStore } from '@/lib/admin/__tests__/shared-store-fake';
 import { SHARED_SECRET_KEY } from '@/lib/auth/session-secret';
+import { snapshot } from './helpers/snapshot';
 
 /**
  * Moving a single-instance install onto the shared store and back (#1066):
@@ -28,23 +29,11 @@ function install(name: string) {
     PLUGIN_SECRETS_DIR: path.join(base, 'plugin-secrets'),
     TELEMETRY_DATA_DIR: path.join(base, 'telemetry'),
     VERSION_CHECK_DATA_DIR: path.join(base, 'version-check'),
+    LICENSE_DATA_DIR: path.join(base, 'license'),
   };
   for (const dir of Object.values(dirs)) mkdirSync(dir, { recursive: true });
   for (const [key, dir] of Object.entries(dirs)) vi.stubEnv(key, dir);
   return { base, ...dirs };
-}
-
-function snapshot(dir: string): Record<string, string> {
-  const out: Record<string, string> = {};
-  const walk = (d: string) => {
-    for (const entry of readdirSync(d)) {
-      const full = path.join(d, entry);
-      if (statSync(full).isDirectory()) walk(full);
-      else out[path.relative(dir, full).split(path.sep).join('/')] = createHash('sha256').update(readFileSync(full)).digest('hex');
-    }
-  };
-  walk(dir);
-  return out;
 }
 
 const hex = () => randomBytes(32).toString('hex');
@@ -76,6 +65,7 @@ describe('moving an install onto the shared store and back', () => {
     writeFileSync(path.join(a.PLUGIN_SECRETS_DIR, vaultFile), randomBytes(120).toString('base64'));
     writeFileSync(path.join(a.TELEMETRY_DATA_DIR, 'state.json'), JSON.stringify({ consent: 'on' }, null, 2));
     writeFileSync(path.join(a.VERSION_CHECK_DATA_DIR, 'state.json'), JSON.stringify({ lastCheckedAt: '2026-11-01' }, null, 2));
+    writeFileSync(path.join(a.LICENSE_DATA_DIR, 'state.json'), JSON.stringify({ license: 'BWL1.k.e30.AA', sync: 'on' }, null, 2));
     mkdirSync(path.join(a.ADMIN_CONFIG_DIR, 'plugins'));
     writeFileSync(path.join(a.ADMIN_CONFIG_DIR, 'plugins', 'registry.json'), JSON.stringify({ plugins: [{ id: 'demo' }] }, null, 2));
     writeFileSync(path.join(a.ADMIN_CONFIG_DIR, 'plugins', 'demo.js'), 'module.exports = {}');
@@ -94,6 +84,7 @@ describe('moving an install onto the shared store and back', () => {
       'plugin-secrets': 1,
       telemetry: 1,
       'version-check': 1,
+      license: 1,
       plugins: 2,
       branding: 1,
       'plugin-signing-key': 1,

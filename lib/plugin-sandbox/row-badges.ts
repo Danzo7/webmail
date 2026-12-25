@@ -2,9 +2,13 @@
 // keyword state. A plugin whose answer changed for another reason (a task
 // was created elsewhere) asks for a refresh with api.ui.refreshRowBadges().
 
+import { createListeners } from '../listeners';
+
 let generation = 0;
 let lastRefresh = 0;
-const listeners = new Set<() => void>();
+/** The refresh that runs once the interval is over, for calls that came too soon. */
+let trailing: ReturnType<typeof setTimeout> | null = null;
+const listeners = createListeners();
 
 /** How often a refresh may happen. */
 export const ROW_BADGE_REFRESH_INTERVAL_MS = 1000;
@@ -13,16 +17,11 @@ export function rowBadgeGeneration(): number {
   return generation;
 }
 
-export function subscribeRowBadges(listener: () => void): () => void {
-  listeners.add(listener);
-  return () => { listeners.delete(listener); };
-}
+export const subscribeRowBadges = listeners.subscribe;
 
 function bump(): void {
   generation += 1;
-  for (const l of listeners) {
-    try { l(); } catch { /* ignore */ }
-  }
+  listeners.notify();
 }
 
 /**
@@ -34,9 +33,22 @@ export function rowBadgeHandlersChanged(): void {
   bump();
 }
 
-/** Ask every visible row again. At most once a second; extra calls are dropped. */
+/**
+ * Ask every visible row again, at most once a second. A call within the
+ * second isn't lost: the calls in it come together into one refresh when
+ * the second is over (true: refreshed now; false: coming then).
+ */
 export function refreshRowBadges(now = Date.now()): boolean {
-  if (now - lastRefresh < ROW_BADGE_REFRESH_INTERVAL_MS) return false;
+  const wait = ROW_BADGE_REFRESH_INTERVAL_MS - (now - lastRefresh);
+  if (wait > 0) {
+    trailing ??= setTimeout(() => {
+      trailing = null;
+      lastRefresh = Date.now();
+      bump();
+    }, wait);
+    return false;
+  }
+  if (trailing) { clearTimeout(trailing); trailing = null; }
   lastRefresh = now;
   bump();
   return true;
@@ -46,4 +58,5 @@ export function refreshRowBadges(now = Date.now()): boolean {
 export function resetRowBadgeRefresh(): void {
   generation = 0;
   lastRefresh = 0;
+  if (trailing) { clearTimeout(trailing); trailing = null; }
 }

@@ -16,6 +16,7 @@ import { connect as netConnect, type AddressInfo } from 'node:net';
 
 const lookup = vi.fn();
 
+vi.mock('@/lib/security/host-lookup', () => ({ lookupHost: (...args: unknown[]) => lookup(...args) }));
 vi.mock('node:dns/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:dns/promises')>();
   return {
@@ -126,13 +127,38 @@ describe('fetchPublicUrl behind an outbound proxy', () => {
     expect(tunnels).toEqual([]);
   });
 
-  it('refuses a name that resolves to a private address, without a proxy', async () => {
+  it('tunnels through the proxy to an allowlisted private hostname', async () => {
+    useProxy();
     lookup.mockResolvedValue([{ address: '127.0.0.1', family: 4 }]);
     const { fetchPublicUrl, DisallowedUrlError } = await import('@/lib/security/url-guard');
+    const origin = `http://cal.example:${originPort}`;
 
-    await expect(fetchPublicUrl(`http://rebind.example:${originPort}/a.ics`)).rejects.toBeInstanceOf(DisallowedUrlError);
-    expect(tunnels).toEqual([]);
-    expect(originHosts).toEqual([]);
+    const res = await fetchPublicUrl(
+      `${origin}/a.ics`,
+      { signal: AbortSignal.timeout(3000) },
+      { allowedPrivateUrls: [origin] },
+    );
+    expect(await res.text()).toContain('BEGIN:VCALENDAR');
+    expect(tunnels.map((t) => t.target)).toEqual([`127.0.0.1:${originPort}`]);
+    expect(originHosts).toEqual([`cal.example:${originPort}`]);
+
+    await expect(fetchPublicUrl(`http://other.example:${originPort}/a.ics`, {}, { allowedPrivateUrls: [origin] }))
+      .rejects.toBeInstanceOf(DisallowedUrlError);
+  });
+
+  it('tunnels through the proxy to an allowlisted private literal', async () => {
+    useProxy();
+    lookup.mockResolvedValue([{ address: '10.1.2.3', family: 4 }]);
+    const { fetchPublicUrl } = await import('@/lib/security/url-guard');
+    const origin = `http://10.1.2.3:${originPort}`;
+
+    const res = await fetchPublicUrl(
+      `${origin}/a.ics`,
+      { signal: AbortSignal.timeout(3000) },
+      { allowedPrivateUrls: [origin] },
+    );
+    expect(await res.text()).toContain('BEGIN:VCALENDAR');
+    expect(tunnels.map((t) => t.target)).toEqual([`10.1.2.3:${originPort}`]);
   });
 });
 

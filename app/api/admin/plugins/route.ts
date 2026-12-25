@@ -1,8 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAdminAuth, getClientIP } from '@/lib/admin/session';
 import { auditLog } from '@/lib/admin/audit';
-import { logger } from '@/lib/logger';
-import { storeUnavailableResponse } from '@/lib/admin/store-unavailable-response';
+import { storedDataUnavailableResponse } from '@/lib/stored-data-errors';
 import {
   getPlugin,
   getPluginRegistry,
@@ -13,12 +12,17 @@ import {
 import { listDevPlugins } from '@/lib/admin/plugin-dev';
 import { invalidateFrameOriginsCache } from '@/lib/admin/csp-frame-origins';
 import { cleanUpDeletedPlugin } from '@/lib/admin/extension-cleanup';
-import { sealPluginSecrets } from '@/lib/admin/plugin-config';
+import { getPluginConfig, sealPluginSecrets } from '@/lib/admin/plugin-config';
+import { grantsAdded, grantsOf, withSealedSettings } from '@/lib/admin/extension-grants';
+import type { CredentialSpec } from '@/lib/plugin-secrets/credentials';
 import { keptVersions, listHistory } from '@/lib/admin/extension-history';
 import { ExtensionPackageError, readPluginPackage, suspiciousCode } from '@/lib/extension-package';
 import { MAX_PLUGIN_SIZE } from '@/lib/plugin-types';
-import { configReadOnlyResponse } from '@/lib/admin/config-read-only-response';
+import { configWriteErrorResponse } from '@/lib/admin/config-read-only-response';
+import { pluginSigningErrorResponse } from '@/lib/admin/plugin-signing-response';
 import { devicePolicyPluginRefusal } from '@/lib/desktop/server-policy';
+import { readJsonBody } from '@/lib/api/json-body';
+import { internalServerError, invalidJsonBody } from '@/lib/api/responses';
 
 /**
  * GET /api/admin/plugins - List all admin-managed plugins
@@ -49,15 +53,24 @@ export async function GET(request: NextRequest) {
       headers: { 'Cache-Control': 'no-store' },
     });
   } catch (error) {
-    const unavailable = storeUnavailableResponse(error);
+    const unavailable = storedDataUnavailableResponse(error);
     if (unavailable) return unavailable;
-    logger.error('Plugin list error', { error: error instanceof Error ? error.message : 'Unknown error' });
-    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
+    return internalServerError('Plugin list error', error);
   }
 }
 
 /**
  * POST /api/admin/plugins - Upload and install a plugin ZIP
+ *
+ * With the form field `review=1` nothing is saved: the answer says what the
+ * package may do that the admin hasn't seen, `{ review: { name, version,
+ * installedVersion?, added } }`. A first upload lists all it asks for
+ * (permissions, hosts, POST paths, frame origins, credential servers, the
+ * privileged tier), an upload over an installed plugin only what it adds to
+ * the installed version (lib/admin/extension-grants.ts). The admin page shows
+ * that and uploads again once the admin confirmed it. The answer to an
+ * install says `updated` and `previousVersion` for an upload over an
+ * installed plugin.
  */
 export async function POST(request: NextRequest) {
   try {
@@ -105,6 +118,24 @@ export async function POST(request: NextRequest) {
     // A new upload of an installed plugin is an update: keep whether the
     // admin had it enabled or forced instead of switching it on for everyone.
     const existing = await getPlugin(manifest.id);
+
+    // What the admin hasn't seen: everything on a first upload (nothing is
+    // stored yet, so which secret goes where is no question), what it adds
+    // to the installed version on an update.
+    if (formData.get('review') === '1') {
+      const granted = grantsOf(manifest);
+      const seen = existing
+        ? withSealedSettings(grantsOf(existing), await getPluginConfig(manifest.id))
+        : { ...grantsOf({ permissions: [] }), credentials: granted.credentials };
+      return NextResponse.json({
+        review: {
+          name: manifest.name,
+          version: manifest.version,
+          ...(existing ? { installedVersion: existing.version } : {}),
+          added: grantsAdded(seen, granted),
+        },
+      });
+    }
     const now = new Date().toISOString();
     const plugin: ServerPlugin = {
       id: manifest.id,
@@ -141,12 +172,13 @@ export async function POST(request: NextRequest) {
     invalidateFrameOriginsCache();
     await auditLog('plugin.install', { id: plugin.id, name: plugin.name, version: plugin.version, frameOrigins: declaredFrameOrigins, httpOrigins: declaredHttpOrigins, apiPostPaths: declaredApiPostPaths }, ip);
 
-    return NextResponse.json({ plugin, warnings: pkg.warnings });
+    return NextResponse.json({ plugin, warnings: pkg.warnings, updated: !!existing, ...(existing ? { previousVersion: existing.version } : {}) });
   } catch (error) {
-    const readOnly = configReadOnlyResponse(error);
+    const readOnly = configWriteErrorResponse(error);
     if (readOnly) return readOnly;
-    logger.error('Plugin install error', { error: error instanceof Error ? error.message : 'Unknown error' });
-    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
+    const unsigned = pluginSigningErrorResponse(error);
+    if (unsigned) return unsigned;
+    return internalServerError('Plugin install error', error);
   }
 }
 
@@ -162,7 +194,9 @@ export async function PATCH(request: NextRequest) {
     if ('error' in result) return result.error;
 
     const ip = getClientIP(request);
-    const { id, enabled, forceEnabled, defaultOff } = await request.json();
+    const json = await readJsonBody(request);
+    if (json == null) return invalidJsonBody();
+    const { id, enabled, forceEnabled, defaultOff } = json;
 
     if (!id || typeof id !== 'string') {
       return NextResponse.json({ error: 'Missing plugin id' }, { status: 400 });
@@ -205,10 +239,9 @@ export async function PATCH(request: NextRequest) {
     await auditLog('plugin.update', { id, ...updates }, ip);
     return NextResponse.json({ plugin: updated });
   } catch (error) {
-    const readOnly = configReadOnlyResponse(error);
+    const readOnly = configWriteErrorResponse(error);
     if (readOnly) return readOnly;
-    logger.error('Plugin update error', { error: error instanceof Error ? error.message : 'Unknown error' });
-    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
+    return internalServerError('Plugin update error', error);
   }
 }
 
@@ -222,25 +255,28 @@ export async function DELETE(request: NextRequest) {
     if ('error' in result) return result.error;
 
     const ip = getClientIP(request);
-    const { id } = await request.json();
+    const json = await readJsonBody(request);
+    if (json == null) return invalidJsonBody();
+    const { id } = json;
 
     if (!id || typeof id !== 'string') {
       return NextResponse.json({ error: 'Missing plugin id' }, { status: 400 });
     }
 
+    // Read first: its manifest says how to revoke what users connected for it.
+    const entry = await getPlugin(id);
     const removed = await removePlugin(id);
     if (!removed) {
       return NextResponse.json({ error: 'Plugin not found' }, { status: 404 });
     }
-    await cleanUpDeletedPlugin(id);
+    await cleanUpDeletedPlugin(id, { credentials: (entry as { credentials?: Record<string, CredentialSpec> } | null)?.credentials });
 
     invalidateFrameOriginsCache();
     await auditLog('plugin.delete', { id }, ip);
     return NextResponse.json({ success: true });
   } catch (error) {
-    const readOnly = configReadOnlyResponse(error);
+    const readOnly = configWriteErrorResponse(error);
     if (readOnly) return readOnly;
-    logger.error('Plugin delete error', { error: error instanceof Error ? error.message : 'Unknown error' });
-    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
+    return internalServerError('Plugin delete error', error);
   }
 }

@@ -21,6 +21,7 @@ import {
   type SystemToggle,
   type WordSpacing,
 } from '@/lib/accessibility-settings';
+import { MEASURE_RELEASED_ATTR } from '@/lib/email-fit-width';
 
 /** Size of body text in a message, in CSS px at 100 %: what mail used to be fixed at. */
 export const MAIL_BASE_FONT_PX = 14;
@@ -45,6 +46,17 @@ export function plainBodyFontSize(basePx: number, mailTextScale: number, fontSiz
   const rem = Math.round((basePx / 16) * 10000) / 10000;
   const size = extra === 1 ? `${rem}rem` : `calc(${rem}rem * ${extra})`;
   return minPx > 0 ? `max(${size}, ${minPx}px)` : size;
+}
+
+/**
+ * The column for "About 80 characters". A `ch` is the width of a 0, wider
+ * than most letters, so 60ch holds about 80 of them in a proportional font.
+ */
+export const READING_MEASURE = '60ch';
+
+/** The column for plain text: in a monospace font every character is a `ch`. */
+export function plainReadingMeasure(mono: boolean): string {
+  return mono ? '80ch' : READING_MEASURE;
 }
 
 /**
@@ -105,6 +117,7 @@ export function applyMailTextSize(doc: Document, options: MailTextSizeOptions): 
   const body = doc.body;
   const view = doc.defaultView;
   if (!body || !view || body.hasAttribute(DONE_ATTR)) return false;
+  if (!view.getComputedStyle(body)) return false;
   const factor = options.sizesFromCss ? 1 : options.factor;
   const minPx = options.sizesFromCss ? 0 : options.minPx;
   if (factor === 1 && !(minPx > 0) && !options.unjustify) return false;
@@ -186,7 +199,7 @@ export interface MailFrameCssOptions {
 }
 
 /** Stops CSS animations and transitions in a mail (reduce motion). */
-export const MAIL_REDUCED_MOTION_CSS = '*,*::before,*::after{animation-duration:0.01ms!important;animation-iteration-count:1!important;animation-delay:0s!important;transition-duration:0.01ms!important;transition-delay:0s!important;scroll-behavior:auto!important}';
+export const MAIL_REDUCED_MOTION_CSS = '*,*::before,*::after{animation-duration:0.01ms!important;animation-iteration-count:1!important;animation-delay:0s!important;transition-duration:0s!important;transition-delay:0s!important;scroll-behavior:auto!important}';
 
 /** Same values the app uses (app/accessibility.css); "normal" is our body default. */
 const LINE_HEIGHT: Record<LineSpacing, number> = { normal: 1.6, relaxed: 1.6, loose: 1.9 };
@@ -240,7 +253,7 @@ export function mailFrameCss(options: MailFrameCssOptions): string {
   if (options.fontFaceCss) parts.push(options.fontFaceCss);
   if (options.reduceMotion) parts.push(MAIL_REDUCED_MOTION_CSS);
   if (options.underlineLinks) parts.push('a[href]{text-decoration-line:underline!important}');
-  if (options.comfortableWidth) parts.push('body{max-width:80ch!important;margin-inline:auto!important}');
+  if (options.comfortableWidth) parts.push(`body:not([${MEASURE_RELEASED_ATTR}]){max-width:${READING_MEASURE}!important;margin-inline:auto!important}`);
   if (options.override) parts.push(mailOverrideCss(options.override));
   return parts.join('\n');
 }

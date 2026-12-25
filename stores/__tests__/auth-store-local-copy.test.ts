@@ -18,43 +18,29 @@ vi.mock('@/lib/offline/offline-mode', () => ({
   offlineSessionFor: async (_account: string, options?: { withFolders?: boolean }) => (options?.withFolders && !offline.ready ? null : offline.session),
   serverUnreachable: async () => offline.gone,
   markStartedOffline: () => { offline.order.push('startedOffline'); },
+  wipeAccount: async (account: string) => {
+    offline.order.push('wipe');
+    useOfflineStore.setState((state) => ({ enabled: state.enabled.filter((id) => id !== account) }));
+  },
 }));
 
 let connectGate: Promise<void> = Promise.resolve();
 
-vi.mock('@/lib/jmap/client', () => {
-  class JMAPClient {
+vi.mock('@/lib/jmap/client', async () => {
+  const { JMAPClient } = await import('./helpers/login-client');
+  class Client extends JMAPClient {
     offlineOnly = false;
-    constructor(public serverUrl: string, public username: string, public password: string) {}
-    static withBearer() { throw new Error('not used'); }
     static fromOfflineSession(serverUrl: string, username: string) {
       offline.order.push('local client');
-      const client = new JMAPClient(serverUrl, username, '');
+      const client = new this(serverUrl, username);
       client.offlineOnly = true;
       return client;
     }
     isOfflineOnly() { return this.offlineOnly; }
     async connect() { offline.order.push('connect'); await connectGate; }
-    getSessionUsername() { return this.username; }
-    getUsername() { return this.username; }
-    async getIdentities() {
-      return this.offlineOnly ? offline.localIdentities : [{ id: 'a', email: this.username, name: this.username, mayDelete: false }];
-    }
-    getAuthHeader() { return 'Basic eA=='; }
-    onConnectionChange() {}
-    onRateLimit() {}
-    getRateLimitRemainingMs() { return 0; }
-    supportsContacts() { return false; }
-    supportsPrincipals() { return false; }
-    supportsVacationResponse() { return false; }
-    supportsCalendars() { return false; }
-    supportsSieve() { return false; }
-    disconnect() {}
-    getAccountId() { return 'acct'; }
+    async getIdentities() { return this.offlineOnly ? offline.localIdentities : super.getIdentities(); }
   }
-  class RateLimitError extends Error {}
-  class RequestTimeoutError extends Error {}
-  return { JMAPClient, RateLimitError, RequestTimeoutError };
+  return { JMAPClient: Client };
 });
 vi.mock('@/lib/stalwart/principal', () => ({ fetchPrincipalDisplayName: async () => null }));
 
@@ -205,8 +191,9 @@ it('doesn\'t let a late local answer overwrite the server\'s From list', async (
 it('leaves the login path to a refused account, and keeps its data', async () => {
   sessionAnswer = () => new Response('{}', { status: 401 });
   await useAuthStore.getState().checkAuth();
-  await vi.waitFor(() => expect(useAccountStore.getState().getAccountById(ACCOUNT.id)).toBeUndefined());
+  await vi.waitFor(() => expect(useAccountStore.getState().getAccountById(ACCOUNT.id)).toMatchObject({ awaitingSignIn: true, isConnected: false }));
   await vi.waitFor(() => expect(useAuthStore.getState().isAuthenticated).toBe(false));
   expect(useAuthStore.getState().client).toBeNull();
   expect(useOfflineStore.getState().enabled).toEqual([ACCOUNT.id]);
+  expect(offline.order).not.toContain('wipe');
 });

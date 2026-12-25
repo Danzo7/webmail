@@ -1,27 +1,20 @@
 import { create } from 'zustand';
+import { registerAccountStore } from '@/lib/account-state-manager';
 import { debug } from '@/lib/debug';
 import { useAuthStore } from '@/stores/auth-store';
-import { stalwartJmap, requireResult, type JmapMethodCall, type JmapMethodResponse } from '@/lib/stalwart/jmap-passthrough';
+import { stalwartJmap, requireResult } from '@/lib/stalwart/jmap-passthrough';
+import type { JmapInvocation as JmapMethodCall, JmapInvocation as JmapMethodResponse } from '@/lib/stalwart/jmap-api';
 import { isStalwartJmapPassthroughEnabled } from '@/lib/stalwart/principal';
 import { getManagementCapability } from '@/lib/stalwart/management-capability';
 import { getActiveAccountSlot } from '@/lib/auth/active-account-slot';
-import { currentStoreEpoch } from '@/lib/store-epoch';
+import { currentStoreEpoch, setUntilSwitch } from '@/lib/store-epoch';
 import { accountSecurityHooks } from '@/lib/plugin-hooks';
 
 // Security hooks fire only once the server confirmed the change, and carry no
 // secrets: never a password, TOTP seed or code, or an app password value.
 
-/**
- * `Enabled` is the shape Stalwart 1.0.2 and later use: the cipher comes from
- * the public key. `Aes128` / `Aes256` are the per-account cipher choice of
- * Stalwart 1.0.0 and 1.0.1, which later versions reject.
- */
-export type EncryptionType = 'Disabled' | 'Enabled' | 'Aes128' | 'Aes256';
-
-/** True for the per-account cipher types of Stalwart before 1.0.2. */
-export function isLegacyEncryptionType(type: EncryptionType): type is 'Aes128' | 'Aes256' {
-  return type === 'Aes128' || type === 'Aes256';
-}
+/** With `Enabled`, the cipher comes from the public key. */
+export type EncryptionType = 'Disabled' | 'Enabled';
 
 export interface EncryptionAtRestConfig {
   type: EncryptionType;
@@ -38,13 +31,7 @@ export interface AppPasswordInfo {
   allowedIps: string[];
 }
 
-export interface ApiKeyInfo {
-  id: string;
-  description: string;
-  createdAt: string | null;
-  expiresAt: string | null;
-  allowedIps: string[];
-}
+export type ApiKeyInfo = AppPasswordInfo;
 
 export interface AppCredentialInput {
   description: string;
@@ -82,15 +69,10 @@ interface AccountSecurityState {
   // Encryption-at-rest
   encryptionConfig: EncryptionAtRestConfig;
   publicKeys: PublicKeyInfo[];
-  isLoadingCrypto: boolean;
-  isLoadingPublicKeys: boolean;
 
   // Profile
   displayName: string;
   emails: string[];
-  quota: number;
-  roles: string[];
-  isLoadingPrincipal: boolean;
 
   isSaving: boolean;
   error: string | null;
@@ -181,9 +163,7 @@ function credentialFromResult(raw: Record<string, unknown>): AppPasswordInfo {
 function publicKeyFromResult(raw: Record<string, unknown>, accountId: string): PublicKeyInfo {
   const emailAddresses = raw.emailAddresses && typeof raw.emailAddresses === 'object'
     ? Object.keys(raw.emailAddresses as Record<string, unknown>)
-    : Array.isArray(raw.emailAddresses)
-      ? raw.emailAddresses.map(String)
-      : [];
+    : [];
 
   return {
     id: String(raw.id ?? ''),
@@ -196,26 +176,39 @@ function publicKeyFromResult(raw: Record<string, unknown>, accountId: string): P
   };
 }
 
-function ipsToMap(ips?: string[]): Record<string, true> | undefined {
-  if (!ips || ips.length === 0) return undefined;
-  return Object.fromEntries(ips.map((ip) => [ip, true]));
+function toTrueMap(values?: string[]): Record<string, true> | undefined {
+  if (!values || values.length === 0) return undefined;
+  return Object.fromEntries(values.map((value) => [value, true]));
 }
 
-/** PublicKey properties Stalwart 1.0.2 and later take from the key itself. */
+/** PublicKey properties Stalwart takes from the key itself. */
 const SERVER_SET_KEY_PROPERTIES = ['emailAddresses', 'expiresAt'];
-
-function emailsToMap(emails?: string[]): Record<string, true> | undefined {
-  if (!emails || emails.length === 0) return undefined;
-  return Object.fromEntries(emails.map((email) => [email, true]));
-}
 
 function buildCreateBody(input: AppCredentialInput): Record<string, unknown> {
   const body: Record<string, unknown> = { description: input.description };
   if (input.expiresAt) body.expiresAt = input.expiresAt;
-  const allowed = ipsToMap(input.allowedIps);
+  const allowed = toTrueMap(input.allowedIps);
   if (allowed) body.allowedIps = allowed;
   return body;
 }
+
+/**
+ * The permissions Stalwart names when it refuses a credential, from its
+ * "You are not authorized to grant permissions: a, b, c and 3 more". Null for
+ * any other refusal.
+ */
+function refusedGrantPermissions(description: string | undefined): string[] | null {
+  const match = /^You are not authorized to grant permissions: (.+)$/.exec(description ?? '');
+  if (!match) return null;
+  return match[1].replace(/ and \d+ more$/, '').split(', ').map((name) => name.trim()).filter(Boolean);
+}
+
+/**
+ * Rounds of leaving out what the server refused. Stalwart names up to five
+ * per answer; a session that lacks more than this many is not one to make
+ * credentials from.
+ */
+const MAX_GRANT_ROUNDS = 10;
 
 type SetMethod = 'x:AppPassword/set' | 'x:ApiKey/set';
 
@@ -234,19 +227,35 @@ async function createCredential(
   try {
     const { accountId, request } = getManagementContext();
     const tmpId = 'new';
-    const responses = await request([
-      [method, { accountId, create: { [tmpId]: buildCreateBody(input) } }, '0'],
-    ]);
-    const result = requireResult<{
-      created?: Record<string, { id: string; secret: string; createdAt?: string }>;
-      notCreated?: Record<string, { type: string; description?: string }>;
-    }>(responses, method);
+    // Without `permissions` the credential gets all of the account's. A
+    // session that holds less (an OAuth sign-in without Stalwart's "full"
+    // scope) may not grant that, so leave out what the server names as
+    // refused and ask again (Stalwart's `Disable`).
+    const leftOut: Record<string, true> = {};
+    let created: { id: string; secret: string } | undefined;
+    for (let round = 0; !created; round++) {
+      const body = buildCreateBody(input);
+      if (round > 0) body.permissions = { '@type': 'Disable', permissions: { ...leftOut } };
+      const responses = await request([
+        [method, { accountId, create: { [tmpId]: body } }, '0'],
+      ]);
+      const result = requireResult<{
+        created?: Record<string, { id: string; secret: string; createdAt?: string }>;
+        notCreated?: Record<string, { type: string; description?: string }>;
+      }>(responses, method);
 
-    const notCreated = result.notCreated?.[tmpId];
-    if (notCreated) {
-      throw new Error(notCreated.description || notCreated.type || fallbackError);
+      const notCreated = result.notCreated?.[tmpId];
+      if (notCreated) {
+        const refused = notCreated.type === 'forbidden' && round < MAX_GRANT_ROUNDS
+          ? refusedGrantPermissions(notCreated.description)?.filter((name) => !leftOut[name])
+          : null;
+        if (!refused?.length) throw new Error(notCreated.description || notCreated.type || fallbackError);
+        for (const name of refused) leftOut[name] = true;
+        continue;
+      }
+      created = result.created?.[tmpId];
+      if (!created) break;
     }
-    const created = result.created?.[tmpId];
     if (!created?.id || !created.secret) {
       throw new Error(`Server did not return created credential`);
     }
@@ -298,12 +307,6 @@ async function removeCredential(
 }
 
 /**
- * A JMAP `/set` reports per-object failures (wrong current password, weak
- * password, …) inside `notUpdated` with an HTTP 200 — `stalwartJmap` does not
- * throw for these. Inspect the response and surface the server's message so the
- * UI doesn't report a failed change as successful.
- */
-/**
  * With TOTP on, Stalwart wants the current code for any password or OTP
  * change. Patch only `otpAuth/otpCode`: sending a whole `otpAuth` object
  * would reset `otpUrl` and switch TOTP off.
@@ -313,6 +316,12 @@ function otpCodePatch(otpCode: string | undefined): Record<string, string> {
   return code ? { 'otpAuth/otpCode': code } : {};
 }
 
+/**
+ * A JMAP `/set` reports per-object failures (wrong current password, weak
+ * password, …) inside `notUpdated` with an HTTP 200 — `stalwartJmap` does not
+ * throw for these. Inspect the response and surface the server's message so the
+ * UI doesn't report a failed change as successful.
+ */
 function requireAccountPasswordUpdate(responses: JmapMethodResponse[], fallbackError: string): void {
   const result = requireResult<{
     updated?: Record<string, unknown>;
@@ -329,17 +338,11 @@ type SecurityStateUpdate =
   | ((state: AccountSecurityState) => Partial<AccountSecurityState>);
 
 /**
- * A setter for one fetch that ignores its writes once the account-scoped
- * stores were cleared for another account (lib/store-epoch). Without it an
- * answer for the previous account landed on the next account's page, whose
- * "Remove" buttons then sent that account's credential ids to this one.
+ * A setter for one fetch (setUntilSwitch). With a plain one an answer for the
+ * previous account landed on the next account's page, whose "Remove" buttons
+ * then sent that account's credential ids to this one.
  */
-function setWhileCurrent(): (update: SecurityStateUpdate) => void {
-  const epoch = currentStoreEpoch();
-  return (update) => {
-    if (currentStoreEpoch() === epoch) useAccountSecurityStore.setState(update);
-  };
-}
+const setWhileCurrent = () => setUntilSwitch<SecurityStateUpdate>(useAccountSecurityStore.setState);
 
 export const useAccountSecurityStore = create<AccountSecurityState>()((set, get) => ({
   isStalwart: null,
@@ -355,13 +358,8 @@ export const useAccountSecurityStore = create<AccountSecurityState>()((set, get)
     encryptOnAppend: false,
     allowSpamTraining: false,
   },
-  isLoadingCrypto: false,
-  isLoadingPublicKeys: false,
   displayName: '',
   emails: [],
-  quota: 0,
-  roles: [],
-  isLoadingPrincipal: false,
   isSaving: false,
   error: null,
 
@@ -447,7 +445,7 @@ export const useAccountSecurityStore = create<AccountSecurityState>()((set, get)
 
   fetchCryptoInfo: async () => {
     const set = setWhileCurrent();
-    set({ isLoadingCrypto: true, error: null });
+    set({ error: null });
     try {
       const { accountId, request } = getManagementContext();
       const responses = await request([
@@ -469,9 +467,8 @@ export const useAccountSecurityStore = create<AccountSecurityState>()((set, get)
       const settings = result.list?.[0];
       const enc = settings?.encryptionAtRest ?? {};
 
-      // The backend returns type via "@type": "Disabled", "Enabled" (Stalwart
-      // 1.0.2 and later), or "Aes128" / "Aes256" (1.0.0 and 1.0.1)
-      const rawType = String(enc['@type'] ?? 'Disabled') as EncryptionType;
+      // The backend returns type via "@type": "Disabled" or "Enabled".
+      const rawType: EncryptionType = enc['@type'] === 'Enabled' ? 'Enabled' : 'Disabled';
       const publicKeyId = typeof enc.publicKey === 'string' ? enc.publicKey : null;
       const encryptOnAppend = Boolean(enc.encryptOnAppend);
       const allowSpamTraining = Boolean(enc.allowSpamTraining);
@@ -483,14 +480,10 @@ export const useAccountSecurityStore = create<AccountSecurityState>()((set, get)
           encryptOnAppend,
           allowSpamTraining,
         },
-        isLoadingCrypto: false,
       });
     } catch (error) {
       debug.error('Failed to fetch encryption settings:', error);
-      set({
-        isLoadingCrypto: false,
-        error: error instanceof Error ? error.message : 'Failed to fetch encryption settings',
-      });
+      set({ error: error instanceof Error ? error.message : 'Failed to fetch encryption settings' });
     }
   },
 
@@ -522,29 +515,12 @@ export const useAccountSecurityStore = create<AccountSecurityState>()((set, get)
         if (!publicKeyId) {
           throw new Error('A Public Key ID is required to enable encryption.');
         }
-        // Stalwart 1.0.2 replaced the per-account cipher (Aes128 / Aes256)
-        // with `Enabled`, and the server does not say which version it runs.
-        // Use the shape the server last reported, `Enabled` when unknown, and
-        // retry once with the other shape when the server refuses the type.
-        const legacyType = isLegacyEncryptionType(type) ? type : 'Aes256';
-        const current = get().encryptionConfig.type;
-        const shapes: EncryptionType[] = isLegacyEncryptionType(current)
-          ? [legacyType, 'Enabled']
-          : ['Enabled', legacyType];
-        const payload = (shape: EncryptionType) => ({
-          '@type': shape,
+        notUpdated = await send({
+          '@type': 'Enabled',
           publicKey: publicKeyId,
           encryptOnAppend,
           allowSpamTraining,
         });
-        const isTypeRefused = (err: SetError) =>
-          Boolean(err.properties?.includes('encryptionAtRest')) &&
-          (!err.description || err.description.includes('@type'));
-
-        notUpdated = await send(payload(shapes[0]));
-        if (notUpdated && isTypeRefused(notUpdated)) {
-          notUpdated = await send(payload(shapes[1]));
-        }
       }
 
       if (notUpdated) {
@@ -566,7 +542,7 @@ export const useAccountSecurityStore = create<AccountSecurityState>()((set, get)
 
   fetchPrincipal: async () => {
     const set = setWhileCurrent();
-    set({ isLoadingPrincipal: true, error: null });
+    set({ error: null });
     try {
       // Without the passthrough (operator switched it off, or the static Lite
       // build) the principal cannot be read at all; skip the round trip and
@@ -574,13 +550,12 @@ export const useAccountSecurityStore = create<AccountSecurityState>()((set, get)
       // demo has no server session either: the passthrough only answers
       // "Not authenticated" there.
       if (useAuthStore.getState().isDemoMode || !(await isStalwartJmapPassthroughEnabled())) {
-        set({ isLoadingPrincipal: false });
         return;
       }
       const { accountId, request } = getManagementContext();
       // The name comes from x:AccountSettings, which every user can read.
-      // x:Account/get (aliases, quota, roles) is admin-only; its "forbidden"
-      // arrives as the second response and leaves those fields unknown.
+      // x:Account/get (the aliases) is admin-only; its "forbidden"
+      // arrives as the second response and leaves them unknown.
       const responses = await request([
         ['x:AccountSettings/get', { accountId, ids: ['singleton'] }, 's'],
         ['x:Account/get', { accountId, ids: [accountId] }, '0'],
@@ -593,15 +568,12 @@ export const useAccountSecurityStore = create<AccountSecurityState>()((set, get)
         { type?: string; description?: string } | undefined;
       if (accountError) {
         debug.log('Principal not readable for this account, aliases unavailable:', accountError.type);
-        set({ isLoadingPrincipal: false });
         return;
       }
       const result = requireResult<{
         list: Array<{
           description?: string | null;
           aliases?: Record<string, { name?: string; domainId?: string; enabled?: boolean }>;
-          quotas?: { maxDiskQuota?: number };
-          roles?: { ['@type']?: string };
           name?: string;
           domainId?: string;
         }>;
@@ -613,12 +585,7 @@ export const useAccountSecurityStore = create<AccountSecurityState>()((set, get)
             .flatMap((a) => (a && a.enabled !== false && a.name ? [a.name] : []))
         : [];
       const primaryEmail = acc?.name ? [acc.name] : [];
-      set({
-        emails: [...primaryEmail, ...aliasAddresses],
-        quota: acc?.quotas?.maxDiskQuota ?? 0,
-        roles: acc?.roles?.['@type'] ? [acc.roles['@type']] : [],
-        isLoadingPrincipal: false,
-      });
+      set({ emails: [...primaryEmail, ...aliasAddresses] });
     } catch (error) {
       const msg = error instanceof Error ? error.message : 'Failed to fetch principal';
       // Non-admins usually cannot read their own Account object (no
@@ -626,14 +593,10 @@ export const useAccountSecurityStore = create<AccountSecurityState>()((set, get)
       // aliases simply stay unknown.
       if (isForbiddenError(error)) {
         debug.log('Principal not readable for this account, aliases unavailable:', msg);
-        set({ isLoadingPrincipal: false });
         return;
       }
       debug.error('Failed to fetch principal:', error);
-      set({
-        isLoadingPrincipal: false,
-        error: msg,
-      });
+      set({ error: msg });
     }
   },
 
@@ -789,7 +752,7 @@ export const useAccountSecurityStore = create<AccountSecurityState>()((set, get)
 
   fetchPublicKeys: async () => {
     const set = setWhileCurrent();
-    set({ isLoadingPublicKeys: true, error: null });
+    set({ error: null });
     try {
       const { accountId, request } = getManagementContext();
       const queryResponses = await request([
@@ -799,7 +762,7 @@ export const useAccountSecurityStore = create<AccountSecurityState>()((set, get)
       const queryResult = requireResult<{ ids: string[] }>(queryResponses, 'x:PublicKey/query');
 
       if (!queryResult.ids || queryResult.ids.length === 0) {
-        set({ publicKeys: [], isLoadingPublicKeys: false });
+        set({ publicKeys: [] });
         return;
       }
 
@@ -809,13 +772,10 @@ export const useAccountSecurityStore = create<AccountSecurityState>()((set, get)
       const getResult = requireResult<{ list: Array<Record<string, unknown>> }>(getResponses, 'x:PublicKey/get');
 
       const publicKeys = (getResult.list ?? []).map((key) => publicKeyFromResult(key, accountId));
-      set({ publicKeys, isLoadingPublicKeys: false });
+      set({ publicKeys });
     } catch (error) {
       debug.error('Failed to fetch public keys:', error);
-      set({
-        isLoadingPublicKeys: false,
-        error: error instanceof Error ? error.message : 'Failed to fetch public keys',
-      });
+      set({ error: error instanceof Error ? error.message : 'Failed to fetch public keys' });
     }
   },
 
@@ -830,12 +790,12 @@ export const useAccountSecurityStore = create<AccountSecurityState>()((set, get)
         key: input.key,
       };
 
-      // Stalwart 1.0.2 and later read the addresses and the expiry from the
+      // Stalwart reads the addresses and the expiry from the
       // key itself and refuse any value here ("Cannot modify server set
       // property"), even an empty one. They are only sent when a caller names
       // them, and both are dropped in one retry when the server refuses one
       // (Stalwart names only the first refused property).
-      const emailAddresses = emailsToMap(input.emailAddresses);
+      const emailAddresses = toTrueMap(input.emailAddresses);
       if (emailAddresses) createPayload.emailAddresses = emailAddresses;
 
       if (input.expiresAt) {
@@ -920,7 +880,6 @@ export const useAccountSecurityStore = create<AccountSecurityState>()((set, get)
     appPasswords: [],
     apiKeys: [],
     publicKeys: [],
-    isLoadingPublicKeys: false,
     isLoadingAuth: false,
     encryptionConfig: {
       type: 'Disabled',
@@ -928,13 +887,13 @@ export const useAccountSecurityStore = create<AccountSecurityState>()((set, get)
       encryptOnAppend: false,
       allowSpamTraining: false,
     },
-    isLoadingCrypto: false,
     displayName: '',
     emails: [],
-    quota: 0,
-    roles: [],
-    isLoadingPrincipal: false,
     isSaving: false,
     error: null,
   }),
 }));
+
+registerAccountStore('accountSecurity', {
+  clear: () => useAccountSecurityStore.getState().clearState(),
+});

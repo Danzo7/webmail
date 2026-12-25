@@ -1,23 +1,11 @@
-export interface SieveScript {
-  id: string;
-  name: string;
-  blobId: string;
-  isActive: boolean;
-}
-
-export interface SieveCapabilities {
-  implementation: string;
-  maxSizeScript: number;
-  sieveExtensions: string[];
-  notificationMethods: string[];
-  externalLists: string[];
-  /** RFC 9661: redirects run per message; extra ones are skipped silently. */
-  maxNumberRedirects?: number | null;
-}
-
 export type FilterConditionField =
   | 'from' | 'to' | 'cc' | 'subject' | 'header' | 'size' | 'body'
   | 'attachment'
+  // The address the server delivers to (the envelope recipient, RCPT TO),
+  // also for Bcc and list mail. Sieve `envelope "to"`; the comparators are
+  // address_is, domain_is and contains. Delivered mail does not keep it, so
+  // these rules act on new mail only.
+  | 'delivered_to'
   // Every message (Sieve `true`): no value, and always the comparator 'any'.
   | 'all';
 
@@ -41,9 +29,11 @@ export type FilterComparator =
   //                joanna@acme.com)
   //   domain_is  → the domain part equals `value` (acme.com, but neither
   //                sub.acme.com nor acme.com.evil)
+  //   address_contains → the address contains `value` (example finds
+  //                news@example.org, but not "Example" <help@test.invalid>)
   // Older Bulwark versions read these as `header :contains`, so a script
   // they save keeps working, only less strictly.
-  | 'address_is' | 'domain_is'
+  | 'address_is' | 'domain_is' | 'address_contains'
   // For field === 'all': any message at all.
   | 'any';
 
@@ -144,12 +134,20 @@ export interface VacationAudience {
   only: 'internal' | 'external';
   /** The account's own domains (from its identities) when it was saved. */
   domains: string[];
+  /**
+   * The auto-reply's period when it was saved, as for FilterRule.activeFrom.
+   * Only kept where the senders are told apart around the include of
+   * Stalwart's "managed": outside the period that script answers nobody, and
+   * its include runs for every sender.
+   */
+  activeFrom?: string;
+  activeUntil?: string;
 }
 
 export interface FilterMetadata {
   /**
-   * 2 once a rule has a period or the vacation's forwarding or recipients are
-   * stored. Older builds only take version 1 as their own and would write
+   * 2 once a rule has a period, a regex or a "Delivered to" condition, or the
+   * vacation's forwarding or recipients are stored. Older builds only take version 1 as their own and would write
    * such a script back without these fields; anything else they leave alone.
    */
   version: 1 | 2;
@@ -160,7 +158,8 @@ export interface FilterMetadata {
   /** See VacationForward; kept while switched off, so the card remembers it. */
   vacationForward?: VacationForward;
   /**
-   * The script runs the server-managed "vacation" script via `include`.
+   * The script runs the server's vacation script ("vacation", or "managed"
+   * on Stalwart 1.2) via `include`.
    * Servers like Stalwart keep one active script, so a VacationResponse
    * that activates its own script would otherwise switch the filters off.
    */

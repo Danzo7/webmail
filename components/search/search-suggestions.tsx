@@ -2,8 +2,8 @@
 
 import { useEffect } from "react";
 import { useTranslations } from "next-intl";
-import { Clock, X } from "@/components/icons";
-import { cn } from "@/lib/utils";
+import { X, History } from "@/components/icons";
+import { cn } from "@/lib/cn";
 import { Avatar } from "@/components/ui/avatar";
 import { splitHighlight, type ContactSuggestion, type SearchSuggestion } from "@/lib/search-suggestions";
 
@@ -64,8 +64,6 @@ export function SearchSuggestions({
     }
   }, [id, selectedIndex]);
 
-  if (suggestions.length === 0) return null;
-
   const firstContactIndex = suggestions.findIndex((s) => s.kind === "contact");
   const hasRecent = suggestions.some((s) => s.kind === "recent");
 
@@ -84,14 +82,14 @@ export function SearchSuggestions({
 
         const heading =
           (i === 0 && hasRecent && suggestion.kind === "recent" && (
-            <div className="px-3 pt-1 pb-0.5 text-[0.6875rem] font-medium text-muted-foreground">
+            <div className="px-3 pt-1 pb-0.5 text-2xs font-medium text-muted-foreground">
               {t("suggestions_recent")}
             </div>
           )) ||
           (i === firstContactIndex && (
             <div
               className={cn(
-                "px-3 pt-1 pb-0.5 text-[0.6875rem] font-medium text-muted-foreground",
+                "px-3 pt-1 pb-0.5 text-2xs font-medium text-muted-foreground",
                 hasRecent && "mt-1 border-t border-border pt-2",
               )}
             >
@@ -113,7 +111,7 @@ export function SearchSuggestions({
                   onSelect(suggestion);
                 }}
               >
-                <Clock className="w-4 h-4 shrink-0 text-muted-foreground" aria-hidden />
+                <History className="w-4 h-4 shrink-0 text-muted-foreground" aria-hidden />
                 <HighlightedText text={suggestion.query} query={query} className="flex-1 truncate" />
                 <button
                   type="button"
@@ -154,7 +152,7 @@ export function SearchSuggestions({
                 onSelect(suggestion);
               }}
             >
-              <Avatar name={suggestion.name} email={suggestion.email} size="sm" className="shrink-0 w-6 h-6 text-[0.625rem]" />
+              <Avatar name={suggestion.name} email={suggestion.email} size="sm" className="shrink-0 w-6 h-6 text-3xs" />
               <span className="flex-1 min-w-0 flex items-baseline gap-1.5 overflow-hidden">
                 {suggestion.name ? (
                   <>
@@ -166,7 +164,7 @@ export function SearchSuggestions({
                   <HighlightedText text={suggestion.email} query={query} className="truncate" />
                 )}
               </span>
-              <span className="shrink-0 flex items-center gap-1 text-[0.6875rem]">
+              <span className="shrink-0 flex items-center gap-1 text-2xs">
                 <span className="px-1.5 py-0.5 rounded bg-primary/10 text-primary font-medium">{t("from")}</span>
                 <button
                   type="button"

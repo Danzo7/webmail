@@ -1,14 +1,13 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import * as browserNavigation from '@/lib/browser-navigation';
 import * as iframeBridge from '@/lib/iframe-bridge';
-import {
-  useAuthStore,
-  consumeSignedOut,
-  pickEndSessionSlot,
-  redirectToLogin,
-  saveRedirectAfterLogin,
-} from '../auth-store';
+import { registerComposeFlush, resetComposeFlushRegistry } from '@/lib/compose-flush-registry';
+import { useAuthStore } from '../auth-store';
+import { pickEndSessionSlot } from '../auth/slot-credentials';
+import { redirectToLogin, saveRedirectAfterLogin } from '../auth/login-redirect';
 import { useAccountStore, type AccountEntry } from '../account-store';
+import { usePolicyStore } from '../policy-store';
+import { consumeSignedOut } from '@/lib/auto-sso-guards';
 
 // Sign-out ordering and RP-initiated logout (#905).
 
@@ -64,6 +63,8 @@ function account(overrides: Partial<AccountEntry> = {}): AccountEntry {
 function signIn(accounts: AccountEntry[], activeId = accounts[0]?.id ?? null) {
   useAccountStore.setState({ accounts, activeAccountId: activeId, defaultAccountId: accounts[0]?.id ?? null });
   const active = accounts.find((a) => a.id === activeId);
+  // The organisation's policy is in: a signed-in page without one keeps asking for it.
+  usePolicyStore.setState({ loaded: true, source: 'server' });
   useAuthStore.setState({
     isAuthenticated: true,
     authMode: active?.authMode ?? 'oauth',
@@ -162,7 +163,7 @@ describe('single-account sign-out and the identity provider', () => {
     await useAuthStore.getState().logout();
 
     expect(replaceSpy).toHaveBeenCalledWith('/en/login');
-    expect(sessionStorage.getItem('signed_out')).toBe('true');
+    expect(consumeSignedOut()).toBe(true);
   });
 
   it.each([
@@ -382,20 +383,115 @@ describe('signing out of several accounts', () => {
     expect(replaceSpy).toHaveBeenCalledWith('/en/login');
   });
 
-  it('leaves every provider session alone for a sign-out the session limits made', async () => {
+  it('leaves every provider session alone for an idle sign-out and keeps the sign-in page', async () => {
+    const notifySpy = vi.spyOn(iframeBridge, 'notifyParent').mockImplementation(() => {});
     signIn([alice, bob, carol], 'carol');
     const { calls } = mockFetch({
       'DELETE /api/auth/session?all=true': () => ok(),
       'DELETE /api/auth/token?all=true': () => ok(),
     });
 
-    await useAuthStore.getState().logoutAll({ endProviderSession: false });
+    await useAuthStore.getState().logoutAll({ endProviderSession: false, keepLocalData: true, sessionLimit: true, reason: 'idle' });
 
     expect(calls).toEqual(['DELETE /api/auth/session?all=true', 'DELETE /api/auth/token?all=true']);
     expect(replaceSpy).toHaveBeenCalledWith('/en/login');
-    expect(useAccountStore.getState().accounts).toEqual([]);
-    // The login page shows the form rather than signing straight back in.
+    expect(useAccountStore.getState().accounts).toHaveLength(3);
+    expect(useAccountStore.getState().accounts.every((entry) => entry.awaitingSignIn && !entry.isConnected)).toBe(true);
     expect(consumeSignedOut()).toBe(true);
+    expect(notifySpy).toHaveBeenCalledWith('sso:logout', { reason: 'idle' });
+  });
+
+  it('allows auto-SSO and reports max-hours reason and draftsUnsaved to the embedding parent on max session-limit sign-out', async () => {
+    const notifySpy = vi.spyOn(iframeBridge, 'notifyParent').mockImplementation(() => {});
+    signIn([alice], 'alice');
+    mockFetch({
+      'DELETE /api/auth/session?all=true': () => ok(),
+      'DELETE /api/auth/token?all=true': () => ok(),
+    });
+
+    await useAuthStore.getState().logoutAll({
+      endProviderSession: false,
+      keepLocalData: true,
+      sessionLimit: true,
+      reason: 'max',
+      draftsUnsaved: true,
+    });
+
+    expect(consumeSignedOut()).toBe(false);
+    expect(notifySpy).toHaveBeenCalledWith('sso:logout', { reason: 'max', draftsUnsaved: true });
+  });
+
+  it('marks signed out and reports user reason on non-session-limit logoutAll and single-account logout', async () => {
+    const notifySpy = vi.spyOn(iframeBridge, 'notifyParent').mockImplementation(() => {});
+    signIn([alice], 'alice');
+    mockFetch({
+      'DELETE /api/auth/session?all=true': () => ok(),
+      'DELETE /api/auth/token?all=true': () => ok(),
+    });
+
+    await useAuthStore.getState().logoutAll({ endProviderSession: false });
+
+    expect(consumeSignedOut()).toBe(true);
+    expect(notifySpy).toHaveBeenCalledWith('sso:logout', { reason: 'user' });
+
+    notifySpy.mockClear();
+    signIn([alice], 'alice');
+    mockFetch({
+      'DELETE /api/auth/session?slot=0': () => ok(),
+      'DELETE /api/auth/token?slot=0&end_session=true': () => ok(),
+    });
+
+    await useAuthStore.getState().logout();
+
+    expect(consumeSignedOut()).toBe(true);
+    expect(notifySpy).toHaveBeenCalledWith('sso:logout', { reason: 'user' });
+  });
+
+  it('reports max reason when token renewal is refused for session max age, and omits user reason on generic expiry', async () => {
+    const refuseRenewal = (body: object) => mockFetch({
+      'PUT /api/auth/token?slot=0&force=true': () => ({
+        ok: false,
+        status: 401,
+        clone() { return this; },
+        json: async () => body,
+      }),
+      'DELETE /api/auth/session?slot=0': () => ok(),
+      'DELETE /api/auth/token?slot=0': () => ok(),
+    });
+    const notifySpy = vi.spyOn(iframeBridge, 'notifyParent').mockImplementation(() => {});
+    signIn([account()]);
+    refuseRenewal({ error: 'session_expired', maxHours: 8 });
+
+    await useAuthStore.getState().refreshAccessToken();
+    await vi.waitFor(() => expect(replaceSpy).toHaveBeenCalled());
+
+    expect(consumeSignedOut()).toBe(false);
+    expect(notifySpy).toHaveBeenCalledWith('sso:logout', { reason: 'max' });
+
+    notifySpy.mockClear();
+    replaceSpy.mockClear();
+    resetComposeFlushRegistry();
+    registerComposeFlush(async () => { throw new Error('draft save failed'); });
+    signIn([account()]);
+    refuseRenewal({ error: 'session_expired', maxHours: 8 });
+
+    await useAuthStore.getState().refreshAccessToken();
+    await vi.waitFor(() => expect(replaceSpy).toHaveBeenCalled());
+    resetComposeFlushRegistry();
+
+    expect(consumeSignedOut()).toBe(false);
+    expect(notifySpy).toHaveBeenCalledWith('sso:logout', { reason: 'max', draftsUnsaved: true });
+
+    notifySpy.mockClear();
+    replaceSpy.mockClear();
+    signIn([account()]);
+    refuseRenewal({ error: 'invalid_grant' });
+
+    await useAuthStore.getState().refreshAccessToken();
+    await vi.waitFor(() => expect(replaceSpy).toHaveBeenCalled());
+
+    expect(consumeSignedOut()).toBe(false);
+    expect(notifySpy).toHaveBeenCalledWith('sso:logout', {});
   });
 });
 

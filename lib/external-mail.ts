@@ -19,9 +19,12 @@ import { toAsciiDomain, toAsciiEmail } from '@/lib/idn';
 import { usePolicyStore } from '@/stores/policy-store';
 import { useAuthStore } from '@/stores/auth-store';
 import { TRUSTED_SENDERS_BOOK_NAME, useContactStore } from '@/stores/contact-store';
+import { isCollectedAddressesBook, isOnlyInBooks } from '@/lib/contacts/collected-addresses';
 import { policySubjectForClient } from '@/lib/admin/policy-subject';
 import type { PolicySubject } from '@/lib/admin/policy-scopes';
+import { subjectForAccount } from '@/lib/org/account-subjects';
 import { cachedIdentitiesForAccount } from '@/hooks/use-pro-multi-account-identities';
+import { isOtherAccount } from '@/lib/login-client';
 
 export type ExternalMailPolicy = OrganisationPolicy['externalMail'];
 
@@ -32,12 +35,16 @@ function bareAddress(address: string | null | undefined): string {
   return (bracket ? bracket[1] : raw).trim();
 }
 
-/** The domain of an address in lowercased ASCII form; '' without a usable one. */
-export function addressDomain(address: string | null | undefined): string {
+/** What stands behind the last "@" of an address, as written. */
+function writtenDomain(address: string | null | undefined): string {
   const bare = bareAddress(address);
   const at = bare.lastIndexOf('@');
-  if (at < 0) return '';
-  const domain = bare.slice(at + 1).trim().replace(/\.+$/, '');
+  return at < 0 ? '' : bare.slice(at + 1).trim().replace(/\.+$/, '');
+}
+
+/** The domain of an address in lowercased ASCII form; '' without a usable one. */
+export function addressDomain(address: string | null | undefined): string {
+  const domain = writtenDomain(address);
   return (domain && toAsciiDomain(domain)) || '';
 }
 
@@ -63,11 +70,14 @@ export function internalDomains(identityEmails: readonly string[], policyDomains
   return normalizeDomainList([...own, ...policyDomains]) ?? [];
 }
 
-/** Whether mail to this address leaves the organisation. An address without a domain isn't sendable and isn't counted. */
+/**
+ * Whether mail to this address leaves the organisation. An address without a
+ * domain isn't sendable and isn't counted. One whose domain can't be read
+ * (an `xn--` label that doesn't decode) is none of ours, so it is external.
+ */
 export function isExternalAddress(address: string, internal: readonly string[]): boolean {
   if (internal.length === 0) return false;
-  const domain = addressDomain(address);
-  return !!domain && !domainMatches(domain, internal);
+  return !!writtenDomain(address) && !domainMatches(addressDomain(address), internal);
 }
 
 export type RecipientField = 'to' | 'cc' | 'bcc';
@@ -98,7 +108,7 @@ export function externalRecipients(
       seen.add(key);
       if (!isExternalAddress(address, internal)) continue;
       if (trusted?.(key)) continue;
-      out.push({ address, domain: addressDomain(address), field });
+      out.push({ address, domain: addressDomain(address) || writtenDomain(address).toLowerCase(), field });
     }
   }
   return out;
@@ -165,11 +175,17 @@ function switchOnAnywhere(key: 'senderLabel' | 'recipientWarning'): boolean {
   return (raw.scopes ?? []).some((scope) => scope.policy.organisation?.externalMail?.[key] === true);
 }
 
-/** Whether `localAccountId` names another signed-in account than the active one. */
-export function isOtherAccount(localAccountId: string | null | undefined): localAccountId is string {
-  if (!localAccountId) return false;
-  const auth = useAuthStore.getState();
-  return localAccountId !== auth.activeAccountId && !!auth.getClientForAccount(localAccountId);
+/**
+ * The same for the account `localAccountId`, the active one without, from
+ * what is loaded already: identities nobody read yet are missing.
+ */
+export function loadedExternalMailContext(localAccountId: string | null | undefined): ExternalMailContext {
+  if (!isOtherAccount(localAccountId)) return activeExternalMailContext();
+  const { organisation } = usePolicyStore.getState().resolveFor(subjectForAccount(localAccountId));
+  return {
+    policy: (organisation ?? DEFAULT_ORGANISATION_POLICY).externalMail,
+    identityEmails: (cachedIdentitiesForAccount(localAccountId) ?? []).map((identity) => identity.email),
+  };
 }
 
 /**
@@ -213,15 +229,18 @@ export async function externalMailContextFor(
  * The addresses of the loaded contacts, as addressKey makes them. A card
  * that sits only in the "Trusted Senders" book is left out: that book is
  * the list of senders whose images load, not people the user writes to.
+ * So is one only in the "Collected Addresses" book: nobody chose to keep
+ * those, and trusting them would warn about a new address only once.
  */
 export function contactAddresses(): Set<string> {
   const { contacts, addressBooks, trustedSendersBookId } = useContactStore.getState();
-  const trustedBooks = new Set(addressBooks.filter((book) => book.name === TRUSTED_SENDERS_BOOK_NAME).map((book) => book.id));
-  if (trustedSendersBookId) trustedBooks.add(trustedSendersBookId);
+  const appBooks = new Set(addressBooks
+    .filter((book) => book.name === TRUSTED_SENDERS_BOOK_NAME || isCollectedAddressesBook(book))
+    .map((book) => book.id));
+  if (trustedSendersBookId) appBooks.add(trustedSendersBookId);
   const out = new Set<string>();
   for (const contact of contacts) {
-    const books = Object.keys(contact.addressBookIds ?? {}).filter((id) => contact.addressBookIds?.[id]);
-    if (books.length > 0 && books.every((id) => trustedBooks.has(id))) continue;
+    if (isOnlyInBooks(contact, appBooks)) continue;
     for (const entry of Object.values(contact.emails ?? {})) {
       const address = entry?.address?.trim();
       if (address) out.add(addressKey(address));

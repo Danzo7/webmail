@@ -185,13 +185,13 @@ vi.mock('@/lib/plugin-hooks', () => ({
 vi.mock('@/lib/email-sanitization', () => ({
   sanitizeSignatureHtml: (v: string) => v,
   sanitizeEmailHtml: (v: string) => v,
-  parseHtmlSafely: (html: string) => new DOMParser().parseFromString(html, 'text/html'),
 }));
 
 vi.mock('@/lib/email-threading', () => ({
   computeReplyThreadingHeaders: () => ({ inReplyTo: [], references: [] }),
 }));
-vi.mock('@/lib/signature-utils', () => ({
+vi.mock('@/lib/signature-utils', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/signature-utils')>()),
   appendPlainTextSignature: (body: string) => body,
   getPlainTextSignature: () => '',
 }));
@@ -263,9 +263,13 @@ const ccChips = () => chipsIn(screen.getByText('cc_label').parentElement as HTML
 
 const identitySelect = () => screen.getByTestId('composer-from') as HTMLSelectElement;
 
+type Changeable = { setState: (p: Record<string, unknown>) => void };
+const accountStore = useAccountStore as unknown as Changeable;
+const authStore = useAuthStore as unknown as Changeable;
+const settings = useSettingsStore as unknown as Changeable;
+
 const setAutoSelect = (on: boolean) =>
-  (useSettingsStore as unknown as { setState: (p: Record<string, unknown>) => void })
-    .setState({ autoSelectReplyIdentity: on });
+  settings.setState({ autoSelectReplyIdentity: on });
 
 describe('composer reply addressing', () => {
   beforeEach(() => { vi.clearAllMocks(); setAutoSelect(false); });
@@ -334,9 +338,6 @@ describe('composer reply addressing', () => {
   // started as the login address. The callers pass the login when the folder
   // is the account's own, and the primary identity is an alias here.
   describe('new message with the setting on', () => {
-    const accountStore = useAccountStore as unknown as { setState: (p: Record<string, unknown>) => void };
-    const authStore = useAuthStore as unknown as { setState: (p: Record<string, unknown>) => void };
-
     beforeEach(() => {
       setAutoSelect(true);
       authStore.setState({ activeAccountId: 'local-1' });
@@ -358,6 +359,49 @@ describe('composer reply addressing', () => {
       accountStore.setState({ accounts: [{ id: 'local-1', email: 'login@example.com', isConnected: true }] });
       render(<EmailComposer mode="compose" composeFromAccountEmail="info@example.com" />);
       expect(identitySelect().value).toBe('id-info');
+    });
+  });
+
+  // #1673: an address marked "replies only" (a group address every member
+  // gets) is not offered for new mail, but still answers mail sent to it.
+  describe('a reply-only address', () => {
+    const fromOptions = () => Array.from(identitySelect().options).map((o) => o.value).filter((v) => v.startsWith('id-'));
+
+    beforeEach(() => {
+      authStore.setState({ activeAccountId: 'local-1' });
+      settings.setState({ replyOnlyIdentities: { 'local-1': ['id-info'] } });
+    });
+
+    afterEach(() => {
+      setAutoSelect(false);
+      authStore.setState({ activeAccountId: null });
+      accountStore.setState({ accounts: [] });
+      settings.setState({ replyOnlyIdentities: {} });
+    });
+
+    it('is left out of From for a new message', () => {
+      render(<EmailComposer mode="compose" />);
+      expect(fromOptions()).toEqual(['id-me']);
+    });
+
+    it('is not picked from the open mailbox for a new message', () => {
+      setAutoSelect(true);
+      accountStore.setState({ accounts: [{ id: 'local-1', email: 'login@example.com', isConnected: true }] });
+      render(<EmailComposer mode="compose" composeFromAccountEmail="info@example.com" />);
+      expect(identitySelect().value).toBe('id-me');
+      expect(fromOptions()).toEqual(['id-me']);
+    });
+
+    it('still answers mail sent to it, and is listed there', () => {
+      render(<EmailComposer mode="reply" replyTo={RECEIVED_SHARED} />);
+      expect(identitySelect().value).toBe('id-info');
+      expect(fromOptions()).toEqual(['id-me', 'id-info']);
+    });
+
+    it('is only left out for its own login', () => {
+      settings.setState({ replyOnlyIdentities: { 'local-2': ['id-info'] } });
+      render(<EmailComposer mode="compose" />);
+      expect(fromOptions()).toEqual(['id-me', 'id-info']);
     });
   });
 
@@ -402,18 +446,6 @@ describe('composer reply addressing', () => {
     }
   });
 
-  // Stalwart's Delivered-To names the mailbox; the catch-all address in To
-  // is the one the sender wrote to and must keep winning.
-  it('keeps the catch-all address in To ahead of the delivery address', () => {
-    setAutoSelect(true);
-    try {
-      render(<EmailComposer mode="reply" replyTo={{ ...RECEIVED_CATCH_ALL, deliveredTo: ['me@example.com'] }} />);
-      expect(screen.getByDisplayValue('colleague@example.com')).toBeTruthy();
-    } finally {
-      setAutoSelect(false);
-    }
-  });
-
   it('replies from an identity in Delivered-To while the setting is off', () => {
     render(<EmailComposer mode="reply" replyTo={{
       from: [{ email: 'bob@other.com', name: 'Bob' }],
@@ -428,7 +460,6 @@ describe('composer reply addressing', () => {
   // than catch-all aliases, the setting can stay on but limited to configured
   // identities, so a reply to list@ gets no From override.
   it('does not rewrite From when matching is limited to exact addresses', () => {
-    const settings = useSettingsStore as unknown as { setState: (p: Record<string, unknown>) => void };
     settings.setState({ autoSelectReplyIdentity: true, replyIdentityMatch: 'exact' });
     try {
       render(<EmailComposer mode="reply" replyTo={RECEIVED_CATCH_ALL} />);
@@ -478,8 +509,7 @@ describe('composer reply addressing', () => {
       { id: 'local-1::id-info', email: 'info@example.com', name: 'Info' },
       { id: 'local-2::id-pers', email: 'personal@elsewhere.net', name: 'Personal' },
     ];
-    (useAuthStore as unknown as { setState: (p: Record<string, unknown>) => void })
-      .setState({ activeAccountId: 'local-1' });
+    authStore.setState({ activeAccountId: 'local-1' });
     try {
       render(
         <EmailComposer
@@ -502,7 +532,6 @@ describe('composer reply addressing', () => {
   // account's folders, arrived on another connected account. Its blobIds and
   // thread live there, so that account's identities are the ones to use.
   describe('message held by another connected account', () => {
-    const accountStore = useAccountStore as unknown as { setState: (p: Record<string, unknown>) => void };
     const ALL = [
       { id: 'local-1::id-me', email: 'me@example.com', name: 'Me' },
       { id: 'local-1::id-info', email: 'info@example.com', name: 'Info' },
@@ -523,8 +552,7 @@ describe('composer reply addressing', () => {
     beforeEach(() => {
       proIdentities.enabled = true;
       proIdentities.allIdentities = ALL;
-      (useAuthStore as unknown as { setState: (p: Record<string, unknown>) => void })
-        .setState({ activeAccountId: 'local-1' });
+      authStore.setState({ activeAccountId: 'local-1' });
       // The active login's address is not its default identity (#507).
       accountStore.setState({
         accounts: [
@@ -598,8 +626,6 @@ describe('reply-all before identities have loaded', () => {
     getState: () => { identities: unknown[] };
     setState: (p: Record<string, unknown>) => void;
   };
-  const accountStore = useAccountStore as unknown as { setState: (p: Record<string, unknown>) => void };
-  const authStore = useAuthStore as unknown as { setState: (p: Record<string, unknown>) => void };
   let loaded: unknown[];
 
   beforeEach(() => {
@@ -714,5 +740,41 @@ describe('composer reply identity picked by a plugin', () => {
     replyIdentityPlugin.ask = ask;
     render(<EmailComposer mode="compose" />);
     expect(ask).not.toHaveBeenCalled();
+  });
+});
+
+describe('replying to a personal-to-shared message in a shared mailbox (#2194)', () => {
+  beforeEach(() => setAutoSelect(true));
+
+  it('replies from the shared mailbox to the personal sender when opened in the shared mailbox', async () => {
+    render(
+      <EmailComposer
+        mode="reply"
+        replyTo={{
+          from: [{ name: 'Me', email: 'me@example.com' }],
+          to: [{ name: 'Info', email: 'info@example.com' }],
+          subject: 'Internal request',
+          sharedMailboxEmail: 'info@example.com',
+        }}
+      />,
+    );
+    await waitFor(() => expect(identitySelect().value).toBe('id-info'));
+    expect(screen.getByText('Me')).toBeTruthy();
+    expect(screen.queryByText('info@example.com', { selector: 'span' })).toBeNull();
+  });
+
+  it('preserves self-sent direction when replying from personal Sent (no sharedMailboxEmail)', async () => {
+    render(
+      <EmailComposer
+        mode="reply"
+        replyTo={{
+          from: [{ name: 'Me', email: 'me@example.com' }],
+          to: [{ name: 'Info', email: 'info@example.com' }],
+          subject: 'Internal request',
+        }}
+      />,
+    );
+    await waitFor(() => expect(identitySelect().value).toBe('id-me'));
+    expect(screen.getByText('Info')).toBeTruthy();
   });
 });

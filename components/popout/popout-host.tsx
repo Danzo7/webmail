@@ -10,14 +10,17 @@ import { useAuthStore } from "@/stores/auth-store";
 import { useEmailStore } from "@/stores/email-store";
 import { toast } from "@/stores/toast-store";
 import { discardWithUndo, openKeptDraft, showDraftSavedToast } from "@/lib/compose/draft-close-toast";
+import { noteDraftsDeleted } from "@/lib/compose/deleted-drafts";
 import { getDesktopBridge } from "@/lib/desktop/bridge";
 import { keepDiscarded, notifyDiscarded, reopenDiscarded, trashDiscardedDraft } from "@/lib/popout/discarded-undo";
-import { newPopoutId, openPopoutChannel, type PopoutChannel, type PopoutMessage, type PopoutSentNotice, type RescuedDraft, type SharedAccountSession } from "@/lib/popout/channel";
+import { openPopoutChannel, type PopoutChannel, type PopoutMessage, type PopoutSentNotice, type RescuedDraft, type SharedAccountSession } from "@/lib/popout/channel";
+import { holdPopoutReply, cancelPopoutReply } from "@/lib/outgoing/popout-reply";
 import { takeOverMoved } from "@/lib/popout/moved-undo";
 import { keepRescuedDraft } from "@/lib/popout/rescued-drafts";
 import { commitReturnedComposer, dropReturnedComposer, offerReturnedComposer } from "@/lib/popout/return-to-main";
 import { credentialFingerprint, sealFor } from "@/lib/popout/sealed";
 import { changesAnyType, subscribePushStateChanges } from "@/lib/push-events";
+import { generateUUID } from "@/lib/uuid";
 
 /** At most this often: a pop-out's autosave reports every few seconds. */
 const REFRESH_THROTTLE_MS = 1500;
@@ -88,7 +91,7 @@ export function PopoutHost() {
   useEffect(() => {
     if (!available) return;
     let channel: PopoutChannel | null = null;
-    const windowId = newPopoutId();
+    const windowId = generateUUID();
     let closing = false;
     const rescues = new Map<string, Promise<string | null>>();
 
@@ -108,6 +111,8 @@ export function PopoutHost() {
       const sessions = shareableSessions();
       if (sessions.length === 0 || isAppLockedNow()) return;
       const sealed = await sealFor(message.publicKey, { activeAccountId: useAuthStore.getState().activeAccountId, sessions });
+      // A request whose key seals nothing gets no answer.
+      if (!sealed) return;
       channel?.post({ type: "session-answer", requestId: message.requestId, sealed });
     };
 
@@ -142,13 +147,16 @@ export function PopoutHost() {
       releaseTimers.add(timer);
     };
 
-    const takeOverSent = (notice: PopoutSentNotice) => {
+    // True when this window writes the answered flag once the hold is over.
+    const takeOverSent = (notice: PopoutSentNotice): boolean => {
+      let flagged = false;
       const translate = tRef.current;
       // Its Undo time runs in the pop-out: Scheduled here leaves it out and
       // asks again once it went (compose-p3-9). It said "Scheduled 2" for
       // minutes in the desktop app.
       const holdClient = useAuthStore.getState().client;
       if (notice.releasesAt && notice.heldSubmissionId && holdClient) {
+        flagged = holdPopoutReply(notice, holdClient);
         useEmailStore.getState().noteUndoHold(holdClient, notice.heldSubmissionId, notice.releasesAt);
       } else if (notice.releasesAt) refreshScheduledAfter(notice.releasesAt);
       if (notice.filingError) toast.warning(translate("email_composer.send_filing_warning"));
@@ -159,6 +167,7 @@ export function PopoutHost() {
       if (notice.pendingUndoSend) useEmailStore.setState({ pendingUndoSend: notice.pendingUndoSend });
       else if (!notice.queued && !notice.scheduled && !notice.filingError && !notice.rejectedRecipients) toast.success(translate("notifications.email_sent"));
       refreshList();
+      return flagged;
     };
 
     const saveRescuedDraft = async (draft: RescuedDraft): Promise<string | null> => {
@@ -182,7 +191,7 @@ export function PopoutHost() {
     };
 
     const startRescue = (draft: RescuedDraft) => {
-      const claim = draft.rescueKey ?? newPopoutId();
+      const claim = draft.rescueKey ?? generateUUID();
       claimOnce(`bulwark-popout-rescue:${claim}`, async () => {
         const saved = saveRescuedDraft(draft);
         if (draft.rescueKey) {
@@ -200,8 +209,14 @@ export function PopoutHost() {
           break;
         case "sent":
           claimOnce(`bulwark-popout-sent:${message.requestId}`, () => {
-            channel?.post({ type: "sent-ack", requestId: message.requestId });
-            takeOverSent(message.notice);
+            // The answer says whether the flag is taken on too, so it comes
+            // after the hold is registered.
+            let flagged = false;
+            try {
+              flagged = takeOverSent(message.notice);
+            } finally {
+              channel?.post({ type: "sent-ack", requestId: message.requestId, flagged });
+            }
           });
           break;
         case "moved":
@@ -228,7 +243,10 @@ export function PopoutHost() {
                 toast.error(tr("email_composer.discard_signed_out"));
                 return;
               }
-              void login.deleteEmail(draftId, accountId).catch((error: unknown) => console.error("Failed to discard draft:", error));
+              void login.deleteEmail(draftId, accountId).then(
+                () => noteDraftsDeleted({ ids: [draftId], accountId, localAccountId }),
+                (error: unknown) => console.error("Failed to discard draft:", error),
+              );
             };
             const labels = {
               saved: tr("email_composer.draft_saved"),
@@ -251,6 +269,7 @@ export function PopoutHost() {
               void (async () => {
                 // A saved draft goes to Trash, where its attachments stay for Undo (lib/popout/discarded-undo.ts).
                 const trashed = draftId && await trashDiscardedDraft(login, { draftId, accountId }) ? { draftId, accountId } : undefined;
+                if (draftId) noteDraftsDeleted({ ids: [draftId], accountId, localAccountId });
                 const token = keepDiscarded(restore, login, trashed);
                 const shown = await notifyDiscarded(token, restore.initialData?.subject ?? "", labels);
                 // No word from the OS: the Undo has to be here, or the text is gone unsaid.
@@ -296,6 +315,7 @@ export function PopoutHost() {
           if (!closing) channel?.post({ type: "main-pong", windowId, accountIds: shareableSessions().map((session) => session.accountId) });
           break;
         case "mail-changed":
+          cancelPopoutReply(message);
           refreshList();
           break;
       }

@@ -1,21 +1,24 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAdminAuth, getClientIP } from '@/lib/admin/session';
 import { auditLog } from '@/lib/admin/audit';
-import { logger } from '@/lib/logger';
-import { storeUnavailableResponse } from '@/lib/admin/store-unavailable-response';
+import { storedDataUnavailableResponse } from '@/lib/stored-data-errors';
 import {
   getTheme,
   getThemeRegistry,
   saveTheme,
   deleteTheme as removeTheme,
   themeCSSResolver,
+  updateThemeMeta,
   type ServerTheme,
 } from '@/lib/admin/plugin-registry';
 import { forgetExtensionInPolicy } from '@/lib/admin/extension-cleanup';
 import { keptVersions, listHistory } from '@/lib/admin/extension-history';
+import { grantsAdded, grantsOf } from '@/lib/admin/extension-grants';
 
 import { readThemePackage } from '@/lib/extension-package';
-import { configReadOnlyResponse } from '@/lib/admin/config-read-only-response';
+import { configWriteErrorResponse } from '@/lib/admin/config-read-only-response';
+import { readJsonBody } from '@/lib/api/json-body';
+import { internalServerError, invalidJsonBody } from '@/lib/api/responses';
 
 /**
  * GET /api/admin/themes - List all admin-managed themes
@@ -34,15 +37,18 @@ export async function GET(request: NextRequest) {
       headers: { 'Cache-Control': 'no-store' },
     });
   } catch (error) {
-    const unavailable = storeUnavailableResponse(error);
+    const unavailable = storedDataUnavailableResponse(error);
     if (unavailable) return unavailable;
-    logger.error('Theme list error', { error: error instanceof Error ? error.message : 'Unknown error' });
-    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
+    return internalServerError('Theme list error', error);
   }
 }
 
 /**
  * POST /api/admin/themes - Upload and install a theme ZIP
+ *
+ * With the form field `review=1` nothing is saved: the answer says what the
+ * package is and whether it brings a skin the installed version doesn't
+ * have, which the page asks about first, as for a theme from the marketplace.
  */
 export async function POST(request: NextRequest) {
   try {
@@ -66,6 +72,16 @@ export async function POST(request: NextRequest) {
     const { manifest, css, skin, warnings } = read;
 
     const existing = await getTheme(manifest.id);
+    if (formData.get('review') === '1') {
+      return NextResponse.json({
+        review: {
+          name: manifest.name,
+          version: manifest.version,
+          ...(existing ? { installedVersion: existing.version } : {}),
+          added: grantsAdded(grantsOf(existing), { skin: skin !== null }),
+        },
+      });
+    }
     const now = new Date().toISOString();
     const theme: ServerTheme = {
       id: manifest.id,
@@ -74,6 +90,7 @@ export async function POST(request: NextRequest) {
       author: manifest.author,
       description: manifest.description || '',
       variants: manifest.variants,
+      ...(manifest.layout ? { layout: manifest.layout } : {}),
       enabled: existing?.enabled ?? true,
       ...(existing?.forceEnabled !== undefined ? { forceEnabled: existing.forceEnabled } : {}),
       installedAt: existing?.installedAt ?? now,
@@ -86,10 +103,9 @@ export async function POST(request: NextRequest) {
 
     return NextResponse.json({ theme, warnings });
   } catch (error) {
-    const readOnly = configReadOnlyResponse(error);
+    const readOnly = configWriteErrorResponse(error);
     if (readOnly) return readOnly;
-    logger.error('Theme install error', { error: error instanceof Error ? error.message : 'Unknown error' });
-    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
+    return internalServerError('Theme install error', error);
   }
 }
 
@@ -103,7 +119,9 @@ export async function PATCH(request: NextRequest) {
     if ('error' in result) return result.error;
 
     const ip = getClientIP(request);
-    const { id, enabled, forceEnabled } = await request.json();
+    const json = await readJsonBody(request);
+    if (json == null) return invalidJsonBody();
+    const { id, enabled, forceEnabled } = json;
 
     if (!id || typeof id !== 'string') {
       return NextResponse.json({ error: 'Missing theme id' }, { status: 400 });
@@ -116,7 +134,6 @@ export async function PATCH(request: NextRequest) {
     if (typeof enabled === 'boolean') updates.enabled = enabled;
     if (typeof forceEnabled === 'boolean') updates.forceEnabled = forceEnabled;
 
-    const { updateThemeMeta } = await import('@/lib/admin/plugin-registry');
     const updated = await updateThemeMeta(id, updates);
     if (!updated) {
       return NextResponse.json({ error: 'Theme not found' }, { status: 404 });
@@ -125,10 +142,9 @@ export async function PATCH(request: NextRequest) {
     await auditLog('theme.update', { id, ...updates }, ip);
     return NextResponse.json({ theme: updated });
   } catch (error) {
-    const readOnly = configReadOnlyResponse(error);
+    const readOnly = configWriteErrorResponse(error);
     if (readOnly) return readOnly;
-    logger.error('Theme update error', { error: error instanceof Error ? error.message : 'Unknown error' });
-    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
+    return internalServerError('Theme update error', error);
   }
 }
 
@@ -142,7 +158,9 @@ export async function DELETE(request: NextRequest) {
     if ('error' in result) return result.error;
 
     const ip = getClientIP(request);
-    const { id } = await request.json();
+    const json = await readJsonBody(request);
+    if (json == null) return invalidJsonBody();
+    const { id } = json;
 
     if (!id || typeof id !== 'string') {
       return NextResponse.json({ error: 'Missing theme id' }, { status: 400 });
@@ -157,9 +175,8 @@ export async function DELETE(request: NextRequest) {
     await auditLog('theme.delete', { id }, ip);
     return NextResponse.json({ success: true });
   } catch (error) {
-    const readOnly = configReadOnlyResponse(error);
+    const readOnly = configWriteErrorResponse(error);
     if (readOnly) return readOnly;
-    logger.error('Theme delete error', { error: error instanceof Error ? error.message : 'Unknown error' });
-    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
+    return internalServerError('Theme delete error', error);
   }
 }

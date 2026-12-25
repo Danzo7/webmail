@@ -89,7 +89,7 @@ describe('the folded column\'s drawer (default layout)', () => {
     expect(useUIStore.getState().compactSidebarExpanded).toBe(false);
   });
 
-  it('draws the collapse button with the sidebar\'s grey hover, in the drawer and docked alike', () => {
+  it('draws the collapse button with the pane hover, in the drawer and docked alike', () => {
     render(<Sidebar mailboxes={mailboxes} selectedMailbox="inbox" />);
     openFromAllFolders();
     const inDrawer = screen.getByTestId('sidebar-collapse').className;
@@ -98,20 +98,20 @@ describe('the folded column\'s drawer (default layout)', () => {
     render(<Sidebar mailboxes={mailboxes} selectedMailbox="inbox" />);
     const docked = screen.getByTestId('sidebar-collapse').className;
     for (const classes of [inDrawer, docked]) {
-      expect(classes).toContain('hover:bg-muted');
+      expect(classes).toContain('hover:bg-pane-hover');
       expect(classes).not.toContain('hover:bg-accent');
     }
     expect(inDrawer).toBe(docked);
   });
 
-  // RTL: globals.css mirrors the chevrons icons; a flip of their own as well would turn them back.
+  // RTL: globals.css mirrors the sidebar collapse icons; a flip of their own as well would turn them back.
   it('leaves the collapse arrows to the global RTL mirror, where the drawer comes from the right', () => {
     const arrow = () => screen.getByTestId('sidebar-collapse').querySelector('svg')!.getAttribute('class') ?? '';
     render(<Sidebar mailboxes={mailboxes} selectedMailbox="inbox" />);
-    expect(arrow()).toMatch(/tabler-icon-chevrons-(left|right)/);
+    expect(arrow()).toMatch(/tabler-icon-layout-sidebar-left-(collapse|expand)/);
     expect(arrow()).not.toMatch(/rtl:/);
     openFromAllFolders();
-    expect(arrow()).toMatch(/tabler-icon-chevrons-(left|right)/);
+    expect(arrow()).toMatch(/tabler-icon-layout-sidebar-left-(collapse|expand)/);
     expect(arrow()).not.toMatch(/rtl:/);
   });
 

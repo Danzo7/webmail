@@ -5,7 +5,7 @@ import { useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import { cn } from "@/lib/utils";
+import { cn } from "@/lib/cn";
 import { firstStrongDirection } from "@/lib/bidi";
 
 interface PromptDialogProps {
@@ -25,8 +25,6 @@ interface PromptDialogProps {
   validate?: (value: string) => string | null;
   /** Select only the part before the last dot ("report" of "report.pdf"), for file names. */
   selectBaseName?: boolean;
-  /** A third button at the start of the footer, e.g. "Remove link"; closes the dialog. */
-  extraAction?: { label: string; onClick: () => void };
   /**
    * Fixed text after the field, such as a file's extension. It can't be
    * edited, `validate` sees it after the value, and `onSubmit` gets the
@@ -55,7 +53,6 @@ export function PromptDialog({
   cancelText,
   validate,
   selectBaseName = false,
-  extraAction,
   suffix = "",
 }: PromptDialogProps) {
   const t = useTranslations("confirm_dialog");
@@ -105,22 +102,6 @@ export function PromptDialog({
       onSubmit={handleSubmit}
       footer={
         <>
-          {extraAction && (
-            <Button
-              type="button"
-              variant="ghost"
-              className="me-auto"
-              onClick={() => {
-                try {
-                  extraAction.onClick();
-                } finally {
-                  onClose();
-                }
-              }}
-            >
-              {extraAction.label}
-            </Button>
-          )}
           <Button type="button" variant="outline" onClick={onClose}>
             {resolvedCancelText}
           </Button>

@@ -18,7 +18,7 @@ vi.mock('next/server', () => {
   }
   return { NextResponse, NextRequest: class {} };
 });
-vi.mock('@/lib/stalwart/credentials', () => ({ getStalwartCredentials: vi.fn() }));
+vi.mock('@/lib/stalwart/credentials', () => ({ getLiveStalwartCredentials: vi.fn() }));
 
 const guardedFetch = vi.fn();
 vi.mock('@/lib/security/url-guard', async (importOriginal) => {
@@ -30,10 +30,10 @@ vi.mock('@/lib/security/url-guard', async (importOriginal) => {
 });
 
 import { POST } from '@/app/api/fetch-ical/route';
-import { getStalwartCredentials } from '@/lib/stalwart/credentials';
+import { getLiveStalwartCredentials } from '@/lib/stalwart/credentials';
 import { DisallowedUrlError } from '@/lib/security/url-guard';
 
-const mockCreds = getStalwartCredentials as unknown as Mock;
+const mockCreds = getLiveStalwartCredentials as unknown as Mock;
 
 type RouteResponse = { status: number; headers: Headers; body: unknown; json?: () => Promise<unknown> };
 
@@ -52,11 +52,48 @@ describe('POST /api/fetch-ical', () => {
   beforeEach(() => {
     mockCreds.mockReset();
     guardedFetch.mockReset();
+    vi.stubEnv('ICAL_ALLOWED_LOCAL_ORIGINS', '');
     mockCreds.mockResolvedValue({ serverUrl: 'https://mail.example.com', authHeader: 'Basic x', username: 'u' });
   });
 
   afterEach(() => {
     vi.unstubAllEnvs();
+  });
+
+  it('applies the configured allowlist to any signed-in user', async () => {
+    vi.stubEnv('ICAL_ALLOWED_LOCAL_ORIGINS', 'http://10.0.0.5:8080');
+    guardedFetch.mockResolvedValueOnce(ics());
+    const res = await POST(makeReq({ url: 'http://10.0.0.5:8080/feed.ics' }));
+    expect(res.status).toBe(200);
+    expect(guardedFetch).toHaveBeenCalledTimes(1);
+    expect(guardedFetch.mock.calls[0][0]).toBe('http://10.0.0.5:8080/feed.ics');
+    expect(guardedFetch.mock.calls[0][2]).toEqual({ allowedPrivateUrls: ['http://10.0.0.5:8080'] });
+  });
+
+  it('guards redirects even when the first URL is allowlisted', async () => {
+    vi.stubEnv('ICAL_ALLOWED_LOCAL_ORIGINS', 'http://10.0.0.5:8080');
+    guardedFetch.mockResolvedValueOnce(new Response(null, {
+      status: 302, headers: { location: 'http://10.0.0.6:8080/feed.ics' },
+    }));
+    guardedFetch.mockRejectedValueOnce(new DisallowedUrlError('http://10.0.0.6:8080/feed.ics'));
+    const res = await POST(makeReq({ url: 'http://10.0.0.5:8080/feed.ics' }));
+    expect(res.status).toBe(400);
+    expect(guardedFetch).toHaveBeenCalledTimes(2);
+    expect(guardedFetch.mock.calls[0][2]).toEqual({ allowedPrivateUrls: ['http://10.0.0.5:8080'] });
+    expect(guardedFetch.mock.calls[1][2]).toEqual({ allowedPrivateUrls: ['http://10.0.0.5:8080'] });
+    expect(guardedFetch.mock.calls[1][0]).toBe('http://10.0.0.6:8080/feed.ics');
+  });
+
+  it('hands back only calendars from a listed origin, not its other pages', async () => {
+    vi.stubEnv('ICAL_ALLOWED_LOCAL_ORIGINS', 'http://10.0.0.5:8080');
+    guardedFetch.mockResolvedValueOnce(new Response('<html>router admin</html>', { status: 200, headers: { 'content-type': 'text/html' } }));
+    const res = await POST(makeReq({ url: 'http://10.0.0.5:8080/admin' }));
+    expect(res.status).toBe(502);
+    expect(await (res as RouteResponse).json!()).toEqual({ error: 'The address did not answer with a calendar' });
+
+    // A public feed is passed on as it comes, as before.
+    guardedFetch.mockResolvedValueOnce(new Response('not a calendar', { status: 200 }));
+    expect((await POST(makeReq({ url: 'https://example.com/feed.ics' }))).status).toBe(200);
   });
 
   describe('response size limit (#692)', () => {
@@ -159,6 +196,13 @@ describe('POST /api/fetch-ical', () => {
     expect(firstInit.headers.Authorization).toBe(`Basic ${Buffer.from('user:pw').toString('base64')}`);
     expect(secondUrl).toBe('https://cdn.example.net/feed.ics');
     expect(secondInit.headers.Authorization).toBeUndefined();
+  });
+
+  it('sends a password with a percent sign as it was typed', async () => {
+    guardedFetch.mockResolvedValueOnce(ics());
+    const res = await POST(makeReq({ url: 'https://user:50%off@calendar.example.com/feed.ics' }));
+    expect(res.status).toBe(200);
+    expect(guardedFetch.mock.calls[0][1].headers.Authorization).toBe(`Basic ${Buffer.from('user:50%off').toString('base64')}`);
   });
 
   it('maps a non-2xx upstream to 502', async () => {

@@ -1,17 +1,19 @@
 "use client";
 
 import { MoveButtons } from "@/components/ui/move-buttons";
+import { useListReorder, type ListRowDragProps } from "@/hooks/use-list-reorder";
 import React, { useEffect, useRef, useState } from "react";
-import { useTranslations } from "next-intl";
+import { useLocale, useTranslations } from "next-intl";
 import { toast } from "@/stores/toast-store";
+import { useSettingsStore } from "@/stores/settings-store";
+import { usePolicyStore } from "@/stores/policy-store";
 import {
-  useSettingsStore,
   KEYWORD_PALETTE,
   KEYWORD_PALETTE_ROWS,
   getKeywordVisibility,
   type KeywordDefinition,
   type KeywordVisibility,
-} from "@/stores/settings-store";
+} from "@/stores/settings-keywords";
 import { useAuthStore } from "@/stores/auth-store";
 import { useEmailStore } from "@/stores/email-store";
 import { useFilterStore } from "@/stores/filter-store";
@@ -19,7 +21,8 @@ import { SettingsSection, SettingItem, ToggleSwitch, Select, AdvancedOnly } from
 import { Plus, Pencil, Trash2, GripVertical, Check, X, Loader2, Search } from "@/components/icons";
 import { Button } from "@/components/ui/button";
 import { IconButton } from "@/components/ui/icon-button";
-import { cn } from "@/lib/utils";
+import { cn } from "@/lib/cn";
+import { isComposingKey } from '@/lib/composing-key';
 import { KEYWORD_PREFIX } from "@/lib/thread-utils";
 import { findUnrecognizedKeywords, type UnrecognizedKeyword } from "@/lib/keyword-discovery";
 import {
@@ -31,10 +34,12 @@ import {
   isKeywordNameTaken,
   type KeywordNode,
   MAX_KEYWORD_ID_LENGTH,
+  sortKeywordsByName,
 } from "@/lib/keyword-nesting";
 import { formatKeyword } from "@/lib/keyword-format";
 import { TagBadge } from "@/components/email/tag-badge";
 import { isHexTagColor, parseHexColor } from "@/lib/tag-hex-color";
+import { moveItem } from "@/lib/move-item";
 
 /**
  * Lighter, base and darker shade of each hue, one row per shade. With
@@ -150,10 +155,7 @@ function KeywordRow({
   onEdit,
   onDelete,
   onVisibilityChange,
-  onDragStart,
-  onDragOver,
-  onDrop,
-  onDragEnd,
+  dragProps,
   isDragOver,
   isDragging,
   index,
@@ -165,10 +167,7 @@ function KeywordRow({
   onEdit: () => void;
   onDelete: () => void;
   onVisibilityChange: (visibility: KeywordVisibility) => void;
-  onDragStart: () => void;
-  onDragOver: (e: React.DragEvent) => void;
-  onDrop: () => void;
-  onDragEnd: () => void;
+  dragProps: ListRowDragProps;
   isDragOver: boolean;
   isDragging: boolean;
   index: number;
@@ -189,21 +188,18 @@ function KeywordRow({
 
   return (
     <div
-      draggable
-      onDragStart={onDragStart}
-      onDragOver={onDragOver}
-      onDrop={onDrop}
-      onDragEnd={onDragEnd}
+      {...dragProps}
       className={cn(
-        "flex flex-wrap items-center gap-x-3 gap-y-2 py-2.5 px-3 rounded-md border bg-background group transition-opacity sm:flex-nowrap",
+        // A plain row like the folder list above it, not a box.
+        "flex flex-wrap items-center gap-x-3 gap-y-2 py-1.5 px-3 rounded-md group transition-opacity @lg:flex-nowrap hover:bg-muted/50",
         isDragging ? "opacity-40" : "opacity-100",
-        isDragOver ? "border-primary" : "border-border"
+        isDragOver && "bg-accent"
       )}
     >
-      <GripVertical className="w-4 h-4 text-muted-foreground opacity-0 group-hover:opacity-50 cursor-grab max-sm:hidden" />
+      <GripVertical className="w-4 h-4 text-muted-foreground opacity-0 group-hover:opacity-50 cursor-grab @max-lg:hidden" />
       {/* On a phone the name gets a line of its own, the controls wrap under it. */}
       <div
-        className="flex min-w-0 flex-1 max-sm:basis-full"
+        className="flex min-w-0 flex-1 @max-lg:basis-full"
         title={showAdvanced ? KEYWORD_PREFIX + keyword.id : undefined}
       >
         <TagBadge tagId={keyword.id} variant="badge" className="text-xs" />
@@ -302,6 +298,7 @@ function KeywordEditForm({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (isComposingKey(e)) return;
     if (e.key === "Enter") handleSave();
     // Like folders, calendars and address books: Escape cancels.
     if (e.key === "Escape") {
@@ -439,7 +436,7 @@ function UnrecognizedKeywordRow({
           placeholder={t("label_placeholder")}
           maxLength={30}
           aria-label={t("label_field")}
-          onKeyDown={(e) => e.key === "Enter" && canAdd && onAdd()}
+          onKeyDown={(e) => e.key === "Enter" && !isComposingKey(e) && canAdd && onAdd()}
         />
         <button
           type="button"
@@ -518,6 +515,11 @@ function UnrecognizedKeywords() {
         },
       });
       if (controller.signal.aborted) return;
+      // Not one message read: the scan failed, there is no part to show.
+      if (!result.complete && result.scanned === 0) {
+        setError(true);
+        return;
+      }
       setScan({
         found: findUnrecognizedKeywords(result.keywords, emailKeywords, nestedTags),
         complete: result.complete,
@@ -629,46 +631,21 @@ function UnrecognizedKeywords() {
 export function KeywordSettings() {
   const t = useTranslations("settings.keywords");
   const tNotifications = useTranslations("notifications");
+  const locale = useLocale();
   const { emailKeywords, nestedTags, addKeyword, updateKeyword, renameKeyword, removeKeyword, reorderKeywords, updateSetting } =
     useSettingsStore();
+  const nestingLocked = usePolicyStore((s) => s.isSettingLocked("nestedTags"));
+  const nestingHidden = usePolicyStore((s) => s.isSettingHidden("nestedTags"));
   const { client } = useAuthStore();
   const { fetchTagCounts } = useEmailStore();
   const renameKeywordInFilters = useFilterStore((state) => state.renameKeywordInFilters);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [isAdding, setIsAdding] = useState(false);
   const [isMigrating, setIsMigrating] = useState(false);
-  const [dragIndex, setDragIndex] = useState<number | null>(null);
-  const [dragOverIndex, setDragOverIndex] = useState<number | null>(null);
 
   const existingIds = emailKeywords.map((k) => k.id);
 
-  const handleDragStart = (index: number) => {
-    setDragIndex(index);
-  };
-
-  const handleDragOver = (e: React.DragEvent, index: number) => {
-    e.preventDefault();
-    if (index !== dragOverIndex) setDragOverIndex(index);
-  };
-
-  const moveKeyword = (from: number, to: number) => {
-    if (from === to || to < 0 || to >= emailKeywords.length) return;
-    const reordered = [...emailKeywords];
-    const [moved] = reordered.splice(from, 1);
-    reordered.splice(to, 0, moved);
-    reorderKeywords(reordered);
-  };
-
-  const handleDrop = (index: number) => {
-    if (dragIndex !== null) moveKeyword(dragIndex, index);
-    setDragIndex(null);
-    setDragOverIndex(null);
-  };
-
-  const handleDragEnd = () => {
-    setDragIndex(null);
-    setDragOverIndex(null);
-  };
+  const reorder = useListReorder(emailKeywords.length, (from, to) => reorderKeywords(moveItem(emailKeywords, from, to)));
 
   const handleAdd = (keyword: KeywordDefinition) => {
     addKeyword(keyword);
@@ -761,18 +738,37 @@ export function KeywordSettings() {
     });
   };
 
-  const handleVisibilityChange = (id: string, visibility: KeywordVisibility) => {
-    updateKeyword(id, { visibility });
+  // A one-off sort: the result is the manual order from then on, so dragging
+  // and the move buttons go on working, and Undo puts the old order back.
+  const sortedKeywords = sortKeywordsByName(emailKeywords, locale);
+  const alreadySorted = sortedKeywords.every((keyword, index) => keyword === emailKeywords[index]);
+  const handleSort = () => {
+    const before = useSettingsStore.getState().emailKeywords.map((k) => k.id);
+    reorderKeywords(sortKeywordsByName(useSettingsStore.getState().emailKeywords, locale));
+    toast.success(t("sorted"), {
+      action: {
+        label: tNotifications("rule_undo"),
+        onClick: () => {
+          // Tags added or deleted since stay as they are now.
+          const now = useSettingsStore.getState().emailKeywords;
+          const rank = new Map(before.map((id, index) => [id, index]));
+          const position = (id: string) => rank.get(id) ?? before.length;
+          reorderKeywords([...now].sort((a, b) => position(a.id) - position(b.id)));
+        },
+      },
+    });
   };
 
   return (
     <SettingsSection id="tags" title={t("title")} description={t("description")}>
-      <SettingItem label={t("nesting.label")} description={t("nesting.description")}>
+      {!nestingHidden && (
+      <SettingItem label={t("nesting.label")} description={t("nesting.description")} locked={nestingLocked}>
         <ToggleSwitch
           checked={nestedTags}
           onChange={(checked) => updateSetting("nestedTags", checked)}
         />
       </SettingItem>
+      )}
 
       <div className="space-y-2">
         {isMigrating && (
@@ -805,16 +801,13 @@ export function KeywordSettings() {
                 setIsAdding(false);
               }}
               onDelete={() => handleDelete(keyword.id)}
-              onVisibilityChange={(visibility) => handleVisibilityChange(keyword.id, visibility)}
-              onDragStart={() => handleDragStart(index)}
-              onDragOver={(e) => handleDragOver(e, index)}
-              onDrop={() => handleDrop(index)}
-              onDragEnd={handleDragEnd}
-              isDragOver={dragOverIndex === index && dragIndex !== index}
-              isDragging={dragIndex === index}
+              onVisibilityChange={(visibility) => updateKeyword(keyword.id, { visibility })}
+              dragProps={reorder.rowProps(index)}
+              isDragOver={reorder.dragOverIndex === index && reorder.dragIndex !== index}
+              isDragging={reorder.dragIndex === index}
               index={index}
               count={emailKeywords.length}
-              onMove={moveKeyword}
+              onMove={reorder.move}
             />
           )
         )}
@@ -828,7 +821,7 @@ export function KeywordSettings() {
             onCancel={() => setIsAdding(false)}
           />
         ) : (
-          <div className="flex items-center gap-2 pt-1">
+          <div className="flex flex-wrap items-center gap-2 pt-1">
             <Button
               variant="outline"
               size="sm"
@@ -841,6 +834,18 @@ export function KeywordSettings() {
               <Plus />
               {t("add_keyword")}
             </Button>
+            {emailKeywords.length > 1 && (
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={handleSort}
+                disabled={alreadySorted}
+                className="text-muted-foreground hover:text-foreground"
+                data-testid="tags-sort-az"
+              >
+                {t("sort_az")}
+              </Button>
+            )}
           </div>
         )}
       </div>

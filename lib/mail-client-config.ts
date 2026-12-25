@@ -2,13 +2,15 @@
  * Server settings for other mail apps (Thunderbird, Apple Mail, Outlook,
  * phone apps), read from the mail server's Mozilla autoconfig document.
  *
- * Stalwart 0.16 and 1.0 both serve
+ * Stalwart serves
  * `/.well-known/autoconfig/mail/config-v1.1.xml?emailaddress=<address>`
  * without sign-in and with `Access-Control-Allow-Origin: *`, so the page reads
  * it directly from the server it is signed in to. No other host is asked.
  */
 
 import { desktopJmapBase } from '@/lib/desktop/jmap-route';
+import { parseXmlData } from '@/lib/xml-scan';
+import { parseHttpUrl } from '@/lib/http-url';
 
 export type MailSocketSecurity = 'ssl' | 'starttls' | 'none';
 
@@ -47,13 +49,7 @@ function endpoint(el: Element | undefined): MailServerEndpoint | undefined {
 }
 
 function davUrl(raw: string | undefined): string | undefined {
-  if (!raw) return undefined;
-  try {
-    const url = new URL(raw);
-    return url.protocol === 'https:' || url.protocol === 'http:' ? url.toString() : undefined;
-  } catch {
-    return undefined;
-  }
+  return parseHttpUrl(raw ?? '')?.href;
 }
 
 /**
@@ -80,14 +76,13 @@ function fillPlaceholders(value: string | undefined, emailAddress: string | unde
  * username placeholders.
  */
 export function parseMailClientConfig(xml: string, emailAddress?: string): MailClientConfig | null {
-  let doc: Document;
+  let doc: Document | null;
   try {
-    doc = new DOMParser().parseFromString(xml, 'application/xml');
+    doc = parseXmlData(xml);
   } catch {
     return null;
   }
-  if (doc.getElementsByTagName('parsererror').length > 0) return null;
-  const root = doc.documentElement;
+  const root = doc?.documentElement;
   if (!root || root.nodeName !== 'clientConfig') return null;
 
   const incoming = Array.from(root.getElementsByTagName('incomingServer'));

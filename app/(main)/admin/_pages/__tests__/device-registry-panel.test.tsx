@@ -3,6 +3,9 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DeviceView } from '@/lib/devices/types';
 import { DeviceRegistryPanel } from '../device-registry-panel';
 
+// Admin texts come from the catalog (admin.*): render them in English.
+vi.mock('next-intl', async () => (await import('@/lib/__tests__/helpers/next-intl')).english());
+
 const device = (over: Partial<DeviceView>): DeviceView => ({
   id: `${'a'.repeat(64)}/${'b'.repeat(32)}`,
   userKey: 'a'.repeat(64),
@@ -65,6 +68,27 @@ describe('the registered devices', () => {
     await waitFor(() => expect(posts).toEqual([{ action: 'wipe-user', userKey: 'a'.repeat(64) }]));
   });
 
+  it('goes back a page when the last device of the last page is forgotten', async () => {
+    let all = Array.from({ length: 101 }, (_, i) => device({ id: `${'a'.repeat(64)}/${String(i).padStart(32, '0')}`, platform: `Device ${i}` }));
+    vi.stubGlobal('fetch', vi.fn(async (input: unknown, init?: RequestInit) => {
+      if (init?.method === 'POST') {
+        const { id } = JSON.parse(String(init.body)) as { id: string };
+        all = all.filter((d) => d.id !== id);
+        return new Response('{}', { status: 200 });
+      }
+      const offset = Number(new URL(String(input), 'https://x.example').searchParams.get('offset'));
+      return new Response(JSON.stringify({ devices: all.slice(offset, offset + 100), total: all.length }), { status: 200 });
+    }));
+    render(<DeviceRegistryPanel />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Next' }));
+    await screen.findByText('Device 100');
+    fireEvent.click(screen.getByTestId('device-forget'));
+    const dialog = await screen.findByRole('alertdialog').catch(() => screen.getByRole('dialog'));
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Forget' }));
+    await waitFor(() => expect(screen.getAllByTestId('device-row')).toHaveLength(100));
+    expect(screen.queryByTestId('devices-empty')).toBeNull();
+  });
+
   it('says a wipe is waiting and lets the admin take it back', async () => {
     rows = [device({ wipe: { requestedAt: '2026-11-03T11:00:00.000Z', by: 'admin' } })];
     render(<DeviceRegistryPanel />);
@@ -85,9 +109,25 @@ describe('the registered devices', () => {
     expect(screen.getByTestId('device-forget')).toBeTruthy();
   });
 
-  it('says so when nothing registered', async () => {
-    rows = [];
+  it('shows the result of the newest search when the first load answers last', async () => {
+    let releaseFirst: () => void = () => {};
+    vi.stubGlobal('fetch', vi.fn((input: unknown) => {
+      const url = String(input);
+      if (!url.includes('q=')) {
+        // The first load: everyone, answered only after the search.
+        return new Promise<Response>((resolve) => {
+          releaseFirst = () => resolve(new Response(JSON.stringify({ devices: [device({})], total: 1 }), { status: 200 }));
+        });
+      }
+      return Promise.resolve(new Response(JSON.stringify({ devices: [], total: 0 }), { status: 200 }));
+    }));
     render(<DeviceRegistryPanel />);
+    fireEvent.change(screen.getByTestId('devices-search'), { target: { value: 'nobody' } });
+    fireEvent.submit(screen.getByTestId('devices-search').closest('form')!);
     expect(await screen.findByTestId('devices-empty')).toBeTruthy();
+    releaseFirst();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.queryByTestId('device-row')).toBeNull();
+    expect(screen.getByTestId('devices-empty')).toBeTruthy();
   });
 });

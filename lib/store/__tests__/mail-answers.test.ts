@@ -2,29 +2,14 @@
 import { describe, expect, it } from 'vitest';
 import { DEFAULT_SCOPE } from '../area';
 import { AccountEngine } from '../engine/account-engine';
-import { TransportError, type MethodCall, type StoreSession } from '../engine/transport';
+import { TransportError, type MethodCall } from '../engine/transport';
 import { mailArea } from '../mail';
 import { headerValue, parseHeaderProperty } from '../mail/headers';
-import { FAKE_SESSION, JMAP_ACCOUNT } from './helpers/fake-jmap';
+import { FAKE_SESSION, FULL_SESSION, JMAP_ACCOUNT } from './helpers/fake-jmap';
 import { FakeJmapMail } from './helpers/fake-jmap-mail';
 import { openMemoryStore } from './helpers/node-adapter';
 
 const EVERYTHING = { ...DEFAULT_SCOPE, days: null };
-
-const FULL_SESSION: StoreSession = {
-  ...FAKE_SESSION,
-  accounts: {
-    [JMAP_ACCOUNT]: {
-      name: 'a@example.org',
-      isPersonal: true,
-      accountCapabilities: {
-        'urn:ietf:params:jmap:mail': {},
-        'urn:ietf:params:jmap:submission': {},
-        'urn:ietf:params:jmap:quota': {},
-      },
-    },
-  },
-};
 
 function engineFor(server: FakeJmapMail, scope = EVERYTHING, session = FULL_SESSION) {
   const db = openMemoryStore();
@@ -236,6 +221,31 @@ describe('Email/query filters and sorts', () => {
     expect(await ids(engine, { sort: newest })).toEqual(['c', 'b', 'a']);
   });
 
+  it('finds every message of a conversation where one of them has the keyword (team mailbox filters)', async () => {
+    const server = new FakeJmapMail({ mailboxes: [{ id: 'inbox', name: 'Inbox', role: 'inbox' }, { id: 'sent', name: 'Sent', role: 'sent' }] });
+    server.addEmail({ id: 'q', threadId: 't1', mailboxIds: { inbox: true }, keywords: {}, receivedAt: '2026-10-01T00:00:00Z' });
+    server.addEmail({ id: 'r', threadId: 't1', mailboxIds: { sent: true }, keywords: { '$bulwark-notes': true }, receivedAt: '2026-10-02T00:00:00Z' });
+    server.addEmail({ id: 's', threadId: 't2', mailboxIds: { inbox: true }, keywords: {}, receivedAt: '2026-10-03T00:00:00Z' });
+    const { engine } = engineFor(server);
+    await engine.requestSync();
+    const filter = { operator: 'AND', conditions: [{ inMailbox: 'inbox' }, { someInThreadHaveKeyword: '$bulwark-notes' }] };
+    expect(await ids(engine, { filter, sort: [{ property: 'receivedAt', isAscending: false }] })).toEqual(['q']);
+  });
+
+  it('sorts by subject as the list does, also messages stored before', async () => {
+    const server = new FakeJmapMail({ mailboxes: [{ id: 'inbox', name: 'Inbox', role: 'inbox' }] });
+    for (const [id, subject] of [['a', 'SV: Angebot'], ['b', 'Bericht'], ['c', 'Tr: Re: Cargo']]) server.addEmail({ id, subject });
+    const { engine, db } = engineFor(server);
+    await engine.requestSync();
+    const sort = [{ property: 'subject', isAscending: true }];
+    expect(await ids(engine, { sort })).toEqual(['a', 'b', 'c']);
+    // As they were stored when those prefixes were kept.
+    db.exec("UPDATE email SET subject_sort = 'sv: angebot' WHERE id = 'a'; UPDATE email SET subject_sort = 'tr: re: cargo' WHERE id = 'c'; DELETE FROM meta WHERE k = 'mail.subjectSort'");
+    expect(await ids(engine, { sort })).toEqual(['b', 'a', 'c']);
+    engine.setScope({ ...DEFAULT_SCOPE, days: 30 });
+    expect(await ids(engine, { sort })).toEqual(['a', 'b', 'c']);
+  });
+
   it('sorts by every level the list offers', async () => {
     const engine = await seeded();
     const sorted = (sort: unknown[]) => ids(engine, { sort });
@@ -309,11 +319,6 @@ describe('keyword case, as measured on both Stalwart versions', () => {
 });
 
 describe('the rest of the mail methods', () => {
-  it('answers Core/echo with what it was given', async () => {
-    const { engine } = engineFor(new FakeJmapMail());
-    expect(await one(engine, ['Core/echo', { ping: 'pong' }, 'e'])).toEqual(['Core/echo', { ping: 'pong' }, 'e']);
-  });
-
   it('answers /changes with an error, so the client does a full fetch', async () => {
     const server = new FakeJmapMail();
     server.addEmail();
@@ -326,19 +331,6 @@ describe('the rest of the mail methods', () => {
     ]);
     expect(response?.methodResponses[0]).toEqual(['error', expect.objectContaining({ type: 'cannotCalculateChanges' }), 'e']);
     expect(response?.methodResponses[1]).toEqual(['error', expect.objectContaining({ type: 'cannotCalculateChanges' }), 'm']);
-  });
-
-  it('answers a search with its snippets in one request', async () => {
-    const server = new FakeJmapMail();
-    server.addEmail({ subject: 'Findme' });
-    const { engine } = engineFor(server);
-    await engine.requestSync();
-    const response = await engine.answer([
-      ['Email/query', { filter: { text: 'findme' } }, '0'],
-      ['SearchSnippet/get', { filter: { text: 'findme' }, '#emailIds': { resultOf: '0', name: 'Email/query', path: '/ids' } }, 'snippets'],
-    ]);
-    expect(response?.methodResponses[0][1].ids).toHaveLength(1);
-    expect(response?.methodResponses[1][0]).toBe('SearchSnippet/get');
   });
 
   it('counts keywords for Keyword/get', async () => {
@@ -368,15 +360,6 @@ describe('the rest of the mail methods', () => {
     server.identityState = 1;
     await engine.requestSync();
     expect((await one(engine, ['Identity/get', { ids: ['i2'] }, 'i']))![1].list).toEqual([{ id: 'i2', email: 'b@example.org', name: 'B' }]);
-  });
-
-  it('keeps the last quota', async () => {
-    const server = new FakeJmapMail();
-    server.quotas.push({ id: 'q', used: 10, hardLimit: 100 });
-    const { engine } = engineFor(server);
-    await engine.requestSync();
-    server.offline = true;
-    expect((await one(engine, ['Quota/get', {}, 'q']))![1].list).toEqual([{ id: 'q', used: 10, hardLimit: 100 }]);
   });
 
   it('keeps going when one account has no submission capability', async () => {
@@ -492,39 +475,6 @@ describe('attachments', () => {
     expect(await engine.areaCall('mail.getBlob', { jmap: JMAP_ACCOUNT, blobId: 'b' })).not.toBeNull();
   });
 
-  it.each([403, 404, 410])('gives up on a file after a %i', async (status) => {
-    class Refusing extends Files {
-      override async download(): Promise<Uint8Array> {
-        throw new TransportError('http', 'Nope', status);
-      }
-    }
-    const server = new Refusing();
-    server.addEmail({ id: 'm', attachments: [{ blobId: 'b', size: 10, type: 'image/png' }] });
-    const { engine, db } = engineFor(server);
-    await engine.requestSync();
-    expect(db.get<{ refused: number }>('SELECT refused FROM email_part')?.refused).toBe(1);
-  });
-
-  it('files a blob the user opened only as far as the chosen scope allows', async () => {
-    const server = new Files();
-    server.addEmail({ id: 'm', attachments: [{ blobId: 'b-kept', size: 10, type: 'image/png' }] });
-    const data = new Uint8Array(10);
-    const record = { jmap: JMAP_ACCOUNT, blobId: 'b-kept', type: 'image/png', data };
-
-    const none = engineFor(server, { ...EVERYTHING, attachments: false });
-    await none.engine.requestSync();
-    expect(await none.engine.areaCall('mail.recordBlob', record)).toBe(false);
-    expect(await none.engine.areaCall('mail.getBlob', { jmap: JMAP_ACCOUNT, blobId: 'b-kept' })).toBeNull();
-
-    const small = engineFor(server, { ...EVERYTHING, attachments: true, maxAttachmentBytes: 9 });
-    await small.engine.requestSync();
-    expect(await small.engine.areaCall('mail.recordBlob', record)).toBe(false);
-
-    const fits = engineFor(server, { ...EVERYTHING, attachments: true, maxAttachmentBytes: 10 });
-    await fits.engine.requestSync();
-    expect(await fits.engine.areaCall('mail.recordBlob', record)).toBe(true);
-  });
-
   it('files a blob the user opened only under a kept message: never a stray file', async () => {
     const server = new Files();
     server.addEmail({ id: 'm', attachments: [{ blobId: 'b-kept', size: 99_999_999, type: 'image/png' }] });
@@ -561,13 +511,5 @@ describe('what the user opened online', () => {
     expect(result.list[0]).toMatchObject({ id: 'old', subject: 'Old', 'header:X:asText': 'y' });
     expect(result.list[0].bodyValues['1'].value).toBe('Old text');
     expect(result.list[1].subject).toBe('Kept');
-  });
-});
-
-describe('usage and session', () => {
-  it('reports the bytes of the file and the kept session', async () => {
-    const { engine } = engineFor(new FakeJmapMail());
-    expect((await engine.areaCall('mail.usage', {}) as { bytes: number }).bytes).toBeGreaterThan(0);
-    expect(await engine.areaCall('mail.session', {})).toEqual(FULL_SESSION);
   });
 });

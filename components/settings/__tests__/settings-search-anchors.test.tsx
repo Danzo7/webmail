@@ -3,6 +3,7 @@ import { act, render } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { NextIntlClientProvider } from 'next-intl';
 import en from '@/locales/en/common.json';
+import { getByPath } from '@/lib/get-by-path';
 
 // R-SET-5: every settings search result lands on a row of its page. This
 // renders every settings page in English, with the Advanced switch on and
@@ -16,6 +17,23 @@ import en from '@/locales/en/common.json';
 
 vi.unmock('next-intl');
 vi.mock('@/components/plugins/plugin-iframe-slot', () => ({ PluginIframeSlot: () => null }));
+// The messagePopouts variant: an installed app, where a message can open in a window of its own.
+const popouts = vi.hoisted(() => ({ on: false }));
+const lite = vi.hoisted(() => ({ on: false }));
+vi.mock('@/lib/lite', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/lite')>()),
+  get IS_LITE() { return lite.on; },
+}));
+vi.mock('@/hooks/use-popouts-available', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/hooks/use-popouts-available')>();
+  return {
+    ...actual,
+    usePopoutsAvailable: (kind?: 'compose' | 'message') => {
+      const real = actual.usePopoutsAvailable(kind);
+      return (popouts.on && kind === 'message') || real;
+    },
+  };
+});
 // Recover deleted items asks the server first; here it has the feature.
 vi.mock('@/hooks/use-deleted-items-recovery', async () => {
   const { useAuthStore } = await import('@/stores/auth-store');
@@ -36,11 +54,12 @@ const { useCalendarStore } = await import('@/stores/calendar-store');
 const { useContactStore } = await import('@/stores/contact-store');
 const { useEmailStore } = await import('@/stores/email-store');
 const { useAccountStore } = await import('@/stores/account-store');
+const { useIdentityStore } = await import('@/stores/identity-store');
 const { useFilesSyncStore } = await import('@/stores/files-sync-store');
 const { TourProvider } = await import('@/components/tour/tour-provider');
 const { SETTINGS_TAB_IDS } = await import('@/lib/settings-tabs');
 const { AdvancedSettingsProvider } = await import('../settings-section');
-const { tabSearchEntries, getByPath, withAppName, settingsTabLabelKey } = await import('@/lib/settings-search');
+const { tabSearchEntries, withAppName, settingsTabLabelKey } = await import('@/lib/settings-search');
 const { setStoreBackend } = await import('@/lib/store/client/api');
 const pages = {
   account: (await import('../account-settings')).AccountSettings,
@@ -68,7 +87,7 @@ const pages = {
   offline: (await import('@/components/offline/offline-settings')).OfflineSettings,
   privacy: (await import('../privacy-settings')).PrivacySettings,
   about: (await import('../about-data-settings')).AboutSettings,
-  desktop: (await import('../desktop-app-settings')).DesktopAppSettings,
+  desktop: (await import('../desktop-os-settings')).DesktopOsSettings,
   troubleshooting: (await import('../about-data-settings')).TroubleshootingSettings,
 };
 
@@ -78,6 +97,7 @@ const OVERRIDES: Record<string, () => unknown> = {
   // The calendar page keeps it in its store for the next variant; null broke that page there.
   getParticipantIdentities: () => [],
   hasAccountCapability: () => false, supportsCalendars: () => true, supportsPrincipals: () => true, supportsFiles: () => true, hasDelayedSend: () => true,
+  supportsSubmissionExtension: () => true,
   // Sharing and Recover deleted items read these on open.
   getShareTargets: async () => ({ targets: [], failed: [] }), listPrincipals: async () => ({ principals: [], status: 'ok' }),
   getPrincipals: async () => [], listArchivedEmails: async () => ({ items: [], nextPosition: null }),
@@ -133,10 +153,19 @@ const TAB_PAGES: Record<string, string[]> = {
   offline: ['offline'], privacy: ['privacy'], about: ['about'], desktop: ['desktop'], troubleshooting: ['troubleshooting'],
 };
 
+/** The pages of the tabs that have an entry shown only `when` this holds. */
+const pagesWith = (when: string) => new Set(
+  Object.entries(tabSearchEntries)
+    .filter(([, entries]) => entries.some((entry) => entry.when === when))
+    .flatMap(([tab]) => TAB_PAGES[tab]),
+);
+
 /** The stores every page reads, answering as a signed-in account with every feature. */
 function setUpStores() {
     vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('no network')));
-    useAuthStore.setState({ isAuthenticated: true, authMode: 'basic', client: CLIENT, activeAccountId: 'acc' } as never);
+    useAuthStore.setState({ isAuthenticated: true, authMode: 'basic', client: CLIENT, activeAccountId: 'acc', refreshIdentities: vi.fn() } as never);
+    // An address to send from: Account draws its name, signature and reply-to beside the list.
+    useIdentityStore.setState({ identities: [{ id: 'i', name: 'User', email: 'user@example.com', mayDelete: true }] } as never);
     useVacationStore.setState({ isSupported: true, isLoading: false, forwardAvailable: true, fetchVacationResponse: vi.fn(async () => {}) } as never);
     useFilterStore.setState({ isSupported: true, isLoading: false, rules: [], selectAccount: vi.fn(async () => {}) } as never);
     useAccountSecurityStore.setState({ isStalwart: true, isProbing: false, probe: vi.fn(async () => true), fetchAll: vi.fn(), fetchAuthInfo: vi.fn(), fetchPublicKeys: vi.fn(), fetchCryptoInfo: vi.fn() } as never);
@@ -170,6 +199,8 @@ describe('settings search index', () => {
         window.matchMedia = ((q: string) => ({ ...realMatchMedia(q), matches: q.includes('coarse') })) as typeof window.matchMedia;
       },
       mountainView: () => { useSettingsStore.setState({ interfaceLayout: 'mountain-view' } as never); },
+      messagePopouts: () => { popouts.on = true; },
+      lite: () => { lite.on = true; },
       multiAccount: () => {
         useAccountStore.setState({ accounts: [
           { id: 'a', label: 'A', email: 'a@example.com', username: 'a@example.com', serverUrl: 'https://x', isDefault: true },
@@ -177,6 +208,14 @@ describe('settings search index', () => {
         ] } as never);
       },
     };
+    // A variant is read only for the entries shown in it, so it draws only their
+    // pages. Mountain View is read for every row with Advanced on, and with it
+    // off only for its own entries.
+    const onlyPages: Record<string, Set<string>> = {
+      touch: pagesWith('touch'), messagePopouts: pagesWith('messagePopouts'), multiAccount: pagesWith('multiAccount'),
+      lite: pagesWith('lite'),
+    };
+    const mountainViewOff = pagesWith('mountainView');
     const settingsInitial = useSettingsStore.getState();
     const accountsInitial = useAccountStore.getState();
     for (const [variant, apply] of Object.entries(variants)) {
@@ -184,6 +223,8 @@ describe('settings search index', () => {
     useAccountStore.setState(accountsInitial, true);
     window.matchMedia = realMatchMedia;
     window.bulwarkDesktop = undefined;
+    popouts.on = false;
+    lite.on = false;
     useFilesSyncStore.getState().reset();
     apply();
     out[variant] = {};
@@ -193,6 +234,8 @@ describe('settings search index', () => {
         out[variant][tab] = out.base[tab];
         continue;
       }
+      if (onlyPages[variant] && !onlyPages[variant].has(tab)) continue;
+      const withOff = variant !== 'mountainView' || mountainViewOff.has(tab);
       const draw = (adv: boolean) => {
         useSettingsStore.setState({ showAdvancedSettings: adv });
         return render(
@@ -220,7 +263,7 @@ describe('settings search index', () => {
       };
       try {
         const on = variant === 'desktop' ? await labels(true) : read(draw(true));
-        const off = variant === 'desktop' ? await labels(false) : read(draw(false));
+        const off = !withOff ? { found: [], sections: [] } : variant === 'desktop' ? await labels(false) : read(draw(false));
         out[variant][tab] = { on: on.found, off: off.found, sections: on.sections };
       } catch (e) {
         out[variant][tab] = { on: [], off: [], sections: [], error: String(e) };
@@ -236,7 +279,7 @@ describe('settings search index', () => {
         // Rows that name the app show the stock name, as the index does.
         const text = withAppName(getByPath(en, entry.label), 'Bulwark') as string;
         // The desktop app's rows are all drawn in the Windows variant; a Mac row there is the Dock's.
-        const variantName = entry.when?.startsWith('desktop') ? 'desktop' : entry.when === 'browser' || entry.when === 'notMountainView' ? 'base' : (entry.when ?? 'base');
+        const variantName = entry.when?.startsWith('desktop') ? 'desktop' : entry.when === 'browser' || entry.when === 'notMountainView' || entry.when === 'calendar' || entry.when === 'requireTls' ? 'base' : (entry.when ?? 'base');
         if (entry.when === 'desktopMac') continue;
         const variant = out[variantName];
         const parts = TAB_PAGES[tab].map((page) => variant[page]);
@@ -290,6 +333,11 @@ describe('settings search index', () => {
 // page, in the browser and in the desktop app.
 describe('settings search results for advanced rows', () => {
   it('every one lands on its row without turning the Advanced switch on', { timeout: 300_000 }, async () => {
+    // The page looks for the row every 80 ms; the test moves that clock
+    // instead of waiting it out for each of the entries.
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const wait = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    try {
     setUpStores();
     const problems: string[] = [];
     // Every page a result names is a settings page.
@@ -322,19 +370,19 @@ describe('settings search results for advanced rows', () => {
             </NextIntlClientProvider>,
           );
         });
-        await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+        await wait(0);
         const selector = `[data-search-label="${text.replace(/"/g, '\\"')}"]`;
         const before = document.querySelector(selector);
         // What settings-app.tsx sends when the result is clicked.
         act(() => { window.dispatchEvent(new CustomEvent('settings-reveal', { detail: { label: text, advanced: true } })); });
         let found: Element | null = null;
         for (let i = 0; i < 30 && !found; i++) {
-          await act(async () => { await new Promise((resolve) => setTimeout(resolve, 80)); });
+          await wait(80);
           found = document.querySelector(selector);
         }
         // A row the page loads first (the desktop app's developer tools) can turn up while every
         // advanced block still draws to look for it: give the page one more look to settle.
-        await act(async () => { await new Promise((resolve) => setTimeout(resolve, 200)); });
+        await wait(200);
         found = document.querySelector(selector);
         if (before) problems.push(`${tab}: ${entry.label} shows with Advanced off`);
         if (!found) problems.push(`${tab}: ${entry.label} ("${text}") does not show after its result is opened`);
@@ -354,6 +402,9 @@ describe('settings search results for advanced rows', () => {
     }
     window.bulwarkDesktop = undefined;
     expect([...new Set(problems)]).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

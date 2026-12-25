@@ -1,6 +1,9 @@
 import { logger } from '@/lib/logger';
 import { DisallowedUrlError, fetchPublicUrl } from '@/lib/security/url-guard';
-import { generateCodeVerifier, generateCodeChallenge, generateState } from '@/lib/oauth/pkce';
+import { serverSideJmapUrl } from '@/lib/stalwart/internal-url';
+import { generateCodeVerifierServer, generateCodeChallengeServer, generateStateServer } from '@/lib/oauth/pkce-server';
+import { withoutTrailingSlashes } from '@/lib/http-url';
+import { discoveredStalwartFloor } from '@/lib/oauth/stalwart-floor';
 import { forwardedClientHeaders } from '@/lib/auth/client-address';
 import { loggableError } from '@/lib/oauth/answer-summary';
 import {
@@ -9,26 +12,23 @@ import {
   stalwartClientRegistration,
   stalwartLoginBody,
 } from '@/lib/auth/stalwart-login-request';
+import { errorMessage } from '@/lib/error-message';
+import { OAUTH_ANSWER_MAX_BYTES, TYPED_SERVER_DOCUMENT_MAX_BYTES, readJsonCapped, readTextCapped } from '@/lib/security/capped-body';
+import { setBounded } from '@/lib/bounded-map';
 
 export { STALWART_LOOPBACK_REDIRECT_URI };
 
 /**
- * Exchange a password + (optional) TOTP code for OAuth tokens at Stalwart.
- *
- * Stalwart 0.16+ no longer accepts the legacy `password$totp` convention over
- * HTTP Basic auth: its Basic decoder hardcodes `mfa_token: None` and never
- * splits the secret on `$`, so any TOTP appended to the password is verified
- * verbatim against the password hash and fails. The MFA token must instead be
- * supplied as a distinct field through the structured login endpoint:
+ * Exchange a password + (optional) TOTP code for OAuth tokens at Stalwart,
+ * which takes the TOTP code only as a field of its structured login:
  *   1. POST {serverUrl}/api/auth  -> authenticate with a separate `mfaToken`,
- *      receiving a short-lived authorization `clientCode`.
+ *      receiving the redirect location with a short-lived authorization code
+ *      (see lib/auth/stalwart-login-request.ts).
  *   2. POST {serverUrl}/auth/token (grant_type=authorization_code) -> exchange
  *      the code (with PKCE) for access/refresh tokens.
  *
  * Used by the password+TOTP login (/api/auth/totp-token-exchange) and by the
  * password step-up that mints a paired phone's own grant (/api/auth/pair).
- * The request and answer differ between Stalwart 0.16 and 1.0, see
- * lib/auth/stalwart-login-request.ts.
  */
 
 export interface StalwartPasswordLoginOptions {
@@ -54,7 +54,7 @@ export interface StalwartPasswordLoginOptions {
   clientIp?: string;
   /**
    * `clientId` is the built-in default, not one the admin registered. Stalwart
-   * 1.0 knows no such client, so the login registers its own (see
+   * knows no such client, so the login registers its own (see
    * {@link stalwartDefaultClient}) and signs in with that.
    */
   registerUnknownClient?: boolean;
@@ -64,6 +64,11 @@ export interface StalwartPasswordLoginOptions {
    * STALWART_LOGIN_SCOPE only, so it always gets that.
    */
   scope?: string;
+  /**
+   * More headers for the request that checks the password, for a trusted
+   * server only: the login grant of an extra-only server (lib/auth/extra-account.ts).
+   */
+  extraHeaders?: Record<string, string>;
 }
 
 export interface StalwartTokens {
@@ -78,15 +83,18 @@ export type StalwartPasswordLoginResult =
   | {
       ok: false;
       /**
-       * - `login_endpoint_missing`: no structured login (404) - older server.
+       * - `login_endpoint_missing`: no structured login (404): not a Stalwart.
        * - `login_rejected`: /api/auth refused the request itself: an
        *   unregistered client or redirect, a scope the client may not have,
-       *   bad PKCE (0.16 answers an HTTP error and does not say which).
+       *   bad PKCE.
+       * - `server_too_old`: refused, by a Stalwart older than Bulwark supports
+       *   (see discoveredStalwartFloor).
        * - `totp_required` / `invalid_credentials`: the credential verdict.
        */
       error:
         | 'login_endpoint_missing'
         | 'login_rejected'
+        | 'server_too_old'
         | 'login_unreachable'
         | 'invalid_server_url'
         | 'totp_required'
@@ -99,10 +107,6 @@ export type StalwartPasswordLoginResult =
       detail?: string;
     };
 
-function trimUrl(url: string): string {
-  return url.replace(/\/+$/, '');
-}
-
 /**
  * The start of an upstream error body, for the login screen. Only from a
  * server the admin configured: a user-chosen server URL makes this a way to
@@ -111,7 +115,7 @@ function trimUrl(url: string): string {
  */
 async function upstreamDetail(response: Response, trusted: boolean): Promise<string | undefined> {
   if (!trusted) return undefined;
-  return (await response.text()).substring(0, 500);
+  return (await readTextCapped(response, OAUTH_ANSWER_MAX_BYTES)).substring(0, 500);
 }
 
 /** A redirect that stays on the same origin, or upgrades the same host to https. */
@@ -128,11 +132,13 @@ export function isAllowedLoginRedirect(from: string, to: string): boolean {
  * is followed once and only within the same host; anywhere else is an error.
  */
 async function fetchConfiguredServer(input: string, init: RequestInit): Promise<Response> {
-  const first = await fetch(input, { ...init, redirect: 'manual' });
+  // The server's internal address for Bulwark, when the admin set one (#1294).
+  const target = serverSideJmapUrl(input);
+  const first = await fetch(target, { ...init, redirect: 'manual' });
   if (first.status < 300 || first.status >= 400) return first;
   const location = first.headers.get('location');
-  const next = location ? new URL(location, input).toString() : null;
-  if (!next || !isAllowedLoginRedirect(input, next)) {
+  const next = location ? serverSideJmapUrl(new URL(location, target).toString()) : null;
+  if (!next || !isAllowedLoginRedirect(target, next)) {
     throw new Error(`${input} redirects to another host`);
   }
   return fetch(next, { ...init, redirect: 'error' });
@@ -153,6 +159,8 @@ interface LoginClient {
 const DEFAULT_CLIENT_TTL_MS = 10 * 60 * 1000;
 // Sign-out waits for the client check, so it must not hang.
 const CLIENT_CHECK_TIMEOUT_MS = 5000;
+/** For the login and the token request each, body included. */
+const LOGIN_TIMEOUT_MS = 30_000;
 const DEFAULT_CLIENT_CACHE_MAX = 64;
 const defaultClients = new Map<string, { client: LoginClient; expiresAt: number }>();
 
@@ -165,11 +173,7 @@ function cachedDefaultClient(base: string): LoginClient | null {
 }
 
 function rememberDefaultClient(base: string, client: LoginClient): void {
-  if (!defaultClients.has(base) && defaultClients.size >= DEFAULT_CLIENT_CACHE_MAX) {
-    const oldest = defaultClients.keys().next().value;
-    if (oldest !== undefined) defaultClients.delete(oldest);
-  }
-  defaultClients.set(base, { client, expiresAt: Date.now() + DEFAULT_CLIENT_TTL_MS });
+  setBounded(defaultClients, base, { client, expiresAt: Date.now() + DEFAULT_CLIENT_TTL_MS }, DEFAULT_CLIENT_CACHE_MAX);
 }
 
 /** Test hook. */
@@ -177,7 +181,7 @@ export function resetStalwartDefaultClients(): void {
   defaultClients.clear();
 }
 
-/** Registers Bulwark as a public client at Stalwart 1.0 (see stalwartClientRegistration). */
+/** Registers Bulwark as a public client at Stalwart (see stalwartClientRegistration). */
 async function registerPublicClient(base: string, upstreamFetch: typeof fetch): Promise<LoginClient | null> {
   try {
     const response = await upstreamFetch(`${base}/auth/register`, {
@@ -190,31 +194,31 @@ async function registerPublicClient(base: string, upstreamFetch: typeof fetch): 
       logger.warn('Stalwart password login: client registration refused', { status: response.status });
       return null;
     }
-    const body = (await response.json()) as { client_id?: unknown };
+    const body = await readJsonCapped<{ client_id?: unknown }>(response, OAUTH_ANSWER_MAX_BYTES);
     if (typeof body.client_id !== 'string' || !body.client_id) return null;
     const client = { clientId: body.client_id, redirectUri: STALWART_LOOPBACK_REDIRECT_URI };
     rememberDefaultClient(base, client);
     return client;
   } catch (err) {
-    logger.warn('Stalwart password login: client registration failed', { error: err instanceof Error ? err.message : String(err) });
+    logger.warn('Stalwart password login: client registration failed', { error: errorMessage(err) });
     return null;
   }
 }
 
 /**
  * The client that tokens from a login with the built-in default client id
- * belong to. Stalwart 0.16 accepts any client id; 1.0 only one it knows, so
- * there the login registers its own (see {@link stalwartPasswordLogin}).
- * Refreshing and revoking those tokens must present the same id: this asks
- * 1.0's client check (GET /api/auth/client, which 0.16 doesn't have) whether
- * the server knows `defaultClientId`, and registers when it doesn't.
+ * belong to. Stalwart accepts only a client id it knows, so the login
+ * registers its own when it doesn't know the default (see
+ * {@link stalwartPasswordLogin}). Refreshing and revoking those tokens must
+ * present the same id: this asks the client check (GET /api/auth/client)
+ * whether the server knows `defaultClientId`, and registers when it doesn't.
  */
 export async function stalwartDefaultClientId(
   serverUrl: string,
   defaultClientId: string,
   trusted: boolean,
 ): Promise<string> {
-  const base = trimUrl(serverUrl);
+  const base = withoutTrailingSlashes(serverUrl);
   const cached = cachedDefaultClient(base);
   if (cached) return cached.clientId;
   const upstreamFetch = upstreamFetchFor(trusted);
@@ -232,7 +236,7 @@ export async function stalwartDefaultClientId(
       method: 'GET',
       signal: AbortSignal.timeout(CLIENT_CHECK_TIMEOUT_MS),
     });
-    const body = response.ok ? ((await response.json().catch(() => null)) as { error?: unknown } | null) : null;
+    const body = response.ok ? await readJsonCapped<{ error?: unknown } | null>(response, OAUTH_ANSWER_MAX_BYTES).catch(() => null) : null;
     unknown = body?.error === 'invalid_client';
   } catch {
     // Unreachable: the request that asked fails on its own.
@@ -244,6 +248,20 @@ export async function stalwartDefaultClientId(
   }
   rememberDefaultClient(base, { clientId: defaultClientId });
   return defaultClientId;
+}
+
+/** Whether the server's own discovery document shows a Stalwart older than 1.0.3. */
+async function serverTooOld(base: string, upstreamFetch: typeof fetch, trusted: boolean): Promise<boolean> {
+  try {
+    const response = await upstreamFetch(`${base}/.well-known/oauth-authorization-server`, {
+      method: 'GET',
+      signal: AbortSignal.timeout(CLIENT_CHECK_TIMEOUT_MS),
+    });
+    if (!response.ok) return false;
+    return discoveredStalwartFloor(await readJsonCapped(response, trusted ? OAUTH_ANSWER_MAX_BYTES : TYPED_SERVER_DOCUMENT_MAX_BYTES)) === 'too_old';
+  } catch {
+    return false;
+  }
 }
 
 type LoginStep =
@@ -258,12 +276,17 @@ async function requestLoginCode(
   client: LoginClient,
   challenge: string,
 ): Promise<LoginStep> {
-  const state = generateState();
+  const state = generateStateServer();
   let body: unknown;
   try {
     const loginResponse = await upstreamFetch(`${base}/api/auth`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...forwardedClientHeaders(opts.clientIp) },
+      signal: AbortSignal.timeout(LOGIN_TIMEOUT_MS),
+      headers: {
+        'Content-Type': 'application/json',
+        ...forwardedClientHeaders(opts.clientIp),
+        ...(opts.trusted ? opts.extraHeaders : undefined),
+      },
       body: JSON.stringify(stalwartLoginBody({
         username: opts.username,
         password: opts.password,
@@ -287,7 +310,7 @@ async function requestLoginCode(
       };
     }
 
-    body = await loginResponse.json();
+    body = await readJsonCapped(loginResponse, OAUTH_ANSWER_MAX_BYTES);
   } catch (err) {
     if (err instanceof DisallowedUrlError) {
       logger.warn('Stalwart password login: rejected non-public server URL at connect time');
@@ -314,24 +337,27 @@ async function requestLoginCode(
         rejection: outcome.error,
         ...(opts.trusted ? { detail: [outcome.error, outcome.description].filter(Boolean).join(': ') } : {}),
       };
+    default:
+      // An answer without its own case is no code.
+      return { ok: false, error: 'login_failed' };
   }
 }
 
 export async function stalwartPasswordLogin(
   opts: StalwartPasswordLoginOptions,
 ): Promise<StalwartPasswordLoginResult> {
-  const base = trimUrl(opts.serverUrl);
+  const base = withoutTrailingSlashes(opts.serverUrl);
   const upstreamFetch = upstreamFetchFor(opts.trusted);
 
   // PKCE proves the token exchange originates from the same client that
   // initiated the login, so no client secret is required for public clients.
-  const verifier = generateCodeVerifier();
-  const challenge = await generateCodeChallenge(verifier);
+  const verifier = generateCodeVerifierServer();
+  const challenge = generateCodeChallengeServer(verifier);
 
   // Step 1: structured login with a separate MFA token.
   let client: LoginClient = (opts.registerUnknownClient && cachedDefaultClient(base)) || { clientId: opts.clientId };
   let login = await requestLoginCode(base, upstreamFetch, opts, client, challenge);
-  // Stalwart 1.0 checks the client before the credentials, so the first
+  // Stalwart checks the client before the credentials, so the first
   // attempt costs no failed sign-in.
   if (!login.ok && login.rejection === 'invalid_client' && opts.registerUnknownClient && !client.redirectUri) {
     const registered = await registerPublicClient(base, upstreamFetch);
@@ -339,6 +365,11 @@ export async function stalwartPasswordLogin(
       client = registered;
       login = await requestLoginCode(base, upstreamFetch, opts, client, challenge);
     }
+  }
+  // Stalwart 0.16 refuses the query-form login outright (it wants the
+  // client id as a field): say why instead of blaming the OAuth client.
+  if (!login.ok && login.error === 'login_rejected' && await serverTooOld(base, upstreamFetch, opts.trusted)) {
+    return { ok: false, error: 'server_too_old' };
   }
   if (!login.ok) {
     const { rejection: _rejection, ...failure } = login;
@@ -364,6 +395,7 @@ export async function stalwartPasswordLogin(
   try {
     const tokenResponse = await upstreamFetch(tokenEndpoint, {
       method: 'POST',
+      signal: AbortSignal.timeout(LOGIN_TIMEOUT_MS),
       headers: { 'Content-Type': 'application/x-www-form-urlencoded', ...forwardedClientHeaders(opts.clientIp) },
       body: tokenParams.toString(),
     });
@@ -375,7 +407,7 @@ export async function stalwartPasswordLogin(
       return { ok: false, error: 'token_exchange_failed', status: tokenResponse.status, detail };
     }
 
-    tokens = await tokenResponse.json();
+    tokens = await readJsonCapped(tokenResponse, OAUTH_ANSWER_MAX_BYTES);
   } catch (err) {
     if (err instanceof DisallowedUrlError) {
       logger.warn('Stalwart password login: rejected non-public server URL at connect time');

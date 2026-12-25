@@ -62,19 +62,18 @@ describe('the mirror for the worker', () => {
       archiveEnabled: true,
       archiveMode: 'month',
       pluginsMayVeto: false,
-      labels: { archive: 'action_archive', markRead: 'action_mark_read', reply: 'action_reply', replyPlaceholder: 'reply_placeholder' },
+      labels: {
+        archive: 'action_archive', markRead: 'action_mark_read', reply: 'action_reply', replyPlaceholder: 'reply_placeholder',
+        // The titles of a team note's mention.
+        mentionedYou: 'mentioned_you', mentionedHidden: 'mentioned_hidden',
+      },
     });
-  });
-
-  it('writes nothing while signed out', () => {
-    state.isAuthenticated = false;
-    render(<NotificationActionsHost />);
-    expect(writeNotificationActionPrefs).not.toHaveBeenCalled();
   });
 
   it('writes again on signing in, since signing out deleted the store', () => {
     state.isAuthenticated = false;
     const { rerender } = render(<NotificationActionsHost />);
+    expect(writeNotificationActionPrefs).not.toHaveBeenCalled();
     state.isAuthenticated = true;
     rerender(<NotificationActionsHost />);
     expect(writeNotificationActionPrefs).toHaveBeenCalledTimes(1);

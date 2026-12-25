@@ -8,6 +8,7 @@ import { decryptSession } from '@/lib/auth/crypto';
 import { canSeeInstanceDetails } from '@/lib/auth/instance-details';
 import { sessionCookieName } from '@/lib/auth/session-cookie';
 import { hasSessionSecret } from '@/lib/auth/session-secret';
+import { addressLimitKey } from '@/lib/security/ip-ranges';
 import { getStore } from '@/lib/shared-store';
 import { readStalwartAuthContextFromStore } from '@/lib/stalwart/auth-context';
 
@@ -33,16 +34,18 @@ export const LOOKUPS_PER_MINUTE = 60;
 /**
  * The same for a client without a session (the mobile app), per client
  * address. Keeps one app, or several behind one address, from using up the
- * minute of all the others below.
+ * minute of all the others below. Such a client isn't told what others
+ * looked up (SESSIONLESS_CACHE_MAX in lib/bimi/lookup.ts), so this has to
+ * fit the senders of a list or two.
  */
-export const SESSIONLESS_LOOKUPS_PER_MINUTE = 30;
+export const SESSIONLESS_LOOKUPS_PER_MINUTE = 60;
 /**
  * Uncached lookups all clients without a session may start per minute,
  * whatever addresses they come from. Protects the DNS servers and logo
  * hosts this server would otherwise ask on a stranger's behalf without
  * bound, and its own outbound connections.
  */
-export const SESSIONLESS_LOOKUPS_PER_MINUTE_TOTAL = 60;
+export const SESSIONLESS_LOOKUPS_PER_MINUTE_TOTAL = 120;
 /**
  * Lookups one caller may have running at once, per route: well below what
  * the routes run in all (64), so one caller can't take every slot.
@@ -53,11 +56,40 @@ export const RUNNING_PER_CALLER = 16;
  * run at most SESSIONLESS_MAX_IN_FLIGHT (lib/bimi/lookup.ts).
  */
 export const SESSIONLESS_RUNNING_PER_CALLER = 4;
+/**
+ * Remote pictures in mail through /api/remote-content (#1021): a newsletter
+ * alone can hold a hundred, so a mailbox gets more fetches per minute and
+ * more at once than for icons. Signed in only.
+ */
+export const REMOTE_CONTENT_FETCHES_PER_MINUTE = 600;
+export const REMOTE_CONTENT_RUNNING_PER_CALLER = 24;
 /** A running lookup that is never given back (a crash) stops counting after this. */
 const RUNNING_WINDOW_MS = 5 * 60_000;
 
 /** For refusals and for "nothing looked up yet": never kept by a cache. */
 export const NO_STORE = { 'Cache-Control': 'no-store' } as const;
+
+/**
+ * 1x1 transparent PNG. Returned with HTTP 200 (instead of 404) when no icon
+ * exists for a domain, so the browser's <img> tag loads it cleanly without
+ * spamming the DevTools console with red 404 errors. avatar.tsx checks
+ * `naturalWidth <= 1` in onLoad and falls back to initials.
+ */
+export const TRANSPARENT_PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNgAAIAAAUAAen63NgAAAAASUVORK5CYII=',
+  'base64',
+);
+
+/**
+ * What an <img> of the mail view gets when nothing could be looked up now: a
+ * transparent picture 1 wide and 2 high. "No icon" is the 1x1 one, which the
+ * browser remembers for a week; an <img> sees no status or header, only the
+ * size (components/ui/avatar.tsx). An error status would fill the console.
+ */
+export const NOT_NOW_PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAACCAQAAAAziH6sAAAAC0lEQVR42mNgAAEAAAYAAW0oEC8AAAAASUVORK5CYII=',
+  'base64',
+);
 
 /**
  * Headers by which a browser says where a request comes from. A native
@@ -79,6 +111,9 @@ export interface SenderIconCaller {
   /** No session: the mobile app. It gets the logo itself and nothing more. */
   sessionless: boolean;
 }
+
+/** The routes that fetch from outside hosts for the mail view: sender logos and icons, remote pictures. */
+export type SenderIconRoute = 'bimi' | 'favicon' | 'remote-content';
 
 export type SenderIconAccess = { caller: SenderIconCaller } | { refusal: NextResponse };
 
@@ -107,7 +142,7 @@ async function sessionOwners(request: NextRequest): Promise<string[]> {
     if (session) owners.add(mailboxOwner(session.serverUrl, session.username));
   }
   const admin = request.cookies.get(ADMIN_SESSION_COOKIE)?.value;
-  if (admin && (await verifyCurrentAdminSession(admin)) !== null) owners.add('admin');
+  if (admin && (await verifyCurrentAdminSession(admin, false, request)) !== null) owners.add('admin');
   return [...owners].map(ownerKey);
 }
 
@@ -125,20 +160,20 @@ async function sessionOwners(request: NextRequest): Promise<string[]> {
  * count it, and with every other such caller against the ceilings they
  * share.
  */
-export async function senderIconAccess(request: NextRequest, route: 'bimi' | 'favicon'): Promise<SenderIconAccess> {
+export async function senderIconAccess(request: NextRequest, route: SenderIconRoute): Promise<SenderIconAccess> {
   const site = request.headers.get('sec-fetch-site');
   if (site !== null && site !== 'same-origin') return { refusal: new NextResponse(null, { status: 403, headers: NO_STORE }) };
   if (await canSeeInstanceDetails(request)) {
     const owners = await sessionOwners(request);
     // No owner only where no session can be told apart (no session secret).
-    return { caller: { owners: owners.length > 0 ? owners : [ownerKey(`address:${loginClientAddress(request)}`)], sessionless: false } };
+    return { caller: { owners: owners.length > 0 ? owners : [ownerKey(`address:${addressLimitKey(loginClientAddress(request))}`)], sessionless: false } };
   }
   if (
     route === 'bimi'
     && BROWSER_CONTEXT_HEADERS.every((name) => !request.headers.has(name))
     && !BROWSER_USER_AGENT.test(request.headers.get('user-agent') ?? '')
   ) {
-    return { caller: { owners: [ownerKey(`sessionless:${loginClientAddress(request)}`)], sessionless: true } };
+    return { caller: { owners: [ownerKey(`sessionless:${addressLimitKey(loginClientAddress(request))}`)], sessionless: true } };
   }
   return { refusal: new NextResponse(null, { status: 401, headers: NO_STORE }) };
 }
@@ -156,9 +191,11 @@ export interface LookupLease {
 }
 
 /** One lookup's share of the caller's budget and running count on `route`. */
-export function lookupLease(caller: SenderIconCaller, route: 'bimi' | 'favicon'): LookupLease {
-  const perMinute = caller.sessionless ? SESSIONLESS_LOOKUPS_PER_MINUTE : LOOKUPS_PER_MINUTE;
-  const running = caller.sessionless ? SESSIONLESS_RUNNING_PER_CALLER : RUNNING_PER_CALLER;
+export function lookupLease(caller: SenderIconCaller, route: SenderIconRoute): LookupLease {
+  const perMinute = caller.sessionless ? SESSIONLESS_LOOKUPS_PER_MINUTE
+    : route === 'remote-content' ? REMOTE_CONTENT_FETCHES_PER_MINUTE : LOOKUPS_PER_MINUTE;
+  const running = caller.sessionless ? SESSIONLESS_RUNNING_PER_CALLER
+    : route === 'remote-content' ? REMOTE_CONTENT_RUNNING_PER_CALLER : RUNNING_PER_CALLER;
   let held: Array<{ key: string; resetAt: number }> = [];
   return {
     async take() {

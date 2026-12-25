@@ -1,27 +1,21 @@
-import React, { Suspense, lazy } from 'react';
+import React from 'react';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Email, Mailbox } from '@/lib/jmap/types';
 import { useAuthStore } from '@/stores/auth-store';
 import { useEmailStore } from '@/stores/email-store';
 import { useSettingsStore } from '@/stores/settings-store';
-import { usePluginStore } from '@/stores/plugin-store';
-import { useThemeStore } from '@/stores/theme-store';
 import { useToastStore } from '@/stores/toast-store';
 import { DEFAULT_SEARCH_FILTERS } from '@/lib/jmap/search-utils';
 import { clearAllHooks } from '@/lib/plugin-hooks';
+import { stubAppStart } from './helpers/app-start';
 
 // Actions on the open message act in its own login and account. Stalwart
 // numbers every account's folders and messages alike (Inbox `a`, Deleted
 // Items `b`, first message `eaaaaab`), so a folder or message picked from
 // another account's list names something else there.
 
-vi.mock('next/dynamic', () => ({ default: (load: () => Promise<React.ComponentType<Record<string, unknown>>>) => {
-  const Component = lazy(async () => ({ default: await load() }));
-  return function Dynamic(props: Record<string, unknown>) {
-    return <Suspense fallback={null}><Component {...props} /></Suspense>;
-  };
-} }));
+vi.mock('next/dynamic', async () => (await import('./helpers/mail-app-mocks')).lazyDynamic());
 vi.mock('@/components/email/email-viewer', () => ({
   EmailViewer: ({ onArchive, onDelete, onReply }: { onArchive?: () => void; onDelete?: () => void; onReply?: () => void }) => (
     <div>
@@ -66,11 +60,7 @@ vi.mock('@/hooks/use-pro-multi-account-identities', () => ({ useProMultiAccountI
 vi.mock('@/hooks/use-pro-multi-account-mailboxes', () => ({ useProMultiAccountMailboxes: () => {} }));
 vi.mock('@/hooks/use-wopi-status', () => ({ useWopiStatus: () => null, canWopiOpen: () => false }));
 vi.mock('@/hooks/use-browser-navigation', () => ({ useBrowserNavigation: () => {} }));
-vi.mock('@/hooks/use-media-query', () => ({
-  useDeviceDetection: () => ({ isMobile: false, isTablet: false, isDesktop: true }),
-  useMediaQuery: () => false,
-  useIsDesktop: () => true,
-}));
+vi.mock('@/hooks/use-media-query', async () => (await import('./helpers/mail-app-mocks')).desktopScreen());
 vi.mock('@/lib/push-bindings', () => ({ reconcilePushBindings: () => {}, releasePushBindings: () => {} }));
 vi.mock('@/components/email/email-list', () => ({ EmailList: () => <div>message list</div> }));
 
@@ -102,16 +92,15 @@ const moveToMailbox = vi.fn();
 const moveThreadToMailbox = vi.fn();
 
 beforeEach(() => {
-  vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('Unexpected network request')));
-  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
-  usePluginStore.setState({ initializePlugins: vi.fn().mockResolvedValue(undefined) });
-  useThemeStore.setState({ syncServerThemes: vi.fn().mockResolvedValue(undefined) });
+  stubAppStart();
   useToastStore.setState({ toasts: [] });
   clearAllHooks();
   client = {
     getAccountId: () => 'cf', getUsername: () => 'a@example.org',
     getSieveAccountId: () => null, hasDelayedSend: () => false, getSession: () => null,
     getMailboxes: vi.fn().mockResolvedValue(folders),
+    // The reader reads the body of a message selected without one: the listed row, as this server has it.
+    getEmail: vi.fn(async (id: string) => { const listed = useEmailStore.getState().emails.find((e) => e.id === id); return listed ? { ...listed, bodyValues: {} } : null; }),
   };
   useAuthStore.setState({
     isAuthenticated: true, isLoading: false, client: client as never, activeAccountId: 'login-a', identities: [],
@@ -124,7 +113,7 @@ beforeEach(() => {
   useEmailStore.setState({
     emails: [groupMessage], selectedEmail: groupMessage, selectedMailbox: '', selectedKeyword: 'red', mailboxes: folders,
     viewingAccountId: null, accountMailboxes: {}, isUnifiedView: false, unifiedRole: null,
-    isScheduledView: false, isLoadingEmail: false, isLoading: false, searchQuery: '',
+    isScheduledView: false, isLoadingEmail: false, isLoading: false, error: null, searchQuery: '',
     searchFilters: { ...DEFAULT_SEARCH_FILTERS }, searchMailboxId: '',
     selectedEmailKeys: new Set(),
     fetchMailboxes: vi.fn().mockResolvedValue(undefined), fetchEmails: vi.fn().mockResolvedValue(undefined),
@@ -140,8 +129,9 @@ afterEach(() => {
 
 describe('a reply to a message of the group\'s Inbox', () => {
   it('flags the group\'s message as answered after the own Inbox, with its own message of that id, was opened', async () => {
-    const setKeyword = vi.fn().mockResolvedValue(undefined);
-    client.setKeyword = setKeyword;
+    // $answered goes with $seen in one Email/set (#1756).
+    const batchUpdateKeywords = vi.fn().mockResolvedValue(undefined);
+    client.batchUpdateKeywords = batchUpdateKeywords;
     const sendEmail = vi.fn().mockResolvedValue({ scheduled: false });
     const unstamped = { ...groupMessage, sourceClientAccountId: undefined, sourceAccountId: undefined } as Email;
     useEmailStore.setState({ selectedMailbox: 'ce:a', selectedKeyword: null, emails: [unstamped], selectedEmail: unstamped, sendEmail } as never);
@@ -154,8 +144,8 @@ describe('a reply to a message of the group\'s Inbox', () => {
     act(() => { useEmailStore.setState({ selectedMailbox: 'a', emails: [ownMessage], selectedEmail: null } as never); });
     fireEvent.click(send);
 
-    await waitFor(() => expect(setKeyword).toHaveBeenCalled());
-    expect(setKeyword).toHaveBeenCalledWith('eaaaaab', '$answered', 'ce');
+    await waitFor(() => expect(batchUpdateKeywords).toHaveBeenCalled());
+    expect(batchUpdateKeywords).toHaveBeenCalledWith(['eaaaaab'], { 'keywords/$answered': true, 'keywords/$seen': true }, 'ce');
   });
 });
 
@@ -298,7 +288,8 @@ describe('shared message deep link from the personal Inbox (#1491)', () => {
       // Fetched without opening: it opens with its conversation, in the reading pane.
       await waitFor(() => expect(fetchContent).toHaveBeenCalledWith(client, 'eaaaaab', 'ce', { select: false }));
       await waitFor(() => expect(useEmailStore.getState().selectedMailbox).toBe('ce:a'));
-      expect(fetchEmails).toHaveBeenCalledWith(client, 'ce:a', { background: true });
+      // Selected first, its list loading after under the list's loading state.
+      expect(fetchEmails).toHaveBeenCalledWith(client, 'ce:a');
       expect(useEmailStore.getState().selectedEmail?.subject).toBe('GRP one');
     } finally {
       mounted.unmount();

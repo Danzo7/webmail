@@ -5,14 +5,13 @@ import type { Calendar, CalendarEvent, CalendarParticipant } from '@/lib/jmap/ty
 import { AUTO_TIME_ZONE } from '@/lib/timezone';
 import { useSettingsStore } from '@/stores/settings-store';
 import { getEventStartDate } from '@/lib/calendar-utils';
+import { openMoreOptions } from './helpers/event-editor';
 
 // The editor rewrote the organizer on every save of an event with attendees,
 // to the user's first address, and put every attendee back to needs-action.
 // An invitation the user saved in their own calendar became the user's, and
 // their answer was gone. It now keeps the event's organizer and the answers
 // of attendees who stay.
-
-vi.mock('../participant-availability', () => ({ ParticipantAvailability: () => null }));
 
 const calendars = [{
   id: 'cal', name: 'Personal', color: '#123456', isDefault: true,
@@ -78,6 +77,7 @@ describe.each<['0.16' | '1.0']>([['0.16'], ['1.0']])('EventModal organizer and a
     render(<EventModal event={invitation()} calendars={calendars} onSave={vi.fn()} onClose={vi.fn()} currentUserEmails={['me@example.com']} />);
     fireEvent.click(screen.getByText('events.edit'));
 
+    openMoreOptions();
     expect(screen.queryByText('participants.send_invitations')).toBeNull();
     expect(screen.getByPlaceholderText('email_placeholder')).toBeDisabled();
   });
@@ -90,6 +90,7 @@ describe.each<['0.16' | '1.0']>([['0.16'], ['1.0']])('EventModal organizer and a
     render(<EventModal event={own} calendars={calendars} onSave={vi.fn()} onClose={vi.fn()} currentUserEmails={['me@example.com']} />);
     fireEvent.click(screen.getByText('events.edit'));
 
+    openMoreOptions();
     expect(screen.getByText('participants.send_invitations')).toBeInTheDocument();
     expect(screen.getByPlaceholderText('email_placeholder')).toBeEnabled();
   });
@@ -165,7 +166,7 @@ describe.each<['0.16' | '1.0']>([['0.16'], ['1.0']])('EventModal answers after a
 
   it('keeps the answers when the title changes', async () => {
     const data = await save(own(), () => {
-      fireEvent.change(screen.getByPlaceholderText('form.title'), { target: { value: 'Planning, room 2' } });
+      fireEvent.change(screen.getByPlaceholderText('form.title_example'), { target: { value: 'Planning, room 2' } });
     });
 
     expect(data.title).toBe('Planning, room 2');
@@ -282,6 +283,7 @@ describe.each<['0.16' | '1.0']>([['0.16'], ['1.0']])('EventModal on the owner\'s
     render(<EventModal event={inShared('userc@example.org', true)} calendars={shared} onSave={vi.fn()} onClose={vi.fn()} currentUserEmails={['userb@example.org']} />);
     fireEvent.click(screen.getByText('events.edit'));
 
+    openMoreOptions();
     expect(screen.getByText('participants.send_invitations')).toBeInTheDocument();
     expect(screen.getByPlaceholderText('email_placeholder')).toBeEnabled();
   });
@@ -331,5 +333,30 @@ describe('EventModal editor state on save', () => {
     expect(editor.when.allDay).toBe(false);
     expect(editor.when.start.getTime()).toBe(getEventStartDate(event).getTime());
     expect(editor.when.end.getTime() - editor.when.start.getTime()).toBe(3_600_000);
+  });
+});
+
+describe('past meeting notice', () => {
+  const past = { ...meeting('me@example.com', {
+    org: participant('1.0', 'me@example.com', true, 'accepted'),
+    guest: participant('1.0', 'guest@example.org', false, 'accepted'),
+  }), start: '2001-01-01T10:00:00' };
+
+  it.each([
+    ['past meeting', {}, true],
+    ['finished series', { recurrenceRules: [{ frequency: 'weekly', count: 3 }] }, true],
+    ['long finished series', { recurrenceRules: [{ frequency: 'daily', until: '2010-01-01T10:00:00' }] }, true],
+    ['series with a moved final meeting', {
+      recurrenceRules: [{ frequency: 'weekly', count: 2 }],
+      recurrenceOverrides: { '2001-01-08T10:00:00': { start: '2099-01-01T10:00:00' } },
+    }, false],
+    ['ongoing series', { recurrenceRules: [{ frequency: 'weekly' }] }, false],
+    ['edited past occurrence', { recurrenceId: past.start, recurrenceRules: [{ frequency: 'weekly' }] }, true],
+    ['future meeting', { start: '2099-01-01T10:00:00' }, false],
+    ['no guests', { participants: null }, false],
+  ] as const)('checks the end of the %s', (_, changes, show) => {
+    render(<EventModal event={{ ...past, ...changes } as CalendarEvent} calendars={calendars}
+      onSave={vi.fn()} onClose={vi.fn()} currentUserEmails={['me@example.com']} startInEditMode />);
+    expect(!!screen.queryByText('participants.past_event')).toBe(show);
   });
 });

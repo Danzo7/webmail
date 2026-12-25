@@ -1,22 +1,22 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useTranslations } from 'next-intl';
+import { useFormatter, useTranslations } from 'next-intl';
 import { useSettingsStore } from '@/stores/settings-store';
 import { useEmailStore } from '@/stores/email-store';
-import { useIdentityStore } from '@/stores/identity-store';
 import { SettingsSection, SettingItem, ToggleSwitch, Select } from './settings-section';
 import { DesktopOsSettings } from './desktop-os-settings';
 import { playNotificationSound, NOTIFICATION_SOUNDS } from '@/lib/notification-sound';
 import type { NotificationSoundChoice } from '@/lib/notification-sound';
 import { Button } from '@/components/ui/button';
-import { Loader2, RefreshCw, Volume2, XCircle } from '@/components/icons';
+import { Loader2, RefreshCw, Volume2, AlertCircle } from '@/components/icons';
 import { usePolicyStore } from '@/stores/policy-store';
 import { useAuthStore } from '@/stores/auth-store';
 import { useAccountStore } from '@/stores/account-store';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { AccountPushSwitches, usePushAccounts } from './multi-account-push';
 import { isDesktopApp } from '@/lib/desktop/bridge';
+import { isAppleMobile } from '@/lib/download-guard';
 import { wordingFor } from '@/lib/desktop/wording';
 import { productName } from '@/lib/product-name';
 import { useConfig } from '@/hooks/use-config';
@@ -36,6 +36,7 @@ import { webPushErrorKey } from '@/lib/web-push-errors';
 import type { PushDevice } from '@/lib/web-push';
 import { IS_LITE } from '@/lib/lite';
 import { useNoThirdPartyTraffic } from '@/hooks/use-third-party-mode';
+import { useLatestRequest } from '@/hooks/use-latest-request';
 import {
   resolveActiveRelayUrl,
   resolvePushRelayOptions,
@@ -54,14 +55,9 @@ type DevicesState =
   | { kind: 'loaded'; devices: PushDevice[] }
   | { kind: 'error' };
 
-/** iPhone or iPad, where Safari only pushes for a site on the home screen. iPadOS says it's a Mac with touch. */
-function isAppleMobile(): boolean {
-  if (typeof navigator === 'undefined') return false;
-  return /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
-}
-
 export function NotificationSettings() {
   const t = useTranslations('settings.notifications');
+  const format = useFormatter();
   const tAppearance = useTranslations('settings.appearance');
   const tDesktopP2 = useTranslations('uxp2_desktop');
   const tUnread = useTranslations('account_unread');
@@ -89,10 +85,12 @@ export function NotificationSettings() {
     pushRelayUrl,
     updateSetting,
   } = useSettingsStore();
-  const { isSettingLocked, isSettingHidden } = usePolicyStore();
+  const { isSettingLocked, isSettingHidden, isFeatureEnabled } = usePolicyStore();
   const policy = usePolicyStore((s) => s.policy);
-  const pushRelayLocked = policy.pushRelayUrlLocked === true;
+  const pushRelayLocked = policy.pushRelayUrlLocked === true || isSettingLocked('pushRelayUrl');
   const client = useAuthStore((s) => s.client);
+  // No calendar on the server or turned off by the admin: nothing to notify about.
+  const calendarShown = (client?.supportsCalendars?.() ?? false) && isFeatureEnabled('calendarEnabled');
   const username = useAuthStore((s) => s.username);
   const { dialogProps: confirmDialogProps, confirm: confirmDialog } = useConfirmDialog();
 
@@ -101,8 +99,13 @@ export function NotificationSettings() {
   const isDemoMode = useAuthStore((s) => s.isDemoMode);
   const supported = typeof window !== 'undefined' && isWebPushSupported() && !isDemoMode;
   // "Inbox only" is enforced by the server's emailPush filter; without that
-  // capability (Stalwart < 0.16.16) the toggle would do nothing.
+  // capability the toggle would do nothing.
   const inboxOnlyAvailable = supported && !inApp && !!client && serverSupportsEmailPush(client);
+  // With each of its rows hidden by the admin, a section has nothing to show.
+  const mailRowsHidden = isSettingHidden('emailNotificationsEnabled') && isSettingHidden('emailNotificationSound') &&
+    (!inboxOnlyAvailable || isSettingHidden('pushNotifyInboxOnly')) && isSettingHidden('faviconUnreadBadge') &&
+    (!severalAccounts || isSettingHidden('unreadBadgeAllAccounts'));
+  const calendarRowsHidden = isSettingHidden('calendarNotificationsEnabled') && isSettingHidden('calendarNotificationSound');
   const [pushStatus, setPushStatus] = useState<PushStatus>(
     supported ? { kind: 'idle' } : { kind: 'unsupported' },
   );
@@ -158,15 +161,23 @@ export function NotificationSettings() {
   // The device list is worth loading even when push is off on this browser -
   // revoking a stale registration left on another device is exactly what you
   // come here for.
+  // Only the list of the account on screen is shown: after a switch, the
+  // old account's list, or an action's refresh started on the old account,
+  // is dropped when it arrives.
+  const beginDevices = useLatestRequest<unknown[]>([client, activeRelayUrl]);
   const refreshDevices = useCallback(async () => {
     if (!client) return;
+    const current = beginDevices([client, activeRelayUrl]);
+    // Asked from a screen that is gone (an action's follow-up): nothing to show.
+    if (!current()) return;
     setDevices({ kind: 'loading' });
     try {
-      setDevices({ kind: 'loaded', devices: await listPushDevices({ client, relayBaseUrl: activeRelayUrl }) });
+      const list = await listPushDevices({ client, relayBaseUrl: activeRelayUrl });
+      if (current()) setDevices({ kind: 'loaded', devices: list });
     } catch {
-      setDevices({ kind: 'error' });
+      if (current()) setDevices({ kind: 'error' });
     }
-  }, [client, activeRelayUrl]);
+  }, [client, activeRelayUrl, beginDevices]);
 
   useEffect(() => {
     void refreshDevices();
@@ -176,7 +187,8 @@ export function NotificationSettings() {
   // In the static Lite build push is off by design (no service worker, see
   // components/service-worker-registration.tsx), not a browser limitation.
   const statusDescription = pushStatus.kind === 'unsupported'
-    // Two sentences, and the home-screen hint only where it applies (settings-p2-4).
+    // Two sentences, and the home-screen hint only on an iPhone or iPad, where
+    // Safari pushes for a site on the home screen alone (settings-p2-4).
     ? (IS_LITE ? t('push.status_lite') : isDemoMode ? t('push.status_demo') : isAppleMobile() ? `${tP2('push_unsupported')} ${t('push.ios_hint')}` : tP2('push_unsupported'))
     : noRelay && !pushEnabled
       ? tThirdParty('push_needs_relay')
@@ -190,15 +202,11 @@ export function NotificationSettings() {
   // mailboxes shared by other users stay silent in the background (they still
   // update while the app is open). Say so instead of leaving users to wonder.
   const mailboxes = useEmailStore((s) => s.mailboxes);
-  // On 0.16 the user's identities tell their groups from mailboxes shared by
-  // ACL (see mailAccountsWithoutPush).
-  const identities = useIdentityStore((s) => s.identities);
   const sharedMailboxesWithoutPush = useMemo(() => {
-    // Re-read after each enable run too: it may have added refused accounts.
     if (!client || pushStatus.kind === 'unsupported') return false;
     const accountIds = mailboxes.flatMap((m) => (m.isShared && m.accountId ? [m.accountId] : []));
-    return mailAccountsWithoutPush(client, accountIds, identities.map((identity) => identity.email)).length > 0;
-  }, [client, mailboxes, identities, pushStatus.kind]);
+    return mailAccountsWithoutPush(client, accountIds).length > 0;
+  }, [client, mailboxes, pushStatus.kind]);
 
   // The refusals a user can do something about get readable text; anything
   // else keeps the error's own message.
@@ -212,10 +220,7 @@ export function NotificationSettings() {
   // path just refreshes the existing subscription's expiry, so a registration
   // holding stale shared-mailbox access survives the round trip (#841).
   const handleEnablePush = async (forceRecreate = false) => {
-    if (!client) {
-      setPushStatus({ kind: 'error', message: 'Sign in first' });
-      return;
-    }
+    if (!client) return;
     setPushStatus({ kind: 'busy' });
     try {
       await enableWebPush({
@@ -350,6 +355,7 @@ export function NotificationSettings() {
         </SettingsSection>
       )}
 
+      {!mailRowsHidden && (
       <SettingsSection id="mail" title={t('email.title')} description={t('email.description')}>
         {!isSettingHidden('emailNotificationsEnabled') && (
         <SettingItem
@@ -364,9 +370,11 @@ export function NotificationSettings() {
         </SettingItem>
         )}
 
+        {!isSettingHidden('emailNotificationSound') && (
         <SettingItem
           label={t('email.sound')}
           description={t('email.sound_desc')}
+          locked={isSettingLocked('emailNotificationSound')}
         >
           <ToggleSwitch
             checked={emailNotificationSound}
@@ -374,6 +382,7 @@ export function NotificationSettings() {
             disabled={!emailNotificationsEnabled}
           />
         </SettingItem>
+        )}
 
         {inboxOnlyAvailable && !isSettingHidden('pushNotifyInboxOnly') && (
         <SettingItem
@@ -390,19 +399,22 @@ export function NotificationSettings() {
         )}
 
         {/* The tab/app icon badge is a new-mail signal too; people look for it here. The desktop app has no tab: the taskbar icon. */}
+        {!isSettingHidden('faviconUnreadBadge') && (
         <SettingItem
           label={wordingFor({ app: tDesktopP2('unread_badge_label'), browser: tAppearance('favicon_unread_badge.label') })}
           description={wordingFor({ app: tDesktopP2('unread_badge_description'), browser: tAppearance('favicon_unread_badge.description') })}
+          locked={isSettingLocked('faviconUnreadBadge')}
         >
           <ToggleSwitch
             checked={faviconUnreadBadge}
             onChange={(checked) => updateSetting('faviconUnreadBadge', checked)}
           />
         </SettingItem>
+        )}
 
         {/* Only means something with a second account. */}
-        {severalAccounts && (
-        <SettingItem label={tUnread('badge_all_accounts.label')} description={wordingFor({ app: tWords('badge_all_app'), browser: tWords('badge_all_browser') })}>
+        {severalAccounts && !isSettingHidden('unreadBadgeAllAccounts') && (
+        <SettingItem label={tUnread('badge_all_accounts.label')} description={wordingFor({ app: tWords('badge_all_app'), browser: tWords('badge_all_browser') })} locked={isSettingLocked('unreadBadgeAllAccounts')}>
           <ToggleSwitch
             checked={unreadBadgeAllAccounts}
             onChange={(checked) => updateSetting('unreadBadgeAllAccounts', checked)}
@@ -411,7 +423,9 @@ export function NotificationSettings() {
         </SettingItem>
         )}
       </SettingsSection>
+      )}
 
+      {calendarShown && !calendarRowsHidden && (
       <SettingsSection id="calendar" title={t('calendar.title')} description={t('calendar.description')}>
         {!isSettingHidden('calendarNotificationsEnabled') && (
         <SettingItem
@@ -426,9 +440,11 @@ export function NotificationSettings() {
         </SettingItem>
         )}
 
+        {!isSettingHidden('calendarNotificationSound') && (
         <SettingItem
           label={t('calendar.sound')}
           description={t('calendar.sound_desc')}
+          locked={isSettingLocked('calendarNotificationSound')}
         >
           <ToggleSwitch
             checked={calendarNotificationSound}
@@ -436,12 +452,17 @@ export function NotificationSettings() {
             disabled={!calendarNotificationsEnabled}
           />
         </SettingItem>
+        )}
       </SettingsSection>
+      )}
 
+      {/* The section holds this one row. */}
+      {!isSettingHidden('notificationSoundChoice') && (
       <SettingsSection id="sound" title={t('sound_selection.title')} description={t('sound_selection.description')}>
         <SettingItem
           label={t('sound_selection.choose')}
           description={t('sound_selection.choose_desc')}
+          locked={isSettingLocked('notificationSoundChoice')}
         >
           <div className="flex items-center gap-2">
             <Button
@@ -465,6 +486,7 @@ export function NotificationSettings() {
           </div>
         </SettingItem>
       </SettingsSection>
+      )}
 
       {/* The desktop app's taskbar flash and quiet hours. Nothing in a browser. */}
       <DesktopOsSettings part="notifications" />
@@ -501,6 +523,7 @@ export function NotificationSettings() {
           <p className="text-xs text-muted-foreground">{t('push.shared_mailboxes_no_push')}</p>
         )}
 
+        {!isSettingHidden('pushRelayUrl') && (
         <SettingItem
           advanced
           label={t('push.relay_label')}
@@ -518,10 +541,11 @@ export function NotificationSettings() {
             />
           )}
         </SettingItem>
+        )}
 
         {pushStatus.kind === 'error' && (
           <p role="alert" className="flex items-start gap-1.5 text-xs text-destructive">
-            <XCircle className="w-3.5 h-3.5 mt-px shrink-0" />
+            <AlertCircle className="w-3.5 h-3.5 mt-px shrink-0" />
             {pushStatus.message}
           </p>
         )}
@@ -561,7 +585,7 @@ export function NotificationSettings() {
                     <p className="text-xs text-muted-foreground">
                       {relayStatusLabel(device.relayStatus)}
                       {device.expires
-                        ? ` · ${t('push.device_expires', { date: new Date(device.expires).toLocaleDateString() })}`
+                        ? ` · ${t('push.device_expires', { date: format.dateTime(new Date(device.expires), { dateStyle: 'medium' }) })}`
                         : ''}
                     </p>
                   </div>

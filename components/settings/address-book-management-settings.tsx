@@ -1,14 +1,16 @@
 "use client";
 
+import { useCollectionDefaults, writableCollection } from '@/stores/collection-defaults';
 import { useEffect, useState } from "react";
 import { useTranslations } from "next-intl";
-import { Book, BookPlus, MoreVertical, Pencil, Share2, Star, Tag, Trash2, Users } from "@/components/icons";
+import { Book, MoreVertical, Pencil, Star, Tag, Trash2, CursorText, Share } from "@/components/icons";
 import { useContactStore } from "@/stores/contact-store";
 import { useAuthStore } from "@/stores/auth-store";
 import { useManagedAccountStore } from "@/stores/managed-account-store";
 import { toast } from "@/stores/toast-store";
 import { SettingsSection } from "./settings-section";
-import { cn } from "@/lib/utils";
+import { cn } from "@/lib/cn";
+import { isComposingKey } from '@/lib/composing-key';
 import { collectionDisplayName } from "@/lib/default-collection-name";
 import { IconButton } from "@/components/ui/icon-button";
 import type { AddressBook, AddressBookRights } from "@/lib/jmap/types";
@@ -19,6 +21,7 @@ import { useConfirmDialog } from "@/hooks/use-confirm-dialog";
 import { useDeleteCategory } from "@/hooks/use-delete-category";
 import { ContextMenu, ContextMenuItem, ContextMenuSeparator } from "@/components/ui/context-menu";
 import { useContextMenu } from "@/hooks/use-context-menu";
+import { countContactKeywords } from "@/lib/contacts/keywords";
 
 function AddressBookEditRow({
   initial,
@@ -48,6 +51,7 @@ function AddressBookEditRow({
           value={name}
           onChange={(e) => setName(e.target.value)}
           onKeyDown={(e) => {
+            if (isComposingKey(e)) return;
             if (e.key === "Enter" && isValid) onSave(name.trim());
             if (e.key === "Escape") onCancel();
           }}
@@ -85,6 +89,7 @@ export function AddressBookManagementSettings() {
   const { client } = useAuthStore();
   const managedAccountId = useManagedAccountStore((s) => s.managedAccountId);
   const { addressBooks, contacts, supportsSync, fetchAddressBooks, createAddressBook, renameAddressBook, shareAddressBook, setDefaultAddressBook, removeAddressBook, renameKeyword } = useContactStore();
+  const bookDefaults = useCollectionDefaults('book', addressBooks);
   const deleteCategory = useDeleteCategory();
   const { dialogProps: confirmProps, confirm } = useConfirmDialog();
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -189,16 +194,14 @@ export function AddressBookManagementSettings() {
   // on wider screens, the ⋮ and right-click menu everywhere.
   const bookActions = (book: AddressBook) => {
     const canRename = !book.isShared || book.myRights?.mayWrite !== false;
-    // The default only applies to books the account owns, and re-setting the
-    // current default is a no-op, so hide it in both cases.
-    const canSetDefault = !!client && !book.isShared && !book.isDefault;
+    const canSetDefault = !!client && writableCollection(book) && !bookDefaults.isDefault(book);
     // The default book is where new contacts go, so it stays; a shared one
     // only when its owner lets this account delete it.
     const canDelete = !!client && !book.isDefault && book.myRights?.mayDelete !== false;
     const actions: Array<{ id: string; label: string; icon: typeof Pencil; run: () => void; disabled?: boolean; destructive?: boolean }> = [];
-    if (canRename) actions.push({ id: "rename", label: t("rename"), icon: Pencil, run: () => setEditingId(book.id) });
+    if (canRename) actions.push({ id: "rename", label: t("rename"), icon: CursorText, run: () => setEditingId(book.id) });
     if (canSetDefault) actions.push({ id: "default", label: t("set_default"), icon: Star, run: () => void handleSetDefault(book), disabled: isLoading });
-    if (!book.isShared && book.myRights?.mayShare) actions.push({ id: "share", label: t("share"), icon: Users, run: () => setSharingId(book.id) });
+    if (!book.isShared && book.myRights?.mayShare) actions.push({ id: "share", label: t("share"), icon: Share, run: () => setSharingId(book.id) });
     if (canDelete) actions.push({ id: "delete", label: t("delete"), icon: Trash2, run: () => void handleDelete(book), disabled: isLoading, destructive: true });
     return actions;
   };
@@ -251,7 +254,7 @@ export function AddressBookManagementSettings() {
         <div className="flex-1 min-w-0">
           <span className="text-sm font-medium truncate block" title={bookName(book)} dir="auto">{bookName(book)}</span>
         </div>
-        {book.isDefault && (
+        {bookDefaults.isDefault(book) && (
           <span className="flex-shrink-0 text-xs text-muted-foreground bg-muted px-2 py-0.5 rounded-full">
             {t("default")}
           </span>
@@ -264,7 +267,7 @@ export function AddressBookManagementSettings() {
               className="flex items-center gap-1 text-xs text-muted-foreground bg-muted px-2 py-0.5 rounded-full"
               title={t("share")}
             >
-              <Users className="w-3 h-3" />
+              <Share className="w-3 h-3" />
               {shareCount}
             </span>
           );
@@ -274,13 +277,13 @@ export function AddressBookManagementSettings() {
         {actions.length > 0 && (
           <IconButton
             label={tContacts("row_actions", { name: bookName(book) })}
-            className="sm:hidden flex-shrink-0 text-muted-foreground"
+            className="@lg:hidden flex-shrink-0 text-muted-foreground"
             onClick={(e) => openContextMenuFrom(e.currentTarget, book, "end")}
           >
             <MoreVertical />
           </IconButton>
         )}
-        <div className="hidden sm:flex items-center gap-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 pointer-coarse:opacity-100 transition-opacity">
+        <div className="hidden @lg:flex items-center gap-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 pointer-coarse:opacity-100 transition-opacity">
           {actions.map((action) => (
             <IconButton
               key={action.id}
@@ -301,21 +304,16 @@ export function AddressBookManagementSettings() {
   };
 
   // Collect keywords with counts
-  const keywordCounts: Record<string, number> = {};
-  for (const c of contacts) {
-    if (c.kind === "group" || !c.keywords) continue;
-    for (const [kw, active] of Object.entries(c.keywords)) {
-      if (active) keywordCounts[kw] = (keywordCounts[kw] || 0) + 1;
-    }
-  }
-  const sortedKeywords = Object.entries(keywordCounts).sort(([a], [b]) => a.localeCompare(b));
+  const sortedKeywords = countContactKeywords(contacts.filter((c) => c.kind !== "group"));
 
   const handleRenameKeyword = async (oldKw: string, newKw: string) => {
     setIsLoading(true);
     try {
-      await renameKeyword(supportsSync && client ? client : null, oldKw, newKw);
+      const { notRenamed } = await renameKeyword(supportsSync && client ? client : null, oldKw, newKw);
       setEditingKeyword(null);
-      toast.success(tContacts("category_renamed"));
+      // Some contacts keep the old name: both categories stay listed.
+      if (notRenamed.length > 0) toast.error(tContacts("category_rename_failed"));
+      else toast.success(tContacts("category_renamed"));
     } catch {
       toast.error(tContacts("category_rename_failed"));
     } finally {
@@ -337,7 +335,7 @@ export function AddressBookManagementSettings() {
           .map(([accountId, group]) => (
           <div key={accountId} className="mt-4 space-y-2">
             <h4 className="text-xs font-medium text-muted-foreground flex items-center gap-1.5">
-              <Share2 className="w-3 h-3" />
+              <Share className="w-3 h-3" />
               {t("shared_prefix", { name: group.accountName })}
             </h4>
             {group.books.map(renderBook)}
@@ -356,7 +354,7 @@ export function AddressBookManagementSettings() {
             onClick={() => setCreating(true)}
             className="flex items-center gap-2 py-2.5 px-3 w-full rounded-md border border-dashed border-border text-sm text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
           >
-            <BookPlus className="w-4 h-4 flex-shrink-0" />
+            <Book className="w-4 h-4 flex-shrink-0" />
             {t("create")}
           </button>
         )}
@@ -398,7 +396,7 @@ export function AddressBookManagementSettings() {
                     className="p-1.5 rounded-md hover:bg-muted text-muted-foreground hover:text-foreground transition-colors"
                     title={tContacts("rename_category")}
                   >
-                    <Pencil className="w-3.5 h-3.5" />
+                    <CursorText className="w-3.5 h-3.5" />
                   </button>
                   <button
                     type="button"

@@ -29,6 +29,9 @@ function getBasePath() {
 }
 
 const BASE_PATH = getBasePath();
+// The status-bar mark of a notification. Android draws only its transparency,
+// so it is a cut-out, never the (often opaque) app icon (#915).
+const NOTIFICATION_BADGE = `${BASE_PATH}/api/notification-badge`;
 const MAILTO_CLIENTS = new Map();
 
 // The build this worker came with (the ?v= the page registered it with).
@@ -62,7 +65,7 @@ self.addEventListener("install", (event) => {
 });
 
 self.addEventListener("activate", (event) => {
-  event.waitUntil(Promise.all([self.clients.claim(), deleteStaleShellCaches(), sweepHandoffsOnActivate(), queueAppLockStep(assumeAppLockOnAtTakeover)]));
+  event.waitUntil(Promise.all([self.clients.claim(), deleteStaleShellCaches(), deleteStaleKeptCode(), sweepHandoffsOnActivate(), queueAppLockStep(assumeAppLockOnAtTakeover)]));
 });
 
 // ---- Offline mode (#523): the app shell ----
@@ -132,6 +135,171 @@ function staticPath(url) {
   return url.pathname === BASE_PATH + "/store-worker.js" || url.pathname.startsWith(BASE_PATH + "/sqlite3mc/");
 }
 
+/**
+ * Where a static file is kept: its address with every path segment encoded
+ * the way Next.js writes it into the page (encodeURIComponent per segment).
+ * The build's file list names /chunks/app/(main)/[locale]/page.js and the
+ * page loads /chunks/app/(main)/%5Blocale%5D/page.js; both land on one key.
+ */
+function staticKey(url) {
+  const path = url.pathname.split("/").map((segment) => {
+    try {
+      return encodeURIComponent(decodeURIComponent(segment));
+    } catch (_) {
+      return segment;
+    }
+  }).join("/");
+  return url.origin + path + url.search;
+}
+
+// ---- Kept code: chunks a page asks to keep, offline mode or not ----
+//
+// App lock seals with code that loads on demand (lib/app-lock/sealing-code.ts).
+// A page that starts offline, or on a network that hangs, would lock without
+// it and fall back to older encryption. So once a page has loaded that code
+// it names the chunks the import loaded, with its build, and they're kept in
+// that build's own cache and answered from it first: they are content-hashed
+// and never change. A build's cache goes once neither this worker nor an open
+// tab runs that build.
+//
+// Only the app's own pages can post here (a worker hears only same-origin
+// clients; plugin frames run on an opaque origin), and all they can do is
+// name files: the worker fetches each itself, from this origin's
+// /_next/static/, and keeps only a JavaScript answer that came straight from
+// there.
+
+const KEPT_CODE_PREFIX = "bulwark-kept-code-";
+// Per message. The page names the sealing code's chunks first; the rest is margin.
+const KEPT_CODE_MAX = 64;
+// Kept key -> the cache it is in. null until read from the caches.
+let keptCode = null;
+let keptCodeRead = null;
+
+function validBuild(buildId) {
+  return typeof buildId === "string" && /^[\w.-]{1,80}$/.test(buildId) ? buildId : null;
+}
+
+function readKeptCode() {
+  if (keptCode) return Promise.resolve(keptCode);
+  if (!keptCodeRead) {
+    keptCodeRead = (async () => {
+      const found = new Map();
+      try {
+        for (const name of await caches.keys()) {
+          if (!name.startsWith(KEPT_CODE_PREFIX)) continue;
+          for (const request of await (await caches.open(name)).keys()) found.set(request.url, name);
+        }
+      } catch (_) {
+        // No Cache API: nothing kept.
+      }
+      keptCode = found;
+      return found;
+    })();
+  }
+  return keptCodeRead;
+}
+
+function isJavaScript(response) {
+  return /\b(?:java|ecma)script\b/i.test(response.headers.get("content-type") || "");
+}
+
+async function keepCode(urls, buildId, clientId) {
+  const build = validBuild(buildId) || BUILD_ID;
+  if (clientId) await recordClientBuild(clientId, build);
+  const kept = await readKeptCode();
+  const name = KEPT_CODE_PREFIX + build;
+  const cache = await caches.open(name);
+  const wanted = [];
+  for (const raw of urls) {
+    let url;
+    try {
+      url = new URL(String(raw), self.location.origin);
+    } catch (_) {
+      continue;
+    }
+    if (!staticPath(url) || !url.pathname.endsWith(".js")) continue;
+    wanted.push(staticKey(url));
+    if (wanted.length === KEPT_CODE_MAX) break;
+  }
+  for (const key of wanted) {
+    if (kept.get(key) === name) continue;
+    try {
+      // Kept already, by another worker of this origin (the one before a deploy, say).
+      if (await cache.match(key)) {
+        kept.set(key, name);
+        continue;
+      }
+      const response = await fetch(key);
+      if (response.ok && response.type === "basic" && !response.redirected && isJavaScript(response)) {
+        await cache.put(key, response);
+        kept.set(key, name);
+      }
+    } catch (_) {
+      // Asked again the next time the page loads the code.
+    }
+  }
+  await deleteStaleKeptCode();
+}
+
+/** Drops the kept code of builds neither this worker nor an open tab runs. */
+async function deleteStaleKeptCode() {
+  if (typeof caches === "undefined" || typeof caches.keys !== "function") return;
+  try {
+    const open = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+    const openIds = new Set(open.map((c) => c.id));
+    const map = await readClientBuilds();
+    const inUse = new Set([BUILD_ID]);
+    for (const [id, build] of Object.entries(map)) if (openIds.has(id)) inUse.add(build);
+    const kept = await readKeptCode();
+    for (const name of await caches.keys()) {
+      if (!name.startsWith(KEPT_CODE_PREFIX) || inUse.has(name.slice(KEPT_CODE_PREFIX.length))) continue;
+      await caches.delete(name);
+      for (const [key, where] of kept) if (where === name) kept.delete(key);
+    }
+  } catch (_) {
+    // Tried again at the next activation or keep.
+  }
+}
+
+function keptCodeKey(request) {
+  if (!keptCode || keptCode.size === 0 || request.method !== "GET") return null;
+  const url = new URL(request.url);
+  if (!staticPath(url)) return null;
+  const key = staticKey(url);
+  return keptCode.has(key) ? key : null;
+}
+
+/** A chunk request while the kept keys are still being read (the worker just started). */
+function mayBeKeptCode(request) {
+  if (keptCode || request.method !== "GET") return false;
+  const url = new URL(request.url);
+  return staticPath(url) && url.pathname.endsWith(".js");
+}
+
+async function respondWithKeptCode(request, key) {
+  try {
+    const name = keptCode && keptCode.get(key);
+    const hit = name && (await caches.has(name)) ? await (await caches.open(name)).match(key) : null;
+    if (hit) return hit;
+  } catch (_) {
+    // The cache went: the network.
+  }
+  return fetch(request);
+}
+
+/** Waits for the kept keys, then answers as the fetch handler would have. */
+async function respondOnceKeptCodeRead(request) {
+  await readKeptCode();
+  const key = keptCodeKey(request);
+  if (key) return respondWithKeptCode(request, key);
+  const route = (await readOfflineShell()) ? offlineRoute(request) : null;
+  return route ? route(request) : fetch(request);
+}
+
+if (typeof caches !== "undefined" && caches && typeof caches.open === "function") {
+  readKeptCode();
+}
+
 /** Where a page of the app is kept: its address without the query. */
 function documentKey(url) {
   return url.origin + url.pathname.replace(/\/+$/, "");
@@ -169,8 +337,11 @@ async function cachedDocument(url) {
  * belong in the new build's cache, not in its own.
  */
 function shellCacheFor(response) {
-  const build = response.headers.get("x-bulwark-build") || "";
-  return /^[\w.-]{1,80}$/.test(build) ? SHELL_CACHE_PREFIX + build : SHELL_CACHE;
+  return shellCacheOf(response.headers.get("x-bulwark-build"));
+}
+
+function shellCacheOf(build) {
+  return typeof build === "string" && /^[\w.-]{1,80}$/.test(build) ? SHELL_CACHE_PREFIX + build : SHELL_CACHE;
 }
 
 async function respondWithDocument(request) {
@@ -191,12 +362,15 @@ async function respondWithDocument(request) {
 }
 
 async function respondWithStatic(request) {
-  const hit = await caches.match(request.url);
+  const key = staticKey(new URL(request.url));
+  const hit = await caches.match(key);
   if (hit) return hit;
   const response = await fetch(request);
-  if (response.ok && response.type === "basic") {
+  // Not a redirect, and not a page in place of a file (a proxy's error page with a 200).
+  const type = response.headers.get("content-type") || "";
+  if (response.ok && response.type === "basic" && !response.redirected && !type.includes("text/html")) {
     const copy = response.clone();
-    caches.open(shellCacheFor(response)).then((cache) => cache.put(request.url, copy)).catch(() => {});
+    caches.open(shellCacheFor(response)).then((cache) => cache.put(key, copy)).catch(() => {});
   }
   return response;
 }
@@ -236,8 +410,7 @@ function offlineRoute(request) {
  */
 async function precacheShell(urls, buildId) {
   if (!Array.isArray(urls) || urls.length === 0) return;
-  const name = typeof buildId === "string" && /^[\w.-]{1,80}$/.test(buildId) ? SHELL_CACHE_PREFIX + buildId : SHELL_CACHE;
-  const cache = await caches.open(name);
+  const cache = await caches.open(shellCacheOf(buildId));
   const wanted = urls.filter((u) => typeof u === "string");
   for (let i = 0; i < wanted.length; i += 8) {
     await Promise.all(wanted.slice(i, i + 8).map(async (u) => {
@@ -245,7 +418,7 @@ async function precacheShell(urls, buildId) {
         const url = new URL(u, self.location.origin);
         if (url.origin !== self.location.origin) return;
         const page = appPagePath(url) !== null && !staticPath(url);
-        const key = page ? documentKey(url) : url.href;
+        const key = page ? documentKey(url) : staticKey(url);
         if (await cache.match(key)) return;
         const response = await fetch(url.href, { credentials: "same-origin" });
         if (!response.ok || response.type !== "basic") return;
@@ -481,9 +654,58 @@ async function receiveShare(request) {
   }
 }
 
+/**
+ * The server pushes new mail only, so a message read in the app keeps its
+ * notification. The page's own Email/set that sets $seen tells the worker,
+ * which closes the account's notification standing for that message.
+ */
+function closeNotificationsOfReadMail(event) {
+  if (event.request.method !== "POST") return;
+  // JMAP calls alone: an upload or a share keeps its one copy of the file.
+  if (!(event.request.headers.get("content-type") || "").startsWith("application/json")) return;
+  let copy;
+  try {
+    copy = event.request.clone();
+  } catch (_) {
+    return;
+  }
+  event.waitUntil(copy.text().then(async (body) => {
+    if (!body.includes("Email/set") || !body.includes("$seen")) return;
+    const read = new Map();
+    for (const [method, args] of JSON.parse(body).methodCalls || []) {
+      if (method !== "Email/set" || !args || !args.update) continue;
+      for (const [id, patch] of Object.entries(args.update)) {
+        if (patch && (patch["keywords/$seen"] === true || (patch.keywords && patch.keywords.$seen === true))) {
+          if (!read.has(args.accountId)) read.set(args.accountId, new Set());
+          read.get(args.accountId).add(id);
+        }
+      }
+    }
+    if (read.size === 0) return;
+    for (const notification of await self.registration.getNotifications()) {
+      const data = notification.data || {};
+      const ids = read.get(data.accountId);
+      if (!ids || !String(notification.tag).startsWith("bulwark-mail:")) continue;
+      if ((Array.isArray(data.ids) ? data.ids : [data.emailId]).some((id) => ids.has(id))) notification.close();
+    }
+  }).catch(() => {
+    // Not a JMAP request, or nothing on screen to close.
+  }));
+}
+
 self.addEventListener("fetch", (event) => {
+  closeNotificationsOfReadMail(event);
   if (isShareTarget(event.request)) {
     event.respondWith(receiveShare(event.request));
+    return;
+  }
+  const kept = keptCodeKey(event.request);
+  if (kept) {
+    event.respondWith(respondWithKeptCode(event.request, kept));
+    return;
+  }
+  if (mayBeKeptCode(event.request)) {
+    event.respondWith(respondOnceKeptCodeRead(event.request));
     return;
   }
   // Offline mode off (known): the network, untouched, as without a worker.
@@ -532,6 +754,10 @@ self.addEventListener("message", (event) => {
   if (data.type === "app-lock") {
     const clientId = event.source && event.source.id;
     event.waitUntil(queueAppLockStep(() => writeAppLockState(data.state, clientId, data.at)));
+    return;
+  }
+  if (data.type === "keep-code") {
+    event.waitUntil(keepCode(Array.isArray(data.urls) ? data.urls : [], data.buildId, event.source && event.source.id).catch(() => {}));
     return;
   }
   if (data.type === "offline-shell") {
@@ -593,13 +819,8 @@ self.addEventListener("message", (event) => {
   }
 
   if (data.type === "focus-existing-mailto-client") {
-    event.waitUntil(focusExistingWindowClient(event.source && event.source.id, true));
-    return;
+    event.waitUntil(focusExistingWindowClient(event.source && event.source.id));
   }
-
-  if (data.type !== "focus-existing-client") return;
-
-  event.waitUntil(focusExistingWindowClient(event.source && event.source.id));
 });
 
 async function handlePush(event) {
@@ -656,7 +877,7 @@ async function handlePush(event) {
         body: "You have new mail",
         tag: "bulwark-mail:" + (accountId || "default"),
         icon: `${BASE_PATH}/api/pwa-icon/192`,
-        badge: `${BASE_PATH}/api/pwa-icon/192`,
+        badge: NOTIFICATION_BADGE,
         data: { kind: "mail-list", accountId },
       });
     }
@@ -671,7 +892,7 @@ async function notifyAccount(accountId, emailIds, accountLabel, lingering = []) 
   // state-change path, a junk delivery wakes us while an unread message we
   // already announced is still sitting in the Inbox - without this we would
   // re-buzz for that old message.
-  const notified = await readNotifiedIds(accountId, accountLabel);
+  let notified = await readNotifiedIds(accountId, accountLabel);
   const freshIds = emailIds.filter((id) => !notified.includes(id));
   const groupTag = "bulwark-mail:" + (accountId || "default");
   if (emailIds.length > 0 && freshIds.length === 0) {
@@ -697,15 +918,18 @@ async function notifyAccount(accountId, emailIds, accountLabel, lingering = []) 
   // No login in this browser could read the account, not even after the route
   // renewed its token: signed out, or the sign-in can't be renewed from here.
   let previewSignedOut = false;
-  // Locked: not a word about the message, so it isn't even looked up.
+  // Locked: not a word about the message. The route is still asked, with
+  // `locked=1` so it reads and sends nothing but ids: whether a team note woke
+  // us is all this worker takes from it then.
   const lockHidesContent = await appLockHidesContent();
-  if (!lockHidesContent) try {
+  try {
     const query = new URLSearchParams();
     if (accountId) query.set("accountId", accountId);
     // The relay record's label is the login that registered. Account and message
     // ids repeat across logins, and this tells them apart.
     if (accountLabel) query.set("login", accountLabel);
     if (freshIds.length > 0) query.set("emailId", freshIds[freshIds.length - 1]);
+    if (lockHidesContent) query.set("locked", "1");
     const qs = query.toString();
     const previewUrl = `${BASE_PATH}/api/push/preview${qs ? `?${qs}` : ""}`;
     // A notification shown more than 30 s after the push counts as a silent
@@ -750,6 +974,40 @@ async function notifyAccount(accountId, emailIds, accountLabel, lingering = []) 
     previewOk = false;
   }
 
+  // A team note (app/api/push/preview): one that mentions this login is told
+  // once, under a tag of its own; any other note has nothing to say. Each
+  // note wakes every member of the team on some servers.
+  const mention = previewOk && preview && preview.mention && typeof preview.mention.noteId === "string" && preview.mention.noteId
+    ? preview.mention
+    : null;
+  let mentionShown = false;
+  // Undo brings a deleted note back with a new id and the same Message-ID.
+  const mentionKeys = mention
+    ? [mention.noteId].concat(typeof mention.messageId === "string" && mention.messageId ? [`note:${mention.messageId}`] : [])
+    : [];
+  if (mention && !mentionKeys.some((key) => notified.includes(key))) {
+    const noteSlot = Number.isInteger(preview.slot) ? preview.slot : undefined;
+    const noteLogin = typeof preview.login === "string" ? preview.login : undefined;
+    await showMention(mention, !!preview.redacted || lockHidesContent, accountId, accountLabel, noteSlot, noteLogin);
+    notified = notified.concat(mentionKeys);
+    await writeNotifiedIds(accountId, accountLabel, notified.concat(freshIds));
+    mentionShown = true;
+  }
+  // Nothing more to say: a push has to end in a notification, and the mention was one.
+  const quiet = () => (mentionShown ? Promise.resolve() : showWithoutAlert(groupTag));
+  if (previewOk && preview && preview.skip === true) {
+    if (freshIds.length > 0 && !mentionShown) await writeNotifiedIds(accountId, accountLabel, notified.concat(freshIds));
+    await quiet();
+    return;
+  }
+  // Locked, mail is told of as it was before the worker asked: "New mail", with
+  // nothing from the answer.
+  if (lockHidesContent) {
+    preview = null;
+    previewOk = false;
+    previewSignedOut = false;
+  }
+
   const email = preview && preview.email ? preview.email : null;
   const unreadTotal = preview && typeof preview.unreadTotal === "number"
     ? preview.unreadTotal
@@ -761,6 +1019,12 @@ async function notifyAccount(accountId, emailIds, accountLabel, lingering = []) 
   // notification must not land on whoever signed into the slot since.
   const login = preview && typeof preview.login === "string" ? preview.login : undefined;
 
+  // The installed app's icon follows this account's Inbox while no window is
+  // open to do it (#1516).
+  if (previewOk && preview && typeof preview.inboxUnread === "number") {
+    await queueAppBadgeStep(() => appBadgeFromPush(accountId, accountLabel, preview.inboxUnread));
+  }
+
   // Push subscription is scoped to EmailDelivery, but stragglers from the
   // older broader-types subscription, marking-as-read races and verification
   // pings can still wake us with no actual unread mail. When the preview API
@@ -768,7 +1032,7 @@ async function notifyAccount(accountId, emailIds, accountLabel, lingering = []) 
   // failed (network/auth/server down) we cannot tell, so fall through to the
   // generic "New mail" toast rather than miss a real delivery.
   if (previewOk && !email && unreadTotal === 0) {
-    await showWithoutAlert(groupTag);
+    await quiet();
     return;
   }
 
@@ -776,7 +1040,7 @@ async function notifyAccount(accountId, emailIds, accountLabel, lingering = []) 
   // message is one we already announced, so whatever woke us was not new
   // Inbox mail - typically a delivery into Junk or a Sieve-filed folder.
   if (emailIds.length === 0 && previewOk && email && notified.includes(email.id)) {
-    await showWithoutAlert(groupTag);
+    await quiet();
     return;
   }
 
@@ -836,7 +1100,7 @@ async function notifyAccount(accountId, emailIds, accountLabel, lingering = []) 
     // Branded app icon via the PWA-icon endpoint (admin-configured, else the
     // built-in default). The static /icon-192x192.png ignored admin branding.
     icon: `${BASE_PATH}/api/pwa-icon/192`,
-    badge: `${BASE_PATH}/api/pwa-icon/192`,
+    badge: NOTIFICATION_BADGE,
     data,
     // Inside the quiet window, or with the sound setting off, the
     // notification still appears or updates, without a sound.
@@ -850,6 +1114,41 @@ async function notifyAccount(accountId, emailIds, accountLabel, lingering = []) 
 }
 
 const NOTIFICATION_IDS_LIMIT = 100;
+
+/**
+ * "Mabel mentioned you in <subject>", or under "Push without sender and subject"
+ * (or with either missing) "You were mentioned in a team mailbox". Not part of
+ * the account's mail notification: a tag per note, and a click that opens the
+ * message the note is about, at the note.
+ */
+async function showMention(mention, redacted, accountId, accountLabel, slot, login) {
+  const { labels } = await readNotificationActionPrefs();
+  const from = typeof mention.from === "string" ? mention.from : "";
+  const subject = typeof mention.subject === "string" ? mention.subject : "";
+  const title = redacted || !from || !subject
+    ? labels.mentionedHidden
+    : labels.mentionedYou.replace(/\{(name|subject)\}/g, (_, key) => (key === "name" ? from : subject));
+  const audible = (await soundPreference()) && !(await withinQuietWindow(accountId));
+  await self.registration.showNotification(title, {
+    // Which login, as a mail notification's title says it.
+    body: accountLabel || "",
+    // Ids repeat across accounts and logins.
+    tag: `mention-${accountLabel || "default"}:${accountId || "default"}:${mention.noteId}`,
+    icon: `${BASE_PATH}/api/pwa-icon/192`,
+    badge: NOTIFICATION_BADGE,
+    data: {
+      kind: "mention",
+      noteId: mention.noteId,
+      emailId: typeof mention.emailId === "string" ? mention.emailId : undefined,
+      threadId: typeof mention.threadId === "string" ? mention.threadId : undefined,
+      accountId,
+      slot,
+      login,
+    },
+    renotify: audible,
+    silent: !audible,
+  });
+}
 
 /** The messages the account's notification on screen stands for. */
 async function idsOnScreen(groupTag) {
@@ -881,7 +1180,7 @@ const PREVIEW_LATE = Symbol("preview late");
 async function showWithoutAlert(groupTag) {
   const options = {
     icon: `${BASE_PATH}/api/pwa-icon/192`,
-    badge: `${BASE_PATH}/api/pwa-icon/192`,
+    badge: NOTIFICATION_BADGE,
     renotify: false,
     silent: true,
   };
@@ -1032,7 +1331,7 @@ async function closeMailNotifications() {
     const shown = await self.registration.getNotifications();
     for (const notification of shown) {
       const tag = typeof notification.tag === "string" ? notification.tag : "";
-      if (tag.startsWith("bulwark-mail:") || tag.startsWith("calendar-reminder:")) notification.close();
+      if (tag.startsWith("bulwark-mail:") || tag.startsWith("calendar-reminder:") || tag.startsWith("mention-")) notification.close();
     }
   } catch (_) {
     // Nothing more a worker can do.
@@ -1071,6 +1370,50 @@ async function appLockHidesContent() {
     // Can't tell: a generic notification loses little.
     return true;
   }
+}
+
+// ---- App badge (#1516) ----
+//
+// The page badges the installed app's icon with the unread count of the
+// inboxes it counts (components/favicon-badge.tsx) and leaves that number
+// here, with each login's share in it and the badge setting
+// (lib/app-badge-worker.ts). With no window open, a push for one of those
+// logins' own account replaces that login's share with its Inbox's unread
+// count now. Anything the page didn't count (another login while "count every
+// account" is off, a shared account, two logins with one user name) leaves
+// the badge as it is.
+
+function appBadgeKey() {
+  return `${self.location.origin}${BASE_PATH}/__push-state/app-badge`;
+}
+
+let appBadgeSteps = Promise.resolve();
+
+// One push can name several accounts; their updates must not overwrite each other.
+function queueAppBadgeStep(step) {
+  const run = appBadgeSteps.then(step);
+  appBadgeSteps = run.catch(() => {});
+  return run.catch(() => {});
+}
+
+async function appBadgeFromPush(accountId, accountLabel, inboxUnread) {
+  const nav = self.navigator;
+  if (!accountLabel || !nav || typeof nav.setAppBadge !== "function") return;
+  if (!Number.isInteger(inboxUnread) || inboxUnread < 0) return;
+  // An open window badges the icon itself, from counts it keeps live.
+  const open = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+  if (open.length > 0) return;
+  const cache = await caches.open(PUSH_STATE_CACHE);
+  const res = await cache.match(appBadgeKey());
+  const state = res ? await res.json() : null;
+  if (!state || state.enabled !== true || !Number.isInteger(state.total)) return;
+  const entry = state.logins && state.logins[accountLabel];
+  if (!entry || entry.accountId !== accountId || !Number.isInteger(entry.unread)) return;
+  const total = Math.max(0, state.total - entry.unread + inboxUnread);
+  const next = { ...state, total, logins: { ...state.logins, [accountLabel]: { ...entry, unread: inboxUnread } } };
+  await cache.put(appBadgeKey(), new Response(JSON.stringify(next), { headers: { "Content-Type": "application/json" } }));
+  if (total > 0) await nav.setAppBadge(total);
+  else if (typeof nav.clearAppBadge === "function") await nav.clearAppBadge();
 }
 
 function lastAlertKey() {
@@ -1336,13 +1679,15 @@ async function handleNotificationClick(event) {
   }
 }
 
+/** Sorts windows with the one in front first. */
+const frontRank = (client) => (client.focused ? 0 : client.visibilityState === "visible" ? 1 : 2);
+
 /**
  * The windows a click may take over, the one in front first. Not a frame inside
  * a page, and not a pop-out or a protocol page: navigating one of those would
  * lose what it shows and leave the message in a window without the app around it.
  */
 function windowsForClick(allClients) {
-  const score = (client) => (client.focused ? 0 : client.visibilityState === "visible" ? 1 : 2);
   return allClients
     .filter((client) => {
       if (client.frameType && client.frameType !== "top-level") return false;
@@ -1352,11 +1697,11 @@ function windowsForClick(allClients) {
         return true;
       }
     })
-    .sort((a, b) => score(a) - score(b));
+    .sort((a, b) => frontRank(a) - frontRank(b));
 }
 
-async function focusExistingWindowClient(sourceClientId, requireMailtoReady) {
-  const entry = await findReusableWindowClientEntry(sourceClientId, requireMailtoReady);
+async function focusExistingWindowClient(sourceClientId) {
+  const entry = await findReusableWindowClientEntry(sourceClientId);
   const client = entry && entry.client;
   if (client && "focus" in client) {
     return client.focus();
@@ -1364,7 +1709,7 @@ async function focusExistingWindowClient(sourceClientId, requireMailtoReady) {
 }
 
 async function handleMailtoFocusNotificationClick() {
-  const entry = await findReusableWindowClientEntry(null, true);
+  const entry = await findReusableWindowClientEntry(null);
   const client = entry && entry.client;
   if (client && "focus" in client) {
     try {
@@ -1382,7 +1727,7 @@ async function handleMailtoFocusNotificationClick() {
 async function handleOpenMailtoInClient(event) {
   const data = event.data || {};
   const responsePort = event.ports && event.ports[0];
-  const entry = await findReusableWindowClientEntry(event.source && event.source.id, true);
+  const entry = await findReusableWindowClientEntry(event.source && event.source.id);
   const client = entry && entry.client;
   const state = entry && entry.state;
 
@@ -1416,7 +1761,7 @@ async function showMailtoFocusNotification(state) {
       body: state.focusNotificationBody || "The request was opened in Bulwark. Click to bring it to the front.",
       tag: "bulwark-mailto-focus",
       icon: `${BASE_PATH}/api/pwa-icon/192`,
-      badge: `${BASE_PATH}/api/pwa-icon/192`,
+      badge: NOTIFICATION_BADGE,
       data: { kind: "protocol-mailto-focus" },
       renotify: true,
     });
@@ -1425,7 +1770,7 @@ async function showMailtoFocusNotification(state) {
   }
 }
 
-async function findReusableWindowClientEntry(sourceClientId, requireMailtoReady) {
+async function findReusableWindowClientEntry(sourceClientId) {
   const scopedPath = BASE_PATH ? `${BASE_PATH}/` : "/";
   const allClients = await self.clients.matchAll({
     type: "window",
@@ -1436,7 +1781,7 @@ async function findReusableWindowClientEntry(sourceClientId, requireMailtoReady)
   for (const client of allClients) {
     if (client.id === sourceClientId) continue;
     const state = MAILTO_CLIENTS.get(client.id);
-    if (requireMailtoReady && !state) continue;
+    if (!state) continue;
 
     try {
       const url = new URL(client.url);
@@ -1462,8 +1807,8 @@ async function findReusableWindowClientEntry(sourceClientId, requireMailtoReady)
  *
  * Deliberately duplicated from lib/deep-links.ts: this file is served raw, not
  * bundled, so it cannot import from the app. The locale segment is matched by
- * shape (two lowercase letters) because the worker has no locale list - and no
- * app route is a bare two-letter segment.
+ * shape (two lowercase letters, a region after them as in zh-TW) because the
+ * worker has no locale list - and no app route is a bare two-letter segment.
  */
 function isMailSectionPath(path) {
   if (!path) return true;
@@ -1472,13 +1817,11 @@ function isMailSectionPath(path) {
     rest = rest.slice(BASE_PATH.length);
   }
   const segments = rest.split("/").filter(Boolean);
-  if (segments.length > 0 && /^[a-z]{2}$/.test(segments[0])) segments.shift();
+  if (segments.length > 0 && /^[a-z]{2}(-[A-Za-z]{2,4})?$/.test(segments[0])) segments.shift();
   return segments.length === 0 || segments[0] === "mail";
 }
 
 function getReusableClientScore(state) {
-  if (!state) return 4;
-
   const isMailSection = isMailSectionPath(state.path);
   if (state.standalone && isMailSection) return 0;
   if (isMailSection) return 1;
@@ -1507,9 +1850,17 @@ function buildClickUrl(data, reply) {
   if (Number.isInteger(data.slot)) params.set("slot", String(data.slot));
   if (typeof data.accountId === "string" && data.accountId) params.set("owner", data.accountId);
   if (reply) params.set("reply", "1");
+  // A mention: the conversation opens at the note.
+  if (data.kind === "mention" && typeof data.noteId === "string" && data.noteId) params.set("note", data.noteId);
   // Not params.size: Safari before 17 (iOS 16.4+ web push) lacks it.
   const qs = params.toString();
   const targetQuery = qs ? `?${qs}` : "";
+  if (data.kind === "mention") {
+    // Without the message (its conversation wasn't found), the team's Inbox.
+    return typeof data.emailId === "string" && data.emailId
+      ? `${BASE_PATH}/mail/message/${encodeURIComponent(data.emailId)}${targetQuery}`
+      : `${BASE_PATH}/mail/folder/inbox${targetQuery}`;
+  }
   if (data.kind === "email" && data.emailId) {
     // Permalink (#733). Under NEXT_PUBLIC_LOCALE_PREFIX=always the proxy
     // redirects this to the localised path; the worker has no locale to add.
@@ -1546,14 +1897,6 @@ const ACTION_ROUTE_DEADLINE_MS = 4_500;
 // after a notification click, so the fallback can still open the message.
 
 const OUTBOX_SYNC_TAG = "bulwark-outbox";
-
-function notificationActionPrefsKey() {
-  return `${self.location.origin}${BASE_PATH}/__push-state/actions`;
-}
-
-function pendingReplyKey() {
-  return `${self.location.origin}${BASE_PATH}/__push-state/pending-reply`;
-}
 
 function clientLoginsKey() {
   return `${self.location.origin}${BASE_PATH}/__push-state/client-logins`;
@@ -1598,7 +1941,7 @@ async function readNotificationActionPrefs() {
   let stored = null;
   try {
     const cache = await caches.open(PUSH_STATE_CACHE);
-    const res = await cache.match(notificationActionPrefsKey());
+    const res = await cache.match(`${self.location.origin}${BASE_PATH}/__push-state/actions`);
     stored = res ? await res.json() : null;
   } catch (_) {
     stored = null;
@@ -1613,6 +1956,9 @@ async function readNotificationActionPrefs() {
       markRead: labels.markRead || "Mark as read",
       reply: labels.reply || "Reply",
       replyPlaceholder: labels.replyPlaceholder || "Write a reply",
+      // Team notes: "{name}" and "{subject}" are filled in here.
+      mentionedYou: labels.mentionedYou || "{name} mentioned you in “{subject}”",
+      mentionedHidden: labels.mentionedHidden || "You were mentioned in a team mailbox",
     },
   };
 }
@@ -1700,10 +2046,9 @@ function askClient(client, message, takeMs) {
 
 /** The first open tab that takes the action, the one in front first. */
 async function askOpenClients(message, allClients) {
-  const score = (client) => (client.focused ? 0 : client.visibilityState === "visible" ? 1 : 2);
   const ordered = allClients
     .filter((client) => !client.frameType || client.frameType === "top-level")
-    .sort((a, b) => score(a) - score(b));
+    .sort((a, b) => frontRank(a) - frontRank(b));
   const held = await readClientLogins();
   const holdsLogin = (client) => Array.isArray(held[client.id]) && held[client.id].includes(message.login);
   const giveUpAt = Date.now() + CLIENTS_TAKE_TOTAL_MS;
@@ -1730,7 +2075,7 @@ async function keepPendingReply(emailId, text, login) {
   try {
     const cache = await caches.open(PUSH_STATE_CACHE);
     await cache.put(
-      pendingReplyKey(),
+      `${self.location.origin}${BASE_PATH}/__push-state/pending-reply`,
       new Response(JSON.stringify({ emailId, text, login: typeof login === "string" ? login : undefined, at: Date.now() }), {
         headers: { "Content-Type": "application/json" },
       }),

@@ -8,6 +8,7 @@ import { ShareCollectionDialog } from "@/components/settings/share-collection-di
 import { toast } from "@/stores/toast-store";
 import { useFocusTrap } from "@/hooks/use-focus-trap";
 import { useTranslations } from "next-intl";
+import { shownErrorText } from "@/lib/error-message";
 
 interface MailboxShareDialogProps {
   client: IJMAPClient;
@@ -29,16 +30,15 @@ export function MailboxShareDialog({ client, mailbox, onClose }: MailboxShareDia
   // the owner's (un-namespaced) mailbox id.
   const accountId = mailbox.isShared ? mailbox.accountId : undefined;
   const jmapMailboxId = mailbox.originalId || mailbox.id;
+  // Whoever reads a team's Inbox reads its notes: their folder, which no list
+  // shows, gets every change of the Inbox's sharing along with it.
+  const isTeamInbox = mailbox.role === "inbox" && accountId !== undefined;
 
   const load = useCallback(async () => {
-    if (!client.getMailboxShareWith) {
-      setShareWith(null);
-      return;
-    }
     try {
       setShareWith(await client.getMailboxShareWith(jmapMailboxId, accountId));
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : t("share_failed"));
+      toast.error(shownErrorText(err, t("share_failed")));
       onClose();
     }
   }, [client, jmapMailboxId, accountId, onClose, t]);
@@ -79,7 +79,10 @@ export function MailboxShareDialog({ client, mailbox, onClose }: MailboxShareDia
       ownAccountId={mailbox.accountId || client.getAccountId()}
       onShare={async (principalId, rights) => {
         if (!client.setMailboxShare) return;
-        await client.setMailboxShare(jmapMailboxId, principalId, rights as MailboxRights | null, accountId);
+        await client.setMailboxShare(
+          jmapMailboxId, principalId, rights as MailboxRights | null, accountId,
+          isTeamInbox ? client.hiddenMailboxIds(accountId) : [],
+        );
         await load();
       }}
       onClose={onClose}

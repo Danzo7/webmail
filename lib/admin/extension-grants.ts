@@ -22,6 +22,7 @@
 
 import { IMPLICIT_PERMISSIONS } from '@/lib/plugin-types';
 import { isSealed } from '@/lib/plugin-secrets/sealed';
+import { parseHttpUrl } from '@/lib/http-url';
 
 /** What a plugin is granted, or what the admin was shown or approved. */
 export interface Grants {
@@ -83,12 +84,7 @@ const strings = (value: unknown): string[] =>
 
 function urlOrigin(value: unknown): string | null {
   if (typeof value !== 'string') return null;
-  try {
-    const url = new URL(value);
-    return url.protocol === 'https:' || url.protocol === 'http:' ? url.origin : null;
-  } catch {
-    return null;
-  }
+  return parseHttpUrl(value)?.origin ?? null;
 }
 
 /**
@@ -360,5 +356,26 @@ export function describeReachAdded(added: Grants, firstInstall = false): string[
   }
   if (added.privileged) lines.push('Runs with full access to the app.');
   if (added.skin) lines.push('Brings a skin that restyles every part of the app.');
+  return lines;
+}
+
+/** The `t` of admin.extension, for the admin helpers that are no components. */
+export type Translate = (key: string, values?: Record<string, string | number>) => string;
+
+/** describeReachAdded in the admin's language, for the admin pages (the API routes keep English). */
+export function describeReach(added: Grants, firstInstall: boolean, t: Translate): string[] {
+  const when = firstInstall ? 'first' : 'now';
+  const lines: string[] = [];
+  if (added.httpOrigins.length > 0) lines.push(t('reach_contact', { when, list: added.httpOrigins.join(', ') }));
+  if (added.apiPostPaths.length > 0) lines.push(t('reach_post', { when, list: added.apiPostPaths.join(', ') }));
+  if (added.frameOrigins.length > 0) lines.push(t('reach_embed', { when, list: added.frameOrigins.join(', ') }));
+  if (added.credentialOrigins.length > 0) lines.push(t('reach_send_credentials', { when, list: added.credentialOrigins.join(', ') }));
+  if (added.credentials.length > 0) lines.push(t('reach_credentials', { list: added.credentials.join('; ') }));
+  if (added.formerSecrets.length > 0) {
+    const names = added.formerSecrets.map((key) => `"${key}"`).join(', ');
+    lines.push(t('reach_former_secrets', { count: added.formerSecrets.length, names }));
+  }
+  if (added.privileged) lines.push(t('reach_privileged'));
+  if (added.skin) lines.push(t('reach_skin'));
   return lines;
 }

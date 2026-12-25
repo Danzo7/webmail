@@ -2,9 +2,10 @@ import type { IJMAPClient, UploadedEmailImport, UploadedEmailImportResult } from
 import type { Mailbox } from "@/lib/jmap/types";
 import { checkpointKey, deleteCheckpoint, readCheckpoint, writeCheckpoint } from "./checkpoints";
 import type { ImportDedupe } from "./dedupe";
-import { isNetworkFailure } from "@/lib/jmap/offline-hooks";
+import { isNetworkFailure } from "@/lib/jmap/core/interceptor";
 import { holdLock } from "./locks";
 import { emlSource, importedKeywords, maildirSource, mboxSource, zipSource, type ImportFormat, type ImportItem, type ItemSource, type MaildirFile, type SkipReason, type SourceOptions } from "./sources";
+import { errorMessage, isAbort } from "@/lib/error-message";
 
 /**
  * One engine for every mail import (EML, ZIP, mbox, PST): it reads messages
@@ -110,10 +111,6 @@ export class ImportCancelled extends Error {
   }
 }
 
-function isAbort(error: unknown): boolean {
-  return (error as { name?: string } | null)?.name === "AbortError";
-}
-
 /** The client knows it can't reach the server right now. That passes: it says nothing about the message. */
 function isOffline(error: unknown): boolean {
   return (error as { name?: string } | null)?.name === "OfflineUnavailableError";
@@ -201,7 +198,9 @@ export class FolderResolver {
   ) {}
 
   private async list(): Promise<Mailbox[]> {
-    if (!this.mailboxes) this.mailboxes = await this.client.getMailboxes(this.accountId);
+    // Team notes included, so an export's "Team notes" goes back into the
+    // existing folder instead of a second one.
+    if (!this.mailboxes) this.mailboxes = await this.client.getMailboxes(this.accountId, { includeHidden: true });
     return this.mailboxes;
   }
 
@@ -389,7 +388,7 @@ export async function runImport(options: ImportOptions): Promise<ImportProgress>
       if (savedAs[i] === state) return Promise.resolve();
       savedAs[i] = state;
       return writeCheckpoint({
-        key: keys[i], scope: options.scope, fileName: options.files[i].file.name,
+        key: keys[i], scope: options.scope,
         done: m.value, ahead: m.beyond, imported: importedPerFile[i], updatedAt: now(),
       });
     }));
@@ -433,7 +432,7 @@ export async function runImport(options: ImportOptions): Promise<ImportProgress>
           if (options.signal.aborted) break;
           continue;
         }
-        results = batch.map(() => ({ error: error instanceof Error ? error.message : String(error) }));
+        results = batch.map(() => ({ error: errorMessage(error) }));
       }
     }
     if (!results) return;
@@ -480,7 +479,9 @@ export async function runImport(options: ImportOptions): Promise<ImportProgress>
 
   // ── Uploads, a few at a time ──
   const running = new Set<Promise<void>>();
+  // Connection drops in a row, and in all. One drop fails every upload under way.
   let networkErrors = 0;
+  let drops = 0;
   // The same message twice in one run, before the first has been answered.
   const inFlight = new Set<string>();
   const upload = async (item: Extract<ImportItem, { kind: "message" }>, fileIndex: number) => {
@@ -500,7 +501,7 @@ export async function runImport(options: ImportOptions): Promise<ImportProgress>
           pausedUntil = Math.max(pausedUntil, now() + NETWORK_PAUSE_MS);
           continue;
         }
-        fail(u, error instanceof Error ? error.message : String(error));
+        fail(u, errorMessage(error));
         return;
       }
     }
@@ -523,8 +524,9 @@ export async function runImport(options: ImportOptions): Promise<ImportProgress>
     const file = new File([item.data], "message.eml", { type: "message/rfc822" });
     for (let attempt = 0; ; attempt++) {
       await waitWhilePaused();
+      const dropsBefore = drops;
       try {
-        // Into the user's own account: Stalwart (0.16 and 1.0) keeps a blob uploaded to a
+        // Into the user's own account: Stalwart keeps a blob uploaded to a
         // shared account's upload URL where Email/import there can't find it, while one in
         // the user's own account imports into any account the user may add mail to.
         // noHold: offline, uploadBlob would keep the file on this device and answer with a stand-in
@@ -556,6 +558,9 @@ export async function runImport(options: ImportOptions): Promise<ImportProgress>
         if (status === undefined) {
           // No answer at all: the connection dropped, or a refusal the browser
           // couldn't read. Pause and try again rather than losing messages.
+          // One that started before the last counted drop failed with it.
+          if (drops !== dropsBefore) continue;
+          drops++;
           networkErrors++;
           if (networkErrors > 2) { stop(new ImportStopped("network")); throw new ImportCancelled(); }
           pausedUntil = Math.max(pausedUntil, networkErrors === 1 ? now() + NETWORK_PAUSE_MS : uploadWindowEnd(now()) + 5000);
@@ -583,7 +588,7 @@ export async function runImport(options: ImportOptions): Promise<ImportProgress>
     // A lane never rejects: a cancel or a stop shows in `signal`, anything else is a failure of this message.
     const task: Promise<void> = upload(item, fileIndex)
       .catch((error) => {
-        if (!isAbort(error) && !signal.aborted) fail({ fileIndex, index: item.index, label: item.label }, error instanceof Error ? error.message : String(error));
+        if (!isAbort(error) && !signal.aborted) fail({ fileIndex, index: item.index, label: item.label }, errorMessage(error));
       })
       .finally(() => { running.delete(task); });
     running.add(task);
@@ -634,7 +639,7 @@ export async function runImport(options: ImportOptions): Promise<ImportProgress>
         for await (const item of source) {
           if (signal.aborted) throw state.stopped ?? new ImportCancelled();
           if (item.kind === "failed") {
-            fail({ fileIndex: f, index: item.index, label: item.label }, item.reason);
+            fail({ fileIndex: f, index: item.index, label: item.label }, item.reason, item.permanent);
             continue;
           }
           if (item.kind === "skipped") {
@@ -644,6 +649,7 @@ export async function runImport(options: ImportOptions): Promise<ImportProgress>
             continue;
           }
           if (item.embeddedSkipped) skip("embedded", item.embeddedSkipped);
+          if (item.attachmentsSkipped) skip("attachment", item.attachmentsSkipped);
           await startUpload(item, f);
           report();
         }
@@ -683,7 +689,7 @@ export async function runImport(options: ImportOptions): Promise<ImportProgress>
       progress.phase = "cancelled";
     } else {
       progress.phase = "failed";
-      progress.error = error instanceof Error ? error.message : String(error);
+      progress.error = errorMessage(error);
     }
   } finally {
     if (flushTimer) clearTimeout(flushTimer);

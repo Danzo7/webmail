@@ -2,7 +2,6 @@ import { describe, it, expect } from 'vitest';
 import type { CalendarEvent, CalendarParticipant } from '@/lib/jmap/types';
 import {
   isOrganizer,
-  collectUserCalendarAddresses,
   getUserParticipantId,
   getUserStatus,
   isDeclinedByUser,
@@ -17,57 +16,14 @@ import {
   movedEventUpdates,
   userOrganizes,
 } from '@/lib/calendar-participants';
-import { jmapError, jmapSetError } from '@/lib/jmap/jmap-error';
+import { jmapError, jmapSetError } from '@/lib/jmap/core/errors';
+import { uniqueAddresses } from '@/lib/rfc5322-mailbox';
 
 function makeEvent(
   participants: Record<string, Partial<CalendarParticipant>> | null = null,
   overrides: Partial<CalendarEvent> = {}
 ): CalendarEvent {
-  return {
-    '@type': 'Event',
-    id: 'ev1',
-    uid: 'uid-ev1',
-    calendarIds: { cal1: true },
-    title: 'Test Event',
-    description: '',
-    descriptionContentType: 'text/plain',
-    start: '2026-03-01T10:00:00',
-    duration: 'PT1H',
-    timeZone: 'UTC',
-    showWithoutTime: false,
-    status: 'confirmed',
-    freeBusyStatus: 'busy',
-    privacy: 'public',
-    keywords: null,
-    categories: null,
-    color: null,
-    recurrenceId: null,
-    recurrenceIdTimeZone: null,
-    recurrenceRules: null,
-    recurrenceOverrides: null,
-    excludedRecurrenceRules: null,
-    useDefaultAlerts: false,
-    alerts: null,
-    locations: null,
-    virtualLocations: null,
-    links: null,
-    relatedTo: null,
-    utcStart: null,
-    utcEnd: null,
-    isDraft: false,
-    isOrigin: true,
-    sequence: 0,
-    created: '2026-03-01T09:00:00Z',
-    updated: '2026-03-01T09:00:00Z',
-    locale: null,
-    replyTo: null,
-    organizerCalendarAddress: null,
-    participants: participants as Record<string, CalendarParticipant> | null,
-    mayInviteSelf: false,
-    mayInviteOthers: false,
-    hideAttendees: false,
-    ...overrides,
-  };
+  return { id: 'ev1', isOrigin: true, participants, ...overrides } as unknown as CalendarEvent;
 }
 
 // What Stalwart hands back after an iCalendar round-trip: the ORGANIZER line is
@@ -105,6 +61,7 @@ const acceptedAttendee: Partial<CalendarParticipant> = {
   ...attendeeParticipant,
   name: 'Carol',
   email: 'carol@example.com',
+  sendTo: { imip: 'mailto:carol@example.com' },
   participationStatus: 'accepted',
 };
 
@@ -112,6 +69,7 @@ const declinedAttendee: Partial<CalendarParticipant> = {
   ...attendeeParticipant,
   name: 'Dave',
   email: 'dave@example.com',
+  sendTo: { imip: 'mailto:dave@example.com' },
   participationStatus: 'declined',
 };
 
@@ -119,6 +77,7 @@ const tentativeAttendee: Partial<CalendarParticipant> = {
   ...attendeeParticipant,
   name: 'Eve',
   email: 'eve@example.com',
+  sendTo: { imip: 'mailto:eve@example.com' },
   participationStatus: 'tentative',
 };
 
@@ -141,16 +100,6 @@ describe('isOrganizer', () => {
   it('returns false when no participants', () => {
     const event = makeEvent(null);
     expect(isOrganizer(event, ['alice@example.com'])).toBe(false);
-  });
-
-  it('returns true when user has multiple emails and one matches', () => {
-    const event = makeEvent({ org: orgParticipant });
-    expect(isOrganizer(event, ['other@example.com', 'alice@example.com'])).toBe(true);
-  });
-
-  it('returns false when empty user emails', () => {
-    const event = makeEvent({ org: orgParticipant });
-    expect(isOrganizer(event, [])).toBe(false);
   });
 
   it('matches the event-level organizerCalendarAddress when no owner role is set', () => {
@@ -202,7 +151,7 @@ describe('isOrganizer', () => {
   it('matches an alias organizer once the alias is included in the address list', () => {
     const event = makeEvent({ att1: attendeeParticipant });
     event.organizerCalendarAddress = 'mailto:info@example.com';
-    const addresses = collectUserCalendarAddresses(['alice@example.com'], ['info@example.com']);
+    const addresses = uniqueAddresses(['alice@example.com'], ['info@example.com']);
     expect(isOrganizer(event, addresses)).toBe(true);
   });
 
@@ -210,33 +159,29 @@ describe('isOrganizer', () => {
     const event = makeEvent({
       org: { ...orgParticipant, email: 'info@example.com', sendTo: { imip: 'mailto:info@example.com' } },
     });
-    const addresses = collectUserCalendarAddresses(['alice@example.com'], ['INFO@example.com']);
+    const addresses = uniqueAddresses(['alice@example.com'], ['INFO@example.com']);
     expect(isOrganizer(event, addresses)).toBe(true);
   });
 });
 
-describe('collectUserCalendarAddresses', () => {
+describe('uniqueAddresses', () => {
   it('merges identity and alias addresses', () => {
-    expect(collectUserCalendarAddresses(['alice@example.com'], ['info@example.com', 'sales@example.com']))
+    expect(uniqueAddresses(['alice@example.com'], ['info@example.com', 'sales@example.com']))
       .toEqual(['alice@example.com', 'info@example.com', 'sales@example.com']);
   });
 
   it('de-duplicates case-insensitively, keeping the first-seen casing', () => {
-    expect(collectUserCalendarAddresses(['Alice@Example.com'], ['alice@example.com', 'INFO@example.com']))
+    expect(uniqueAddresses(['Alice@Example.com'], ['alice@example.com', 'INFO@example.com']))
       .toEqual(['Alice@Example.com', 'INFO@example.com']);
   });
 
   it('drops empty, undefined and whitespace-only entries', () => {
-    expect(collectUserCalendarAddresses(['alice@example.com', '', '  ', undefined, null], []))
+    expect(uniqueAddresses(['alice@example.com', '', '  ', undefined, null], []))
       .toEqual(['alice@example.com']);
   });
 
   it('trims surrounding whitespace', () => {
-    expect(collectUserCalendarAddresses(['  alice@example.com  '], [])).toEqual(['alice@example.com']);
-  });
-
-  it('returns an empty array when given no addresses', () => {
-    expect(collectUserCalendarAddresses([], [])).toEqual([]);
+    expect(uniqueAddresses(['  alice@example.com  '], [])).toEqual(['alice@example.com']);
   });
 });
 
@@ -247,11 +192,6 @@ describe('getUserParticipantId', () => {
       att1: attendeeParticipant,
     });
     expect(getUserParticipantId(event, ['bob@example.com'])).toBe('att1');
-  });
-
-  it('returns organizer ID when user is organizer', () => {
-    const event = makeEvent({ org: orgParticipant });
-    expect(getUserParticipantId(event, ['alice@example.com'])).toBe('org');
   });
 
   it('returns null when user not found', () => {
@@ -270,25 +210,27 @@ describe('getUserParticipantId', () => {
   });
 });
 
-describe('getUserStatus', () => {
-  it('returns the participation status', () => {
-    const event = makeEvent({ att1: attendeeParticipant });
-    expect(getUserStatus(event, ['bob@example.com'])).toBe('needs-action');
+describe('several attendees matching the user (#1793)', () => {
+  const group = { calendarAddress: 'mailto:team@example.com', participationStatus: 'needs-action', roles: { attendee: true } } as const;
+  const other = { calendarAddress: 'mailto:other@example.com', participationStatus: 'needs-action', roles: { attendee: true } } as const;
+  const me = { calendarAddress: 'mailto:me@example.com', participationStatus: 'accepted', roles: { attendee: true } } as const;
+  const emails = ['team@example.com', 'me@example.com'];
+
+  it('takes the attendee that answered over a group address listed first', () => {
+    const event = makeEvent({ org: orgParticipant, team: group, other, me });
+    expect(getUserParticipantId(event, emails)).toBe('me');
+    expect(getUserStatus(event, emails)).toBe('accepted');
   });
 
-  it('returns accepted for organizer', () => {
-    const event = makeEvent({ org: orgParticipant });
-    expect(getUserStatus(event, ['alice@example.com'])).toBe('accepted');
+  it('takes the declined line too, so a declined invitation is not shown as open', () => {
+    const event = makeEvent({ team: group, me: { ...me, participationStatus: 'declined' } });
+    expect(isDeclinedByUser(event, emails)).toBe(true);
   });
 
-  it('returns null when user not found', () => {
-    const event = makeEvent({ org: orgParticipant });
-    expect(getUserStatus(event, ['unknown@example.com'])).toBeNull();
-  });
-
-  it('returns null when no participants', () => {
-    const event = makeEvent(null);
-    expect(getUserStatus(event, ['alice@example.com'])).toBeNull();
+  it('takes the address the user lists first when none answered', () => {
+    const event = makeEvent({ team: group, me: { ...me, participationStatus: 'needs-action' } });
+    expect(getUserParticipantId(event, ['me@example.com', 'team@example.com'])).toBe('me');
+    expect(getUserParticipantId(event, ['team@example.com', 'me@example.com'])).toBe('team');
   });
 });
 
@@ -329,6 +271,7 @@ describe('getParticipantList', () => {
       email: 'alice@example.com',
       status: 'accepted',
       isOrganizer: true,
+      optional: false,
     });
     expect(list.find(p => p.id === 'att1')).toEqual({
       id: 'att1',
@@ -336,6 +279,7 @@ describe('getParticipantList', () => {
       email: 'bob@example.com',
       status: 'needs-action',
       isOrganizer: false,
+      optional: false,
     });
   });
 
@@ -565,6 +509,8 @@ describe('buildParticipantMap', () => {
     // look them up by identity rather than by a fixed key.
     const entries = Object.values(map);
 
+    for (const p of entries) expect(p).toMatchObject({ '@type': 'Participant', kind: 'individual' });
+
     const org = entries.find(p => p.roles?.owner);
     expect(org).toBeDefined();
     expect(org!.name).toBe('Alice');
@@ -591,27 +537,6 @@ describe('buildParticipantMap', () => {
     expect(att1!.name).toBe('Carol');
   });
 
-  it('creates only organizer when no attendees', () => {
-    const map = buildParticipantMap(
-      { name: 'Alice', email: 'alice@example.com' },
-      []
-    );
-    expect(Object.keys(map)).toHaveLength(1);
-    const org = Object.values(map)[0];
-    expect(org).toBeDefined();
-    expect(org.roles).toEqual({ owner: true });
-  });
-
-  it('sets @type to Participant for all entries', () => {
-    const map = buildParticipantMap(
-      { name: 'Alice', email: 'alice@example.com' },
-      [{ name: 'Bob', email: 'bob@example.com' }]
-    );
-    Object.values(map).forEach(p => {
-      expect(p['@type']).toBe('Participant');
-    });
-  });
-
   it('omits blank names rather than sending an empty one', () => {
     const map = buildParticipantMap(
       { name: '', email: 'alice@example.com' },
@@ -627,16 +552,6 @@ describe('buildParticipantMap', () => {
     expect(entries.find(p => p.email === 'alice@example.com')).not.toHaveProperty('name');
     expect(entries.find(p => p.email === 'bob@example.com')).not.toHaveProperty('name');
     expect(entries.find(p => p.email === 'carol@example.com')!.name).toBe('Carol');
-  });
-
-  it('sets kind to individual for all entries', () => {
-    const map = buildParticipantMap(
-      { name: 'Alice', email: 'alice@example.com' },
-      [{ name: 'Bob', email: 'bob@example.com' }]
-    );
-    Object.values(map).forEach(p => {
-      expect(p.kind).toBe('individual');
-    });
   });
 
   // #731: the organizer must never also be written as an attendee, however
@@ -799,11 +714,10 @@ describe('participantFieldsToSave', () => {
 // needs-action only where there is none). So when the user, as organizer,
 // changes when an event happens, the other attendees go back to
 // needs-action; every other save keeps the answers.
-describe.each<['0.16' | '1.0']>([['0.16'], ['1.0']])('participantFieldsToSave for a moved event on Stalwart %s', (version) => {
-  // As each version stores them: 0.16.23 drops an attendee's roles, 1.0 keeps them.
+describe('participantFieldsToSave for a moved event', () => {
   const attendee = (address: string, participationStatus: CalendarParticipant['participationStatus']) => ({
     '@type': 'Participant', calendarAddress: `mailto:${address}`, email: address, participationStatus,
-    ...(version === '1.0' ? { roles: { attendee: true } } : {}),
+    roles: { attendee: true },
   }) as Partial<CalendarParticipant>;
   const organizer = (address: string) => ({
     '@type': 'Participant', calendarAddress: `mailto:${address}`, email: address, roles: { owner: true }, participationStatus: 'accepted',

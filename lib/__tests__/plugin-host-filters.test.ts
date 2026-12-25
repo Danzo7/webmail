@@ -7,22 +7,15 @@ import { useSettingsStore } from '@/stores/settings-store';
 import { useFilterStore } from '@/stores/filter-store';
 import { generateScript } from '../sieve/generator';
 import { parseScript } from '../sieve/parser';
-import { clearUndoTokens } from '../plugin-sandbox/assistant/c.undo';
 
 vi.mock('@/stores/toast-store', () => ({
   toast: { success: vi.fn(), error: vi.fn(), info: vi.fn(), warning: vi.fn() },
 }));
 
 import { dispatchApiCall } from '../plugin-sandbox/host-api';
+import { makePlugin } from './helpers/plugin';
 
-function plugin(id: string, perms: string[]): InstalledPlugin {
-  return {
-    id, name: id, version: '1.0.0', author: 'test', description: '',
-    type: 'hook', permissions: perms, grantedPermissions: perms, entrypoint: 'index.js',
-    enabled: true, status: 'running', settings: {},
-  };
-}
-const ASSISTANT = plugin('assistant', ['filters:read', 'filters:write']);
+const ASSISTANT = makePlugin('assistant', ['filters:read', 'filters:write']);
 const call = (p: InstalledPlugin, method: string, ...args: unknown[]) => dispatchApiCall(p, method, args);
 
 const mailboxes = [
@@ -69,7 +62,6 @@ const RULE = {
 
 let srv: ReturnType<typeof server>;
 beforeEach(() => {
-  clearUndoTokens();
   srv = server(generateScript([], undefined, {}));
   useAuthStore.setState({ client: srv.client });
   useSettingsStore.setState({ emailKeywords: [{ id: 'work', label: 'Work', color: 'blue' }] } as never);
@@ -121,6 +113,9 @@ describe('api.filters', () => {
     await expect(call(ASSISTANT, 'filters.create', { ...RULE, name: ' ' })).rejects.toThrow(/name/);
     await expect(call(ASSISTANT, 'filters.create', { ...RULE, conditions: [] })).rejects.toThrow(/conditions/);
     await expect(call(ASSISTANT, 'filters.create', { ...RULE, conditions: [{ field: 'all', op: 'any' }] })).rejects.toThrow(/field must be/);
+    for (const field of ['constructor', 'toString', '__proto__', 'hasOwnProperty']) {
+      await expect(call(ASSISTANT, 'filters.create', { ...RULE, conditions: [{ field, op: 'contains', value: 'x' }] })).rejects.toThrow(/field must be/);
+    }
     await expect(call(ASSISTANT, 'filters.create', { ...RULE, conditions: [{ field: 'header', op: 'contains', value: 'x', headerName: 'bad name' }] })).rejects.toThrow(/header name/);
     await expect(call(ASSISTANT, 'filters.create', { ...RULE, actions: [{ type: 'stop' }] })).rejects.toThrow(/besides stop/);
     await expect(call(ASSISTANT, 'filters.create', { ...RULE, actions: [{ type: 'add_label', tagId: 'nope' }] })).rejects.toThrow(/tags/);
@@ -135,9 +130,9 @@ describe('api.filters', () => {
   });
 
   it('needs filters:write to add and keeps the undo to its plugin', async () => {
-    await expect(call(plugin('reader', ['filters:read']), 'filters.create', RULE)).rejects.toThrow(/lacks permission "filters:write"/);
+    await expect(call(makePlugin('reader', ['filters:read']), 'filters.create', RULE)).rejects.toThrow(/lacks permission "filters:write"/);
     const { undoToken } = await call(ASSISTANT, 'filters.create', RULE) as { undoToken: string };
-    await expect(call(plugin('other', ['filters:write']), 'filters.undo', undoToken)).rejects.toThrow(/can't be undone/);
+    await expect(call(makePlugin('other', ['filters:write']), 'filters.undo', undoToken)).rejects.toThrow(/can't be undone/);
     expect(parseScript(srv.state.content).rules).toHaveLength(1);
   });
 });

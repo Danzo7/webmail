@@ -8,6 +8,7 @@
 // entries out of the log, while real failed sign-ins and a real admin's
 // sign-in are still logged.
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { cookieJar } from './helpers/mail-admin-rig';
 
 vi.mock('next/server', () => ({
   NextResponse: {
@@ -15,13 +16,7 @@ vi.mock('next/server', () => ({
   },
 }));
 const jar = new Map<string, string>();
-vi.mock('next/headers', () => ({
-  cookies: async () => ({
-    get: (name: string) => (jar.has(name) ? { name, value: jar.get(name)! } : undefined),
-    set: (name: string, value: string) => { jar.set(name, value); },
-    delete: (name: string) => { jar.delete(name); },
-  }),
-}));
+vi.mock('next/headers', () => ({ cookies: async () => cookieJar(jar) }));
 vi.mock('@/lib/logger', () => ({ logger: { warn: vi.fn(), error: vi.fn(), debug: vi.fn(), info: vi.fn() } }));
 const auditLog = vi.hoisted(() => vi.fn(async () => {}));
 vi.mock('@/lib/admin/audit', () => ({ auditLog }));
@@ -115,8 +110,8 @@ describe('refused admin sign-ins and the audit log', () => {
 
   it('still logs a failed password and lets the admin in afterwards', async () => {
     expect(await post({ password: 'guess' }, '203.0.113.9')).toBe(401);
-    expect(auditLog).toHaveBeenCalledWith('admin.login_failed', expect.anything(), '203.0.113.9');
+    expect(auditLog).toHaveBeenCalledWith('admin.login_failed', expect.anything(), '203.0.113.9', null);
     expect(await post({ password: 'right-password' }, '203.0.113.9')).toBe(200);
-    expect(auditLog).toHaveBeenCalledWith('admin.login', expect.anything(), '203.0.113.9');
+    expect(auditLog).toHaveBeenCalledWith('admin.login', expect.anything(), '203.0.113.9', expect.anything());
   });
 });

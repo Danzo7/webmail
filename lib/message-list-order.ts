@@ -1,4 +1,6 @@
 import type { Email } from './jmap/types';
+import { baseSubject } from './subject-prefix';
+import { isRecord } from '@/lib/is-record';
 
 /**
  * Configurable message-list ordering (#718).
@@ -46,8 +48,7 @@ export type MessageListOrderScope = 'inbox' | 'all';
  * RFC 8621 §4.4.2: hasKeyword is a boolean value (false < true), so
  * `isAscending: false` puts messages that HAVE the keyword first - the RFC's
  * own `$flagged` example "would sort Emails in flagged Threads first" with
- * isAscending false. Stalwart (verified on 0.16.8, reported upstream) does the
- * opposite: `isAscending: true` puts has-keyword first. The client probes the
+ * isAscending false. Stalwart (reported upstream) has done the opposite: `isAscending: true` puts has-keyword first. The client probes the
  * server once per account (see JMAPClient.resolveKeywordSortPolarity) and
  * feeds the result in here, so a fixed server flips back automatically.
  */
@@ -85,10 +86,6 @@ export interface JMAPEmailComparator {
 
 export const DEFAULT_COMPARATOR: JMAPEmailComparator = { property: 'receivedAt', isAscending: false };
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
 /**
  * Coerces an untrusted value (persisted state, a synced settings blob, a file
  * import) into a valid level list: unknown criteria and directions are dropped,
@@ -121,7 +118,7 @@ export function sanitizeSortLevels(value: unknown): SortLevel[] {
 }
 
 /** The JMAP keyword a boolean level sorts on, or null for value criteria. */
-export function levelKeyword(level: SortLevel): string | null {
+function levelKeyword(level: SortLevel): string | null {
   switch (level.criterion) {
     case 'unread': return '$seen';
     case 'starred': return '$flagged';
@@ -149,12 +146,10 @@ export function hasKeywordLevels(levels: SortLevel[], pinnedFirst = false): bool
   return pinnedFirst || levels.some(l => levelKeyword(l) !== null);
 }
 
-// Sender and subject orders are collated by the server, and the versions
-// differ. Stalwart 1.0 compares byte-order sort keys: the lowercased name and
-// address, the thread name for the subject. 0.16 compares the raw bytes of the
-// same values, so capitals come before lowercase ("Eve" before "bea"). Both
-// put a message without a sender or subject last in either direction.
-// `compareEmails` sorts case-insensitively and puts those last too.
+// Sender and subject orders are collated by the server. Stalwart compares
+// byte-order sort keys: the lowercased name and address, the thread name for
+// the subject, and puts a message without a sender or subject last in either
+// direction. `compareEmails` sorts case-insensitively and puts those last too.
 const TEXT_CRITERIA: ReadonlySet<SortCriterion> = new Set(['from', 'subject']);
 
 /**
@@ -221,14 +216,6 @@ function addressSortValue(email: Email): string {
   const first = email.from?.[0];
   if (!first) return '';
   return (first.name || first.email || '').toLowerCase();
-}
-
-/** RFC 5256 §2.1 base subject, approximated: strip reply/forward prefixes. */
-function baseSubject(subject: string | undefined): string {
-  return (subject ?? '')
-    .replace(/^\s*(?:(?:re|fwd?|aw|wg|sv|vs|tr)\s*(?:\[\d+\])?\s*:\s*)+/i, '')
-    .trim()
-    .toLowerCase();
 }
 
 function time(value: string | undefined): number {

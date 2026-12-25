@@ -25,8 +25,6 @@ vi.mock('@/components/error', () => ({
   EmailViewerErrorFallback: () => null,
 }));
 
-vi.mock('next-intl', () => ({ useTranslations: () => (key: string) => key }));
-
 // A message window: the Message menu's Move to… opens the folder list there.
 const popout = vi.hoisted(() => ({ value: false }));
 vi.mock('@/lib/popout/window-role', async (importOriginal) => ({
@@ -51,11 +49,7 @@ vi.mock('@/hooks/use-pro-multi-account-identities', async (importOriginal) => ({
 
 const { openComposeTab } = vi.hoisted(() => ({ openComposeTab: vi.fn() }));
 
-function selectorStore<T extends object>(state: T) {
-  const hook = (sel?: (s: T) => unknown) => (typeof sel === 'function' ? sel(state) : state);
-  hook.getState = () => state;
-  return hook;
-}
+const { selectorStore } = await vi.hoisted(() => import('./helpers/selector-store'));
 
 // userb on the 0.16.23 server is the active login.
 const auth = vi.hoisted(() => ({
@@ -66,8 +60,6 @@ vi.mock('@/stores/auth-store', () => ({
 }));
 const store = vi.hoisted(() => ({ fetched: null as Record<string, unknown> | null, fetchEmailContent: vi.fn() }));
 vi.mock('@/stores/email-store', () => ({
-  // Where the viewer downloads parts from; not what this file tests.
-  resolveEmailBlobContext: (_email: unknown, client: unknown) => ({ client }),
   useEmailStore: selectorStore({
     // An own-folder message is read through the store, not by account.
     fetchEmailContent: async (client: unknown, id: string) => {
@@ -80,9 +72,18 @@ vi.mock('@/stores/email-store', () => ({
     moveToMailbox: async () => {},
     setEmailKeywordsLocal: () => {},
     mailboxes: [],
+    accountMailboxes: {},
+    accountSharedMailboxes: {
+      'userb@v10': [{ id: 'c:d', accountId: 'c', accountName: 'team@example.org', isShared: true }],
+    },
     emails: [],
     selectedEmail: null,
   }),
+}));
+vi.mock('@/stores/email/routing', async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  // Where the viewer downloads parts from; not what this file tests.
+  resolveEmailBlobContext: (_email: unknown, client: unknown) => ({ client }),
 }));
 vi.mock('@/stores/identity-store', () => ({
   useIdentityStore: selectorStore({ identities: [{ id: 'b', email: 'team@example.org', name: 'Team' }] }),
@@ -92,7 +93,7 @@ vi.mock('@/stores/pro-tab-store', () => ({
   useProTabStore: selectorStore({ openComposeTab, closeTab: () => {}, updateTabTitle: () => {} }),
 }));
 
-import { ProEmailView } from '../pro-email-tab-body';
+import { ProEmailView } from '../pro-email-view';
 import { resetDesktopCommands, runDesktopCommand } from '@/lib/desktop/commands';
 
 const DRAFT = {
@@ -155,7 +156,7 @@ describe('Pro email view - editing a draft', () => {
   describe('in a window of its own', () => {
     async function editIn({ onOpenCompose, onClose }: { onOpenCompose: () => Promise<boolean>; onClose: () => void }) {
       const client = { getEmail: vi.fn().mockResolvedValue(DRAFT), getUsername: () => 'userb@example.org', getAccountId: () => 'e' };
-      render(<ProEmailView emailId="d1" client={client as never} onOpenCompose={onOpenCompose} onClose={onClose} />);
+      render(<ProEmailView emailId="eaaaaab" client={client as never} onOpenCompose={onOpenCompose} onClose={onClose} />);
       await waitFor(() => expect(viewerProps.current?.email).toBeTruthy());
       (viewerProps.current!.onEditDraft as () => void)();
     }
@@ -250,7 +251,7 @@ describe('Pro email view - editing a draft', () => {
     await waitFor(() => expect(viewerProps.current?.email).toBeTruthy());
 
     // Its own account of that login: the view names no other.
-    expect(client.getEmail).toHaveBeenCalledWith('eaaaaab', 'e');
+    expect(client.getEmail).toHaveBeenCalledWith('eaaaaab', 'e', { throwOnError: true });
     expect(store.fetchEmailContent).not.toHaveBeenCalled();
     (viewerProps.current!.onEditDraft as () => void)();
     expect(openComposeTab.mock.calls[0][0].initialData).toMatchObject({ draftLocalAccountId: 'userb@v10', draftAccountId: undefined });
@@ -274,6 +275,7 @@ describe('Pro email view - replying and forwarding', () => {
     (viewerProps.current![action] as () => void)();
 
     expect(openComposeTab.mock.calls[0][0]).toMatchObject({
+      replyTo: { sharedMailboxEmail: 'team@example.org' },
       sourceEmailId: 'eaaaaab',
       sourceEmailSource: { clientAccountId: 'userb@v10', accountId: 'c' },
     });

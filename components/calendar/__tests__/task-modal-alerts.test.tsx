@@ -68,6 +68,35 @@ describe('TaskModal alert preservation (#504)', () => {
     expect(patch.alerts!['a-abs'].trigger).toMatchObject({ '@type': 'AbsoluteTrigger' });
   });
 
+  it('counts a changed alert from the due date, the end of a task', async () => {
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    render(<TaskModal task={makeTask()} calendars={calendars} onSave={onSave} onClose={vi.fn()} />);
+
+    fireEvent.change(screen.getByDisplayValue('tasks.alert_15min'), { target: { value: '30' } });
+    fireEvent.click(screen.getByText('tasks.save'));
+
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
+    const patch = onSave.mock.calls[0][0] as Partial<CalendarTask>;
+    expect(patch.alerts!['a-15'].trigger).toEqual({ '@type': 'OffsetTrigger', offset: '-PT30M', relativeTo: 'end' });
+  });
+
+  it.each([
+    ['at a fixed time', { '@type': 'AbsoluteTrigger', when: '2026-09-09T08:00:00Z' }],
+    ['2 days before', { '@type': 'OffsetTrigger', offset: '-P2D', relativeTo: 'start' }],
+  ])('adds a picked reminder next to one %s, which the control can\'t show', async (_when, trigger) => {
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    const hidden = { '@type': 'Alert', trigger, action: 'display', acknowledged: null, relatedTo: null };
+    render(<TaskModal task={{ ...makeTask(), alerts: { hidden } } as unknown as CalendarTask} calendars={calendars} onSave={onSave} onClose={vi.fn()} />);
+
+    fireEvent.change(screen.getByDisplayValue('tasks.alert_none'), { target: { value: '15' } });
+    fireEvent.click(screen.getByText('tasks.save'));
+
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
+    const { alerts } = onSave.mock.calls[0][0] as Partial<CalendarTask>;
+    expect(alerts!.hidden).toEqual(hidden);
+    expect(Object.values(alerts!).map((a) => a.trigger)).toContainEqual({ '@type': 'OffsetTrigger', offset: '-PT15M', relativeTo: 'end' });
+  });
+
   it('removes only the displayed alert when set to none', async () => {
     const onSave = vi.fn().mockResolvedValue(undefined);
     render(<TaskModal task={makeTask()} calendars={calendars} onSave={onSave} onClose={vi.fn()} />);
@@ -123,5 +152,22 @@ describe('TaskModal alerts of a task that uses the calendar defaults', () => {
     const patch = onSave.mock.calls[0][0] as Partial<CalendarTask>;
     expect(patch).not.toHaveProperty('alerts');
     expect(patch).not.toHaveProperty('useDefaultAlerts');
+  });
+});
+
+describe('task reminder offsets', () => {
+  it.each([
+    ['PT15M', 'tasks.alert_none'],
+    ['-P1DT2H', 'tasks.alert_none'],
+    ['-P1M', 'tasks.alert_none'],
+    ['PT0M', 'tasks.alert_at_time'],
+    ['-PT1H', 'tasks.alert_1hr'],
+  ])('shows only offsets represented by the preset (%s)', (offset, expected) => {
+    const task = makeTask();
+    const trigger = task.alerts!['a-15'].trigger;
+    if (trigger['@type'] !== 'OffsetTrigger') throw new Error('Expected an offset');
+    trigger.offset = offset;
+    render(<TaskModal task={task} calendars={calendars} onSave={vi.fn()} onClose={vi.fn()} />);
+    expect(screen.getByDisplayValue(expected)).toBeTruthy();
   });
 });

@@ -8,10 +8,6 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 // rail makes room for them there. The admin's logo sat above that room, so the
 // traffic lights covered it.
 
-vi.mock('next-intl', () => ({
-  useTranslations: () => (key: string) => key,
-  useLocale: () => 'en',
-}));
 vi.mock('../account-switcher', () => ({ AccountSwitcher: () => null }));
 vi.mock('@/components/plugins/plugin-slot', () => ({ PluginSlot: () => null }));
 vi.mock('@/components/keyboard-shortcuts-modal', () => ({ KeyboardShortcutsModal: () => null }));
@@ -41,8 +37,10 @@ describe('rail under the macOS traffic lights', () => {
     expect(logo!.closest('[data-window-rail]')).not.toBeNull();
   });
 
-  it('pads the rail by the controls\' row when they are at the left', () => {
+  it('reserves a dedicated top strip when controls are at the left and avoids double-padding the rail', () => {
     const css = readFileSync(join(process.cwd(), 'app/globals.css'), 'utf8');
-    expect(css).toMatch(/html\[data-window-controls-left\] \[data-window-rail\] \{\s*padding-top: var\(--titlebar-row-height\);/);
+    expect(css).toMatch(/html\[data-window-controls-left\] \{[\s\S]*?--app-top-inset:\s*calc\(env\(safe-area-inset-top, 0px\) \+ var\(--titlebar-row-height\)\);/);
+    expect(css).toMatch(/html\[data-window-controls-left\] \{[\s\S]*?--titlebar-inset:\s*var\(--titlebar-row-height\);/);
+    expect(css).toMatch(/html\[data-window-controls-left\] \[data-window-rail\] \{\s*padding-top: 0;/);
   });
 });

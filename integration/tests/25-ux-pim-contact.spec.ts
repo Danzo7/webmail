@@ -1,13 +1,12 @@
-import { test, expect, type Page } from '@playwright/test';
+import { test, expect } from '@playwright/test';
 import { contextOptions } from './helpers/ent';
 import { JmapClient } from './helpers/jmap';
-import { accountSwitcher, neutralizeDevOverlay } from './helpers/app';
+import { login } from './helpers/app';
 
 /**
  * Usability fix pim-4: saving a contact never rewrites an address the user
  * didn't touch, and an edited address is saved in its country's order.
- * Against a VM 106 Stalwart (1.0 and 0.16, which converts cards through
- * vCard), every UI step is checked on the server.
+ * Against a VM 106 Stalwart, every UI step is checked on the server.
  *
  * Account: dso-ux-pim (password IT_DSO_PASSWORD). The spec makes its own
  * card, named "UXFIX-contact …", and removes it again.
@@ -48,16 +47,6 @@ async function cards(c: JmapClient): Promise<Card[]> {
 async function getCard(c: JmapClient, id: string): Promise<Card> {
   const r = await c.request([['ContactCard/get', { accountId: c.accountId, ids: [id] }, '0']], [CORE, CONTACTS]);
   return r.methodResponses[0][1].list[0] as Card;
-}
-
-async function login(page: Page): Promise<void> {
-  await neutralizeDevOverlay(page);
-  await page.goto('/');
-  await page.locator('#username').waitFor({ state: 'visible', timeout: 60000 });
-  await page.fill('#username', A);
-  await page.fill('#password', PASSWORD);
-  await page.click('button[type="submit"]');
-  await accountSwitcher(page).waitFor({ state: 'visible', timeout: 60000 });
 }
 
 test.describe('Saving a contact keeps its address (pim-4)', () => {
@@ -104,13 +93,13 @@ test.describe('Saving a contact keeps its address (pim-4)', () => {
     }, '0']], [CORE, CONTACTS]);
     const id = created.methodResponses[0][1].created?.c?.id as string | undefined;
     expect(id, JSON.stringify(created.methodResponses[0][1].notCreated ?? {})).toBeTruthy();
-    // The address as this server keeps it (0.16 goes through vCard).
+    // The address as this server keeps it.
     const stored = (await getCard(a, id!)).addresses!;
     expect(Object.keys(stored)).toHaveLength(1);
 
     const context = await browser.newContext(contextOptions());
     const page = await context.newPage();
-    await login(page);
+    await login(page, { email: A, password: PASSWORD });
     await page.goto('/contacts');
     await page.getByPlaceholder('Search contacts...').fill(RUN);
     await page.locator('[data-contact-id]', { hasText: surname }).first().click();

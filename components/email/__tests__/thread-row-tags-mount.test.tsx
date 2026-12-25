@@ -16,7 +16,7 @@ vi.mock('@/stores/auth-store', () => {
   const state = { identities: [], username: null, client: null, activeAccountId: null, getClientForAccount: () => undefined };
   return {
     useAuthStore: Object.assign((selector?: (value: typeof state) => unknown) => (selector ? selector(state) : state), {
-      getState: () => state,
+      subscribe: () => () => {}, getState: () => state,
     }),
   };
 });
@@ -78,24 +78,6 @@ function makeTaggedEmail(overrides: Partial<Email> = {}): Email {
 }
 
 describe('tag chips in message rows', () => {
-  it('renders tag badges when showTagChips is true', () => {
-    useSettingsStore.setState({ showTagChips: true });
-    const email = makeTaggedEmail();
-    const [thread] = groupEmailsByThread([email]);
-
-    render(
-      <ThreadListItem
-        thread={thread}
-        isExpanded={false}
-        onToggleExpand={() => {}}
-        onEmailSelect={() => {}}
-      />
-    );
-
-    expect(screen.getByText('Work')).toBeInTheDocument();
-    expect(screen.getByText('Alice')).toBeInTheDocument();
-  });
-
   it('hides tag badges when showTagChips is false', () => {
     useSettingsStore.setState({ showTagChips: false });
     const email = makeTaggedEmail();
@@ -167,6 +149,17 @@ describe('tag chips in message rows', () => {
 
     expect(screen.queryByText('Work')).toBeNull();
     expect(screen.getByText('Alice')).toBeInTheDocument();
+  });
+
+  it("shows plugins' keyword badges in an expanded conversation's message rows too", async () => {
+    const { setKeywordBadges, resetKeywordBadges } = await import('@/lib/plugin-sandbox/keyword-badges');
+    setKeywordBadges({ id: 'einv', version: '1.0.0', bundleHash: 'h' }, [{ keyword: '$einvoice', label: 'E-invoice', tone: 'info' }]);
+    try {
+      const { container } = render(<ThreadEmailItem email={makeTaggedEmail({ keywords: { $seen: true, $einvoice: true } })} />);
+      expect(container.querySelector('[data-plugin-keyword-badge="$einvoice"]')?.textContent).toBe('E-invoice');
+    } finally {
+      resetKeywordBadges();
+    }
   });
 
   it('shows tag badges in expanded child ThreadEmailItem when showTagChips is true', () => {

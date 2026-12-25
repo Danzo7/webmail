@@ -12,7 +12,7 @@ import {
   userChoiceFor,
   windowOptions,
 } from '../scope';
-import { offlineScopeFor, useOfflineStore } from '../state';
+import { useOfflineStore } from '../state';
 
 const NO_LIMITS = DEFAULT_ORGANISATION_POLICY.devices;
 const MB = 1024 * 1024;
@@ -67,10 +67,10 @@ describe('the platform default', () => {
 
   it('is off in a browser and on with the desktop bridge', () => {
     expect(offlineDefaultOn()).toBe(false);
-    expect(platformDefault().on).toBe(false);
+    expect(platformDefault()).toMatchObject({ on: false, desktop: false });
     (window as { bulwarkDesktop?: unknown }).bulwarkDesktop = { version: 1 };
     expect(offlineDefaultOn()).toBe(true);
-    expect(platformDefault().on).toBe(true);
+    expect(platformDefault()).toMatchObject({ on: true, desktop: true });
   });
 });
 
@@ -135,32 +135,6 @@ describe('the total for attachments and files', () => {
     expect(effectiveScope('a', { maxTotalBytes: null }, policy, DESKTOP).scope.maxTotalBytes).toBe(3000 * MB);
     expect(effectiveScope('a', { maxTotalBytes: GB }, policy, DESKTOP).scope.maxTotalBytes).toBe(GB);
   });
-
-  it('tells the platform default apart by the bridge', () => {
-    expect(platformDefault().desktop).toBe(false);
-    (window as { bulwarkDesktop?: unknown }).bulwarkDesktop = { version: 1 };
-    try {
-      expect(platformDefault().desktop).toBe(true);
-    } finally {
-      delete (window as { bulwarkDesktop?: unknown }).bulwarkDesktop;
-    }
-  });
-});
-
-describe('the seam for what a user chose', () => {
-  it('reads bulwark-offline-scope over the defaults, without the switch', () => {
-    localStorage.setItem('bulwark-offline-scope', JSON.stringify({ acc: { on: true, days: 30 } }));
-    expect(offlineScopeFor('acc')).toEqual({ ...DEFAULT_SCOPE, days: 30 });
-    expect(offlineScopeFor('other')).toEqual(DEFAULT_SCOPE);
-    localStorage.removeItem('bulwark-offline-scope');
-  });
-
-  it('reads a stored no limit as a number, never null', () => {
-    localStorage.setItem('bulwark-offline-scope', JSON.stringify({ acc: { maxTotalBytes: null }, mid: { maxTotalBytes: 5 * GB } }));
-    expect(offlineScopeFor('acc')).toEqual({ ...DEFAULT_SCOPE, maxTotalBytes: NO_TOTAL_LIMIT });
-    expect(offlineScopeFor('mid').maxTotalBytes).toBe(5 * GB);
-    localStorage.removeItem('bulwark-offline-scope');
-  });
 });
 
 describe('what the user chose', () => {
@@ -222,7 +196,8 @@ describe('Lite', () => {
     vi.resetModules();
     vi.doMock('@/lib/lite', async (original) => ({ ...(await original<typeof import('@/lib/lite')>()), IS_LITE: true }));
     try {
-      const { enableOffline, offlineSupported } = await import('../offline-mode');
+      const { enableOffline } = await import('../offline-mode');
+      const { offlineSupported } = await import('../availability');
       const { useOfflineStore: lite } = await import('../state');
       expect(offlineSupported()).toBe(false);
       await enableOffline('a');

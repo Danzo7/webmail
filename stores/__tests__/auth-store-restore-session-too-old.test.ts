@@ -4,29 +4,15 @@ import { createConfig } from '@/lib/__tests__/fixtures/config';
 // The server refuses to restore a session older than the organisation's
 // maximum session length (lib/auth/session-age.ts). The login page then says
 // why the user has to sign in again.
-vi.mock('@/lib/jmap/client', () => {
-  class JMAPClient {
-    constructor(public serverUrl: string, public username: string, public password: string) {}
-    static withBearer(serverUrl: string, _token: string, username: string) { return new JMAPClient(serverUrl, username, ''); }
-    async connect() {}
-    getAuthHeader() { return 'Basic x'; }
-    onConnectionChange() {}
-    onRateLimit() {}
-    getRateLimitRemainingMs() { return 0; }
-    disconnect() {}
-    getUsername() { return this.username; }
+vi.mock('@/lib/jmap/client', async () => {
+  const { JMAPClient } = await import('./helpers/login-client');
+  class Client extends JMAPClient {
+    static withBearer(serverUrl: string, _token: string, username: string) { return new this(serverUrl, username); }
     async getIdentities() { return []; }
-    supportsContacts() { return false; }
-    supportsPrincipals() { return false; }
-    supportsVacationResponse() { return false; }
-    supportsCalendars() { return false; }
-    supportsSieve() { return false; }
     getSharedAccounts() { return []; }
     getAccountInfo() { return undefined; }
   }
-  class RateLimitError extends Error {}
-  class RequestTimeoutError extends Error {}
-  return { JMAPClient, RateLimitError, RequestTimeoutError };
+  return { JMAPClient: Client };
 });
 
 import * as nav from '@/lib/browser-navigation';
@@ -58,7 +44,7 @@ it('says on the login page that a remembered session reached its maximum length'
   useAccountStore.setState({ accounts: [account('basic')] as never, activeAccountId: account('basic').id, defaultAccountId: account('basic').id });
 
   await useAuthStore.getState().checkAuth();
-  await vi.waitFor(() => expect(useAccountStore.getState().accounts).toHaveLength(0));
+  await vi.waitFor(() => expect(useAccountStore.getState().getAccountById(account('basic').id)).toMatchObject({ awaitingSignIn: true, isConnected: false }));
 
   expect(consumeSessionEnd()).toEqual({ kind: 'max', hours: 8 });
 });
@@ -67,7 +53,7 @@ it('says so for a provider sign-in whose renewal the server refused', async () =
   useAccountStore.setState({ accounts: [account('oauth')] as never, activeAccountId: account('oauth').id, defaultAccountId: account('oauth').id });
 
   await useAuthStore.getState().checkAuth();
-  await vi.waitFor(() => expect(useAccountStore.getState().accounts).toHaveLength(0));
+  await vi.waitFor(() => expect(useAccountStore.getState().getAccountById(account('oauth').id)).toMatchObject({ awaitingSignIn: true, isConnected: false }));
 
   expect(consumeSessionEnd()).toEqual({ kind: 'max', hours: 8 });
 });
@@ -88,8 +74,9 @@ it('says nothing when another account comes back, and takes the server sign-in t
   useAccountStore.setState({ accounts: [account('basic'), bob] as never, activeAccountId: account('basic').id, defaultAccountId: account('basic').id });
 
   await useAuthStore.getState().checkAuth();
-  await vi.waitFor(() => expect(useAccountStore.getState().accounts.map((a) => a.id)).toEqual([bob.id]));
-  await vi.waitFor(() => expect(useAccountStore.getState().accounts[0].signedInAt).toBe(1234));
+  expect(useAccountStore.getState().getAccountById(account('basic').id)?.awaitingSignIn).toBe(true);
+  await vi.waitFor(() => expect(useAccountStore.getState().getAccountById(bob.id)?.signedInAt).toBe(1234));
+  expect(useAuthStore.getState().activeAccountId).toBe(bob.id);
 
   expect(consumeSessionEnd()).toBeNull();
 });

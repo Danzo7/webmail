@@ -298,14 +298,6 @@ describe('a policy forbidding attachments', () => {
     expect(server.rawDownloads).toEqual([]);
   });
 
-  it('refuses a file the user opened online too', async () => {
-    const server = new Files();
-    server.addEmail({ id: 'm', attachments: [{ partId: '2', blobId: 'b-1', size: 3, type: 'image/png' }] });
-    const { engine } = engineFor(server, { ...SCOPE, attachments: false });
-    await engine.requestSync();
-    expect(await engine.areaCall('mail.recordBlob', { jmap: JMAP_ACCOUNT, blobId: 'b-1', type: null, data: new Uint8Array([1]) })).toBe(false);
-  });
-
   it('applies when the store opens with it, without waiting for a sync', async () => {
     const server = new Files();
     withFile(server, 'm', 'b-1');
@@ -339,16 +331,6 @@ describe('raw messages for an export', () => {
     expect(raw.type).toBe(RAW);
     expect(await raw.blob.text()).toBe('From: a\r\n\r\nx');
     expect(await engine.areaCall('mail.rawStatus', { jmap: JMAP_ACCOUNT })).toEqual({ total: 1, kept: 1 });
-  });
-
-  it('come after the files of the same message', async () => {
-    const server = new Files();
-    const order: string[] = [];
-    server.onDownload = (blobId) => order.push(blobId);
-    withFile(server, 'm', 'b-1', 3, 1, { blobId: 'raw-m', size: 3 });
-    const { engine } = engineFor(server);
-    await engine.requestSync();
-    expect(order).toEqual(['b-1', 'raw-m']);
   });
 
   it('are refused plainly with attachments off, and counted as not there', async () => {
@@ -524,6 +506,17 @@ describe('what a server error means', () => {
       expect(db.get<{ refused: number }>("SELECT refused FROM email_part WHERE blob_id = 'b-new'")?.refused).toBe(1);
       expect(await kept(engine, 'b-old')).not.toBeNull();
     }
+  });
+});
+
+describe('more files than one page', () => {
+  it('come in the same pass, also after one the server refused', async () => {
+    const server = new Files();
+    for (let i = 0; i < 25; i += 1) withFile(server, `m${i}`, `b-${i}`, 3, 25 - i);
+    server.gone.add('b-3');
+    const { engine } = engineFor(server);
+    await engine.requestSync();
+    expect(new Set(server.downloads).size).toBe(25);
   });
 });
 

@@ -2,8 +2,12 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useLocale, useTranslations } from "next-intl";
-import { Archive, Ban, Clock, File, Folder, FolderSearch, Inbox, Search, Send, Trash2, Users, type AppIcon } from "@/components/icons";
+import { Folder, FolderSearch, History, Search, Users, type AppIcon } from "@/components/icons";
+import { standardRoleIcon } from "@/components/icons/mailbox-role-icon";
 import { ContextMenuHeader, ContextMenuItem, ContextMenuSeparator, ContextMenuSubMenu } from "@/components/ui/context-menu";
+import { useMailboxLabels } from "@/hooks/use-mailbox-labels";
+import { siblingLabels } from "@/lib/plugin-mailbox-labels";
+import { isComposingKey } from "@/lib/composing-key";
 import { localizeMailboxName } from "@/lib/mailbox-label";
 import type { Email, Mailbox } from "@/lib/jmap/types";
 import {
@@ -16,19 +20,11 @@ import {
   type MoveMenuNode,
 } from "@/lib/move-menu";
 import { noteMoveTarget, readRecentMoveTargets } from "@/lib/move-recent";
-import { cn } from "@/lib/utils";
+import { cn } from "@/lib/cn";
 
 /** A folder's icon in a Move list, the sidebar's for the folders with a role. */
 export function moveMailboxIcon(role?: string | null): AppIcon {
-  switch (role) {
-    case "inbox": return Inbox;
-    case "sent": return Send;
-    case "drafts": return File;
-    case "trash": return Trash2;
-    case "junk": return Ban;
-    case "archive": return Archive;
-    default: return Folder;
-  }
+  return standardRoleIcon(role) ?? Folder;
 }
 
 type MoveMenuEmails = Array<Pick<Email, "mailboxIds" | "sourceAccountId">>;
@@ -106,12 +102,29 @@ export function MoveFolderList({
   const panel = variant === "panel";
   const showFilter = alwaysFilter || moveMenuIsLong(model);
 
-  const labelOf = (node: Pick<MoveMenuNode, "role" | "name">) =>
+  const baseLabel = (node: MoveMenuNode) =>
     localizeMailboxName(node.role, node.name, (key) => tSidebar(`mailboxes.${key}`));
 
-  const nodes = filterMoveNodes(model.nodes, query, labelOf, locale);
+  // The filter copies matching nodes. Carry the label on a view copy,
+  // leaving the model and the ids used by onPick untouched.
+  const labels = useMailboxLabels();
+  type ViewNode = MoveMenuNode & { alias?: string };
+  const labelOf = (node: ViewNode) => node.alias ?? baseLabel(node);
+  const recentViews = new Map<MoveMenuNode, ViewNode>();
+  const decorate = (items: MoveMenuNode[], path: string[] = []): ViewNode[] => {
+    if (!labels.size) return items;
+    const aliases = siblingLabels(items, labels, baseLabel);
+    return items.map(node => {
+      const alias = aliases?.get(node);
+      const children = decorate(node.children, [...path, alias ?? node.name]);
+      const view = { ...node, alias, children, path };
+      if (model.recent.includes(node)) recentViews.set(node, view);
+      return view;
+    });
+  };
+  const nodes = filterMoveNodes(decorate(model.nodes), query, labelOf, locale);
   const others = model.others
-    .map((account) => ({ ...account, nodes: filterMoveNodes(account.nodes, query, labelOf, locale) }))
+    .map((account) => ({ ...account, nodes: filterMoveNodes(decorate(account.nodes), query, labelOf, locale) }))
     .filter((account) => countTargets(account.nodes) > 0);
   const filtering = query.trim().length > 0;
 
@@ -140,9 +153,10 @@ export function MoveFolderList({
     return () => cancelAnimationFrame(frame);
   }, [showFilter, panel]);
 
-  const row = (node: MoveMenuNode, label: string, key: string, title?: string) => {
+  const row = (node: ViewNode, label: string, key: string, title?: string) => {
     const Icon = moveMailboxIcon(node.role);
-    const rowTitle = title ?? (node.current ? t("current_folder", { folder: label }) : label);
+    const summary = title ?? (node.current ? t("current_folder", { folder: label }) : label);
+    const rowTitle = node.alias ? `${summary} (${node.name})` : summary;
     if (panel) {
       return (
         <button
@@ -203,7 +217,7 @@ export function MoveFolderList({
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key !== "Enter") return;
+                if (e.key !== "Enter" || isComposingKey(e)) return;
                 e.preventDefault();
                 e.stopPropagation();
                 const first = firstEnabled(nodes) ?? others.map((a) => firstEnabled(a.nodes)).find(Boolean);
@@ -213,6 +227,9 @@ export function MoveFolderList({
               aria-label={t("filter_placeholder")}
               className={cn("focus-inset w-full min-w-0 rounded-md border border-border bg-transparent ps-8 pe-2 text-sm", panel ? "h-10" : "h-8")}
               data-testid="move-filter"
+              // Empty, it doesn't keep its submenu open when another entry of
+              // the menu is hovered, though it has the focus (context-menu.tsx).
+              data-menu-filter=""
             />
           </div>
         </div>
@@ -232,13 +249,14 @@ export function MoveFolderList({
         <div data-move-recent="">
           {panel ? (
             <div className="px-4 pt-3 pb-1 text-xs font-medium text-muted-foreground flex items-center gap-1.5">
-              <Clock className="w-3.5 h-3.5" />
+              <History className="w-3.5 h-3.5" />
               {t("recent")}
             </div>
           ) : (
             <ContextMenuHeader>{t("recent")}</ContextMenuHeader>
           )}
-          {recent.map((node) => {
+          {recent.map((original) => {
+            const node = recentViews.get(original) ?? original;
             const label = [...node.path, labelOf(node)].join(" / ");
             return row({ ...node, children: [] }, label, `recent-${node.id}`, label);
           })}

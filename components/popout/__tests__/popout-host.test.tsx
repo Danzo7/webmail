@@ -1,10 +1,12 @@
 import { act, cleanup, render } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { DISCARDED_KEEP_MS } from '@/lib/popout/discarded-undo';
 import { FakeBroadcastChannel } from '@/lib/__tests__/fixtures/fake-broadcast-channel';
 import { setLockedHere } from '@/lib/app-lock/state';
 import { announceMovedToMainWindow, openPopoutChannel, requestWindowSession, watchMainWindow, askRescuedDraftId, type PopoutMessage, type PopoutMovedNotice, type RescuedDraft } from '@/lib/popout/channel';
 import { clearUndoHistory, undoHistory, undoLatest } from '@/lib/undo-history';
 import { takeRescuedDraft } from '@/lib/popout/rescued-drafts';
+import { onDraftsDeleted, type DeletedDrafts } from '@/lib/compose/deleted-drafts';
 import { takeReturnedComposer } from '@/lib/popout/return-to-main';
 import { createSessionOpener, credentialFingerprint } from '@/lib/popout/sealed';
 import { useAccountStore } from '@/stores/account-store';
@@ -25,18 +27,23 @@ const DRAFT: RescuedDraft = {
 const original = { auth: useAuthStore.getState(), email: useEmailStore.getState(), accounts: useAccountStore.getState() };
 let heard: PopoutMessage[];
 let popout: NonNullable<ReturnType<typeof openPopoutChannel>>;
-let client: { createDraft: ReturnType<typeof vi.fn>; deleteEmail: ReturnType<typeof vi.fn>; moveEmail: ReturnType<typeof vi.fn>; getAuthHeader: () => string; isOfflineOnly: () => boolean };
+let client: { createDraft: ReturnType<typeof vi.fn>; deleteEmail: ReturnType<typeof vi.fn>; moveEmail: ReturnType<typeof vi.fn>; getEmail: ReturnType<typeof vi.fn>; getAuthHeader: () => string; isOfflineOnly: () => boolean };
 let lockRequests: string[];
 
 // Rounds, not one long wait: a message and its answer are two hops, and a busy
-// machine can run a single timer before the second hop is even queued.
+// machine can run a single timer before the second hop is even queued. On
+// fake time the rounds move the clock on instead.
 const settle = async (ms = 10) => {
   for (let round = 0; round < 5; round++) {
     await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, ms));
+      if (vi.isFakeTimers()) await vi.advanceTimersByTimeAsync(ms);
+      else await new Promise((resolve) => setTimeout(resolve, ms));
     });
   }
 };
+
+/** Fake time, for the tests that wait out a hold or a debounce; none of them seals a session. */
+const fakeTime = () => vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
 
 /** Web Locks with one holder per name, as a browser has. */
 function stubLocks() {
@@ -66,7 +73,7 @@ beforeEach(() => {
   popout = openPopoutChannel((message) => heard.push(message))!;
   client = {
     createDraft: vi.fn(async () => 'new'), deleteEmail: vi.fn(async () => {}), getAuthHeader: () => 'Bearer main', isOfflineOnly: () => false,
-    moveEmail: vi.fn(async () => {}), getAccountId: () => 'acc',
+    moveEmail: vi.fn(async () => {}), getEmail: vi.fn(async (id: string) => ({ id, mailboxIds: { 'trash-box': true } })), getAccountId: () => 'acc',
     getAllMailboxes: vi.fn(async () => [{ id: 'trash-box', role: 'trash' }, { id: 'drafts-box', role: 'drafts' }]),
   } as never;
   useAccountStore.setState({
@@ -87,6 +94,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   popout.close();
   delete window.bulwarkDesktop;
   useAuthStore.setState(original.auth);
@@ -150,6 +158,24 @@ describe('PopoutHost', () => {
       sessions: [{ accountId: 'alice', authHeader: 'Bearer main', authMode: 'oauth' }],
     });
     expect(JSON.stringify(heard)).not.toContain('Bearer main');
+  });
+
+  it('answers nothing, and throws nothing, to a request whose key seals nothing', async () => {
+    const unhandled = vi.fn();
+    process.on('unhandledRejection', unhandled);
+    try {
+      render(<PopoutHost />);
+      await settle();
+      const opener = await createSessionOpener();
+      const { offers: _offers, ...p256 } = opener.publicKey;
+      popout.post({ type: 'session-request', requestId: 'bad', publicKey: { ...p256, x: 'not a coordinate' } });
+      await settle();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(answers()).toEqual([]);
+      expect(unhandled).not.toHaveBeenCalled();
+    } finally {
+      process.off('unhandledRejection', unhandled);
+    }
   });
 
   it('gives no credentials while the app is locked, to a pop-out that never heard of the lock', async () => {
@@ -317,6 +343,7 @@ describe('PopoutHost', () => {
   // compose-p2-13: the Scheduled count kept a pop-out's undo-held send
   // until the page was reloaded, since nothing reports the release.
   it('asks for the Scheduled count again once a send held in a pop-out has gone', async () => {
+    fakeTime();
     const refreshScheduledMetadata = vi.fn(async () => {});
     useEmailStore.setState({ refreshScheduledMetadata: refreshScheduledMetadata as never });
     render(<PopoutHost />);
@@ -329,6 +356,56 @@ describe('PopoutHost', () => {
     // Once, for the held one; the one scheduled for 2030 stays in the count.
     expect(refreshScheduledMetadata).toHaveBeenCalledTimes(1);
     expect(refreshScheduledMetadata).toHaveBeenCalledWith(client);
+  });
+
+  it('flags the original after a pop-out closes, except when the send was undone', async () => {
+    fakeTime();
+    const markEmailKeyword = vi.fn(async () => {});
+    useEmailStore.setState({ markEmailKeyword, noteUndoHold: vi.fn() });
+    render(<PopoutHost />);
+    await settle();
+    const sourceEmailSource = { clientAccountId: 'alice', accountId: 'team' };
+    const notice = {
+      accountId: 'alice', scheduled: true, releasesAt: new Date(Date.now() + 300).toISOString(),
+      sourceEmailSource, keyword: '$forwarded' as const,
+    };
+    for (const id of ['one', 'two']) {
+      const held = { ...notice, heldSubmissionId: id, sourceEmailId: 'original-' + id };
+      popout.post({ type: 'sent', requestId: id, notice: held });
+    }
+    await settle();
+    const undone = { type: 'mail-changed' as const, accountId: 'alice', cancelledSubmissionId: 'two' };
+    popout.post(undone);
+    await settle();
+    popout.close();
+    expect(markEmailKeyword).not.toHaveBeenCalled();
+    await settle(450);
+    expect(markEmailKeyword).toHaveBeenCalledTimes(1);
+    expect(markEmailKeyword).toHaveBeenCalledWith(client, 'original-one', '$forwarded', sourceEmailSource);
+  });
+
+  // review-composer-2 finding 3: a main window without the sending login
+  // can't write the flag, and says so in its answer.
+  it('takes the answered flag on only with a client for the logins the send names', async () => {
+    fakeTime();
+    const markEmailKeyword = vi.fn(async () => {});
+    useEmailStore.setState({ markEmailKeyword, noteUndoHold: vi.fn() });
+    render(<PopoutHost />);
+    await settle();
+    const notice = {
+      scheduled: true, releasesAt: new Date(Date.now() + 300).toISOString(),
+      sourceEmailId: 'original', keyword: '$answered' as const, sourceLogin: 'alice',
+    };
+    popout.post({ type: 'sent', requestId: 'own', notice: { ...notice, accountId: 'alice', heldSubmissionId: 'own' } });
+    popout.post({ type: 'sent', requestId: 'other', notice: { ...notice, accountId: 'bob', heldSubmissionId: 'other' } });
+    await settle();
+    const acks = heard.filter((message) => message.type === 'sent-ack');
+    expect(acks).toEqual(expect.arrayContaining([
+      { type: 'sent-ack', requestId: 'own', flagged: true },
+      { type: 'sent-ack', requestId: 'other', flagged: false },
+    ]));
+    await settle(450);
+    expect(markEmailKeyword).toHaveBeenCalledTimes(1);
   });
 
   // compose-p3-9: in the desktop app the count still held it minutes later.
@@ -361,6 +438,8 @@ describe('PopoutHost', () => {
 
   // compose-p2-10: the window's bin.
   it('says a pop-out discarded its draft, with Undo', async () => {
+    const deleted: DeletedDrafts[] = [];
+    const stop = onDraftsDeleted((event) => deleted.push(event));
     render(<PopoutHost />);
     await settle();
     popout.post({ type: 'draft-kept', requestId: 'k2', notice: { draftId: 'd1', localAccountId: 'alice', discarded: true } });
@@ -373,6 +452,10 @@ describe('PopoutHost', () => {
     expect(client.deleteEmail).not.toHaveBeenCalled();
     await act(async () => { window.dispatchEvent(new Event('pagehide')); });
     expect(client.deleteEmail).toHaveBeenCalledWith('d1', undefined);
+    // The "Continue draft" bar here hears of it, so it doesn't stand for a draft that is gone.
+    await settle();
+    expect(deleted).toEqual([{ ids: ['d1'], accountId: undefined, localAccountId: 'alice' }]);
+    stop();
   });
 
   // desktop-p3-1: quick compose is used with this window in the tray, where its toast goes unseen.
@@ -394,6 +477,19 @@ describe('PopoutHost', () => {
         os: { notify },
       } as never;
     });
+
+    /** The opened window asks for its draft and has it on screen, as a real one does. Returns what it got. */
+    async function windowAsksForDraft() {
+      const handoffId = new URL(opened[0].url, 'https://x.test').searchParams.get('handoff')!;
+      const got: PopoutMessage[] = [];
+      const window2 = openPopoutChannel((message) => got.push(message))!;
+      window2.post({ type: 'handoff-request', handoffId });
+      await settle();
+      window2.post({ type: 'handoff-rendered', handoffId });
+      await settle();
+      window2.close();
+      return got.find((message) => message.type === 'handoff-answer') as Extract<PopoutMessage, { type: 'handoff-answer' }>;
+    }
 
     it('moves the draft to Trash now and asks the OS for "Draft discarded" with Undo; the toast here has none', async () => {
       render(<PopoutHost />);
@@ -427,18 +523,8 @@ describe('PopoutHost', () => {
       expect(opened).toHaveLength(1);
       expect(opened[0].url).toContain('/popout/compose?handoff=');
       expect(opened[0].options.quick).toBe(true);
-      // The new window asks for its draft, as a real one does.
-      const handoffId = new URL(opened[0].url, 'https://x.test').searchParams.get('handoff')!;
-      const got: PopoutMessage[] = [];
-      const window2 = openPopoutChannel((message) => got.push(message))!;
-      window2.post({ type: 'handoff-request', handoffId });
-      await settle();
-      const answer = got.find((message) => message.type === 'handoff-answer') as Extract<PopoutMessage, { type: 'handoff-answer' }>;
+      const answer = await windowAsksForDraft();
       expect(answer.payload?.initialData).toEqual(expect.objectContaining({ subject: 'Budget', body: '<p>Numbers</p>', draftId: null, unsaved: true, attachments: [{ blobId: 'b1', name: 'q3.pdf', size: 10 }] }));
-      // On screen: the opening side lets go, as with a real window.
-      window2.post({ type: 'handoff-rendered', handoffId });
-      await settle();
-      window2.close();
     });
 
     it('Undo after a save moves the draft back to Drafts and opens it, attachments and all', async () => {
@@ -450,27 +536,36 @@ describe('PopoutHost', () => {
       const token = JSON.parse((notify.mock.calls[0][0] as { context: string }).context).discardedDraft as string;
       await act(async () => { expect(await reopenDiscarded(token)).toBe(true); });
       expect(client.moveEmail).toHaveBeenLastCalledWith('d1', 'drafts-box', undefined);
-      const handoffId = new URL(opened[0].url, 'https://x.test').searchParams.get('handoff')!;
-      const got: PopoutMessage[] = [];
-      const window2 = openPopoutChannel((message) => got.push(message))!;
-      window2.post({ type: 'handoff-request', handoffId });
-      await settle();
-      const answer = got.find((message) => message.type === 'handoff-answer') as Extract<PopoutMessage, { type: 'handoff-answer' }>;
+      const answer = await windowAsksForDraft();
       expect(answer.payload?.initialData).toEqual(expect.objectContaining({ subject: 'Budget', draftId: 'd1', unsaved: true, attachments: [{ blobId: 'b1', name: 'q3.pdf', size: 10 }] }));
       expect(client.deleteEmail).not.toHaveBeenCalled();
-      // On screen: the opening side lets go, as with a real window.
-      window2.post({ type: 'handoff-rendered', handoffId });
-      await settle();
-      window2.close();
     });
 
-    it('destroys the draft in Trash when the page goes before an Undo', async () => {
+    it('destroys the draft in Trash once Undo has run out, and leaves it there when the page goes first', async () => {
       render(<PopoutHost />);
       await settle();
+      const timers = vi.spyOn(globalThis, 'setTimeout');
       popout.post({ type: 'draft-kept', requestId: 'k7', notice: { draftId: 'd7', localAccountId: 'alice', discarded: true, restore: RESTORE } });
       await settle();
       await act(async () => { window.dispatchEvent(new Event('pagehide')); });
+      await settle();
+      expect(client.deleteEmail).not.toHaveBeenCalled();
+      await act(async () => { (timers.mock.calls.find(([, ms]) => ms === DISCARDED_KEEP_MS)![0] as () => void)(); });
+      await settle();
       expect(client.deleteEmail).toHaveBeenCalledWith('d7', undefined);
+    });
+
+    it('keeps a draft that was moved from Trash back to Drafts by hand', async () => {
+      render(<PopoutHost />);
+      await settle();
+      const timers = vi.spyOn(globalThis, 'setTimeout');
+      popout.post({ type: 'draft-kept', requestId: 'k8', notice: { draftId: 'd8', localAccountId: 'alice', discarded: true, restore: RESTORE } });
+      await settle();
+      client.getEmail.mockResolvedValue({ id: 'd8', mailboxIds: { 'drafts-box': true } });
+      await act(async () => { (timers.mock.calls.find(([, ms]) => ms === DISCARDED_KEEP_MS)![0] as () => void)(); });
+      await settle();
+      expect(client.getEmail).toHaveBeenCalledWith('d8', undefined, { throwOnError: true });
+      expect(client.deleteEmail).not.toHaveBeenCalled();
     });
 
     it('offers Undo here when the OS did not show it', async () => {
@@ -486,6 +581,7 @@ describe('PopoutHost', () => {
   });
 
   it('refreshes the list and counts when a pop-out changed mail, once for a burst', async () => {
+    fakeTime();
     render(<PopoutHost />);
     await settle();
     popout.post({ type: 'mail-changed', accountId: 'alice' });
@@ -496,6 +592,7 @@ describe('PopoutHost', () => {
   });
 
   it('tells pop-outs when its own list changed, since no push reports that to them', async () => {
+    fakeTime();
     render(<PopoutHost />);
     await settle();
     act(() => useEmailStore.setState({ emails: [{ id: 'x' } as never] }));
@@ -714,4 +811,21 @@ describe('a move a message window made', () => {
     expect(toasts[0].action).toBeUndefined();
     expect(undoHistory()).toHaveLength(0);
   });
+});
+
+it('cancels the same pop-out hold after the sending login reconnects', async () => {
+  fakeTime();
+  const markEmailKeyword = vi.fn(async () => {});
+  useEmailStore.setState({ markEmailKeyword, noteUndoHold: vi.fn() });
+  render(<PopoutHost />);
+  await settle();
+  popout.post({ type: 'sent', requestId: 'again', notice: {
+    accountId: 'alice', scheduled: true, releasesAt: new Date(Date.now() + 400).toISOString(),
+    heldSubmissionId: 'held', sourceEmailId: 'original', keyword: '$answered',
+  } } as never);
+  await settle();
+  client = { ...client };
+  popout.post({ type: 'mail-changed', accountId: 'alice', cancelledSubmissionId: 'held' } as never);
+  await settle(600);
+  expect(markEmailKeyword).not.toHaveBeenCalled();
 });

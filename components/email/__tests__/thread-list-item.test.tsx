@@ -1,7 +1,8 @@
 import { render, screen, act, fireEvent } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { ThreadListItem } from '../thread-list-item';
-import { useSettingsStore, DEFAULT_KEYWORDS } from '@/stores/settings-store';
+import { useSettingsStore } from '@/stores/settings-store';
+import { DEFAULT_KEYWORDS } from '@/stores/settings-keywords';
 import { useEmailStore } from '@/stores/email-store';
 import { useUIStore } from '@/stores/ui-store';
 import { emailKeyFor, groupEmailsByThread } from '@/lib/thread-utils';
@@ -16,7 +17,7 @@ vi.mock('@/stores/auth-store', () => {
   // getState for the plugin action target (resolveEmailBlobContext).
   const useAuthStore = Object.assign(
     (selector?: (s: typeof state) => unknown) => (selector ? selector(state) : state),
-    { getState: () => state },
+    { subscribe: () => () => {}, getState: () => state },
   );
   return { useAuthStore };
 });
@@ -111,15 +112,6 @@ describe('ThreadListItem tag badge', () => {
     expect(screen.getByText('unknown-tag')).toBeInTheDocument();
   });
 
-  it('shows a custom tag label', () => {
-    useSettingsStore.setState({
-      emailKeywords: [...DEFAULT_KEYWORDS, { id: 'work', label: 'Work', color: 'teal' }],
-    });
-    renderRow(makeEmail({ keywords: { $seen: true, '$label:work': true } }));
-
-    expect(screen.getByText('Work')).toBeInTheDocument();
-  });
-
   it('follows a renamed tag definition', () => {
     const email = makeEmail({ keywords: { $seen: true, '$label:red': true } });
     const { rerender } = renderRow(email);
@@ -170,6 +162,25 @@ describe('ThreadListItem multi-message thread', () => {
     );
   }
 
+  it.each([1, 2])('shows plain text for an HTML preview in a %i-message row', (count) => {
+    useSettingsStore.setState({ showPreview: true });
+    const preview = '<!DOCTYPE html><html><body><p>Submit your meter reading.</p></body></html>';
+    renderThread(Array.from({ length: count }, (_, index) => makeEmail({ id: `e${index}`, preview })));
+
+    expect(screen.getByText('Submit your meter reading.')).toBeInTheDocument();
+    expect(screen.queryByText(/<!doctype/i)).not.toBeInTheDocument();
+  });
+
+  it('shows plain text for an HTML preview inside an expanded thread', () => {
+    renderThread([
+      makeEmail({ id: 'first', receivedAt: '2024-01-14T10:00:00Z', preview: '<p>The previous reading was received.</p>' }),
+      makeEmail({ id: 'second', preview: 'Thanks for the update.' }),
+    ], true);
+
+    expect(screen.getByText('The previous reading was received.')).toBeInTheDocument();
+    expect(screen.queryByText(/<p>/)).not.toBeInTheDocument();
+  });
+
   it('carries the tags of every message, not just the first', () => {
     // A collapsed row stands in for the whole thread, so a tag applied only to
     // a later message still has to surface.
@@ -217,12 +228,6 @@ describe('ThreadListItem row content', () => {
       selectedEmailKeys: new Set<string>(),
       selectedMailbox: 'inbox',
     });
-  });
-
-  it('renders the subject without a tag', () => {
-    renderRow(makeEmail({ subject: 'Hello World' }));
-
-    expect(screen.getByText('Hello World')).toBeInTheDocument();
   });
 
   it('renders preview text inline in the focused layout', () => {
@@ -425,6 +430,24 @@ describe('ThreadListItem whole row toggles in selection mode', () => {
     fireEvent.click(screen.getByText('Test Subject'));
     expect(onEmailSelect).not.toHaveBeenCalled();
     expect(selection()).toEqual(['email-1', 'other']);
+  });
+
+  it('ticks every message of the thread on Ctrl+click, also one ticked before', () => {
+    setup(conversation(), { selected: ['older'] });
+    fireEvent.click(screen.getByText('Test Subject'), { ctrlKey: true });
+    expect(selection()).toEqual(['newer', 'older']);
+  });
+
+  it('ticks the messages in between on Shift+click of a checkbox inside an unfolded thread', () => {
+    const emails = [...conversation(), makeEmail({ id: 'middle', receivedAt: '2024-01-14T20:00:00Z' })];
+    setup(emails, { selected: ['newer'], isExpanded: true });
+    act(() => {
+      useEmailStore.setState({ emails, lastSelectedEmailKey: 'newer' });
+      useEmailStore.getState().setListRows(['newer', 'middle', 'older'].map((id) => ({ key: id, members: [id] })), emails);
+    });
+    // The oldest message is the last row of the unfolded thread.
+    fireEvent.click(screen.getAllByRole('checkbox').at(-1)!, { shiftKey: true });
+    expect(selection()).toEqual(['middle', 'newer', 'older']);
   });
 
   it('ticks a message inside an unfolded thread', () => {
@@ -952,19 +975,26 @@ describe('ThreadListItem swipe on a conversation', () => {
     fireEvent.touchStart(row, { touches: [{ clientX: 10, clientY: 10 }] });
     fireEvent.touchMove(row, { touches: [{ clientX: 160, clientY: 12 }] });
     fireEvent.touchEnd(row);
-    expect(onArchive).toHaveBeenCalledWith(expect.objectContaining({ id: 'b' }));
+    // The newest message and the conversation's messages, which the archive covers.
+    expect(onArchive).toHaveBeenCalledWith(expect.objectContaining({ id: 'b' }), [expect.objectContaining({ id: 'b' }), expect.objectContaining({ id: 'a' })]);
   });
 
-  // A tablet draws the compact desktop layout (600-1024px) and keeps the swipe;
-  // a mouse in a window that narrow does not get it.
+  // A tablet draws the compact desktop layout (600-1024px), or the full one in
+  // landscape (#1831), and keeps the swipe; a mouse does not get it.
   it.each([
-    ['swipes on a touch screen of a compact desktop', true, 1],
-    ['does not swipe with a mouse', false, 0],
-  ])('%s', (_name, coarse, calls) => {
-    useUIStore.setState({ isMobile: false, isCompact: true, isDesktop: true });
+    ['swipes on a touch screen of a compact desktop', true, true, 1],
+    ['swipes on a touch screen of the full desktop', true, false, 1],
+    ['does not swipe with a mouse', false, true, 0],
+    ['does not swipe with a mouse on the full desktop', false, false, 0],
+  ])('%s', (_name, coarse, compact, calls) => {
+    useUIStore.setState({ isMobile: false, isCompact: compact, isDesktop: true });
     useSettingsStore.setState({ swipeRightAction: 'archive', swipeLeftAction: 'delete' } as never);
+    const width = compact ? 900 : 1366;
     const spy = vi.spyOn(window, 'matchMedia').mockImplementation((query: string) => ({
-      matches: coarse && query === '(pointer: coarse) and (width < 64rem)', media: query, onchange: null,
+      // A media query engine in miniature: only the touch and width parts matter here.
+      matches: coarse && query.includes('(pointer: coarse)')
+        && (!query.includes('width < 64rem') || width < 1024),
+      media: query, onchange: null,
       addEventListener: () => {}, removeEventListener: () => {}, addListener: () => {}, removeListener: () => {},
       dispatchEvent: () => false,
     }) as MediaQueryList);

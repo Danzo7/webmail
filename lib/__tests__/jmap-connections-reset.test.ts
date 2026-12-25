@@ -1,21 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { JMAPClient, RequestTimeoutError } from '../jmap/client';
+import { JMAPClient } from '../jmap/client';
+import { RequestTimeoutError } from '../jmap/core/errors';
+import { jmapSession, jsonResponse } from './helpers/jmap-server';
 import { UploadXHR, uploadClient } from './helpers/upload-xhr';
 
 /**
  * The desktop app closed its connections under the page. A request under way then never settles
  * by itself, so all that ends it is being told.
  */
-
-const session = {
-  capabilities: { 'urn:ietf:params:jmap:core': {} },
-  accounts: { 'acct-1': { name: 'test', isPersonal: true, accountCapabilities: {} } },
-  primaryAccounts: { 'urn:ietf:params:jmap:mail': 'acct-1' },
-  apiUrl: 'https://mail.example.com/jmap/api',
-  downloadUrl: 'https://mail.example.com/jmap/download/{accountId}/{blobId}/{name}',
-  uploadUrl: 'https://mail.example.com/jmap/upload/{accountId}/',
-  eventSourceUrl: 'https://mail.example.com/jmap/eventsource',
-};
 
 let reset: () => void;
 
@@ -46,7 +38,7 @@ const requestOf = (client: JMAPClient) => (client as unknown as { request(calls:
 
 async function connectedClient(): Promise<JMAPClient> {
   const client = new JMAPClient('https://mail.example.com', 'alice', 'secret');
-  vi.mocked(fetch).mockImplementationOnce(async () => new Response(JSON.stringify(session), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+  vi.mocked(fetch).mockImplementationOnce(async () => jsonResponse(jmapSession()));
   await client.connect();
   return client;
 }
@@ -68,11 +60,12 @@ describe('when the desktop app closes its connections', () => {
     const client = await connectedClient();
     vi.mocked(fetch).mockClear();
     vi.mocked(fetch).mockImplementation(silent);
+    vi.useFakeTimers();
     const send = requestOf(client)([['EmailSubmission/set', { accountId: 'acct-1', create: { s: {} } }, '0']]);
     await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
     reset();
     await expect(send).rejects.toBeInstanceOf(RequestTimeoutError);
-    await new Promise((resolve) => setTimeout(resolve, 1200));
+    await vi.advanceTimersByTimeAsync(1200);
     expect(fetch, 'the client retries other failures of a read after 1 s: never this').toHaveBeenCalledTimes(1);
   });
 

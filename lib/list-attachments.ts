@@ -1,5 +1,8 @@
 import type { Attachment, Email } from "@/lib/jmap/types";
+import type { IJMAPClient } from "@/lib/jmap/client-interface";
 import { debug } from "@/lib/debug";
+import { setBounded } from '@/lib/bounded-map';
+import { mapFor } from '@/lib/map-for';
 
 /**
  * Lazy attachment metadata for message-list rows (#1089).
@@ -13,20 +16,21 @@ import { debug } from "@/lib/debug";
  * the answer is cached: an email's parts never change.
  */
 
-export interface ListAttachmentSource {
-  getEmailAttachments?(emailIds: string[], accountId?: string): Promise<Map<string, Attachment[]>>;
-}
+export type ListAttachmentSource = Pick<IJMAPClient, 'getEmailAttachments' | 'hasClientFeature'>;
 
 type Listener = (attachments: Attachment[]) => void;
 
 /**
  * Loader handed to list rows: starts a lazy fetch, returns its cancel.
  * `peek` answers from the cache without fetching, so a row the list mounts
- * again can draw its chips in its first render.
+ * again can draw its chips in its first render. `remembered` is what an
+ * earlier visit learned (lib/list-attachment-memory.ts): whether the email
+ * has a real attachment, for the rows whose parts are not in yet.
  */
 export interface LoadListAttachments {
   (email: Email, onLoad: Listener): () => void;
   peek?: (email: Email) => Attachment[] | undefined;
+  remembered?: (email: Email) => boolean | undefined;
 }
 
 interface Queue {
@@ -48,30 +52,8 @@ const caches = new WeakMap<ListAttachmentSource, Map<string, Attachment[]>>();
 const accountKey = (accountId: string | undefined) => accountId ?? "";
 const cacheKey = (accountId: string | undefined, emailId: string) => `${accountKey(accountId)}\u0000${emailId}`;
 
-function cacheFor(source: ListAttachmentSource): Map<string, Attachment[]> {
-  let cache = caches.get(source);
-  if (!cache) {
-    cache = new Map();
-    caches.set(source, cache);
-  }
-  return cache;
-}
-
-function remember(cache: Map<string, Attachment[]>, key: string, attachments: Attachment[]) {
-  cache.delete(key);
-  cache.set(key, attachments);
-  if (cache.size > CACHE_LIMIT) {
-    const oldest = cache.keys().next().value;
-    if (oldest !== undefined) cache.delete(oldest);
-  }
-}
-
 function queueFor(source: ListAttachmentSource, accountId: string | undefined): Queue {
-  let perAccount = queues.get(source);
-  if (!perAccount) {
-    perAccount = new Map();
-    queues.set(source, perAccount);
-  }
+  const perAccount = mapFor(queues, source);
   let queue = perAccount.get(accountKey(accountId));
   if (!queue) {
     queue = { pending: new Map(), inFlight: new Map(), timer: null };
@@ -89,16 +71,16 @@ function flush(source: ListAttachmentSource, accountId: string | undefined, queu
     queue.inFlight.set(id, listeners);
   }
   queue.pending.clear();
-  if (batch.size === 0 || !source.getEmailAttachments) return;
+  if (batch.size === 0 || !source.hasClientFeature('listAttachments')) return;
 
-  const cache = cacheFor(source);
+  const cache = mapFor(caches, source);
   source.getEmailAttachments([...batch.keys()], accountId)
     .then((found) => {
       for (const [id, listeners] of batch) {
         // An id the server did not return is gone; remember that too so a
         // stale row does not ask again on every remount.
         const attachments = found.get(id) ?? [];
-        remember(cache, cacheKey(accountId, id), attachments);
+        setBounded(cache, cacheKey(accountId, id), attachments, CACHE_LIMIT);
         for (const listener of listeners) listener(attachments);
       }
     })
@@ -131,9 +113,9 @@ export function requestListAttachments(
   emailId: string,
   onLoad: Listener,
 ): () => void {
-  if (!source.getEmailAttachments) return () => {};
+  if (!source.hasClientFeature('listAttachments')) return () => {};
 
-  const cached = cacheFor(source).get(cacheKey(accountId, emailId));
+  const cached = mapFor(caches, source).get(cacheKey(accountId, emailId));
   if (cached) {
     onLoad(cached);
     return () => {};

@@ -19,7 +19,7 @@ on:
     # change runs this except the ones below that never reach the image. A
     # `!` pattern drops what the patterns before it matched; a later pattern
     # takes a path back in.
-    paths: &paths
+    paths:
       - "**"
       - "!**.md"
       - "!integration/**"
@@ -30,13 +30,28 @@ on:
       - "public/**"
       - ".dockerignore"
       - ".github/workflows/docker-publish-lite.yml"
+  # The export itself is built and driven by the static bundle workflow on every
+  # pull request. Here only what makes the container different from it.
   pull_request:
-    paths: *paths
+    paths:
+      - "Dockerfile.lite"
+      - ".dockerignore"
+      - "scripts/lite/**"
+      - "scripts/install-playwright-browser.sh"
+      - "package.json"
+      - "package-lock.json"
+      - "next.config.ts"
+      - ".github/workflows/docker-publish-lite.yml"
   workflow_dispatch:
 
 # Jobs that need more (the registry push, the attestation) say so themselves.
 permissions:
   contents: read
+
+# A newer push to the same branch or pull request replaces the run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   e2e:
@@ -74,7 +89,7 @@ jobs:
             --read-only --tmpfs /tmp --tmpfs /etc/nginx/conf.d:uid=101,gid=101 \
             -e LITE_CSP_CONNECT_SRC=https://mail.example.com \
             bulwark-lite:e2e
-          for i in $(seq 1 30); do
+          for _ in $(seq 1 30); do
             curl -fsS http://localhost:4173/lite-build.json && exit 0
             sleep 1
           done
@@ -95,7 +110,7 @@ jobs:
           docker rm -f lite-mounted
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
@@ -104,7 +119,7 @@ jobs:
         run: npm ci
 
       - name: Install Playwright browser
-        run: npx playwright install --with-deps chromium
+        run: bash scripts/install-playwright-browser.sh chromium
 
       - name: Run E2E test against the container
         env:

@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslations } from "next-intl";
 import { ZoomIn, ZoomOut, RotateCw, Maximize2 } from "@/components/icons";
-import { cn } from "@/lib/utils";
+import { cn } from "@/lib/cn";
 
 const MAX_SCALE = 10;
 const BUTTON_STEP = 1.5;
@@ -24,15 +24,13 @@ interface ZoomableImageProps {
   alt: string;
   /** A click or tap that lands outside the image, e.g. to close the viewer. */
   onBackgroundClick?: () => void;
-  className?: string;
-  imageClassName?: string;
 }
 
 /**
  * An image that fits its box and can be zoomed (wheel, pinch, double-click,
  * buttons, + / - / 0), panned by dragging while zoomed, and rotated (r).
  */
-export function ZoomableImage({ src, alt, onBackgroundClick, className, imageClassName }: ZoomableImageProps) {
+export function ZoomableImage({ src, alt, onBackgroundClick }: ZoomableImageProps) {
   const t = useTranslations("files");
   const boxRef = useRef<HTMLDivElement>(null);
   const imgRef = useRef<HTMLImageElement>(null);
@@ -265,7 +263,6 @@ export function ZoomableImage({ src, alt, onBackgroundClick, className, imageCla
       className={cn(
         "relative w-full h-full overflow-hidden select-none touch-none",
         zoomed ? (dragging ? "cursor-grabbing" : "cursor-grab") : "cursor-default",
-        className,
       )}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
@@ -285,7 +282,6 @@ export function ZoomableImage({ src, alt, onBackgroundClick, className, imageCla
           zoomed ? "" : "cursor-zoom-in",
           animate && "transition-transform duration-200 ease-out",
           !ready && "invisible",
-          imageClassName,
         )}
         style={{
           width: natW * fit,

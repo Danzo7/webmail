@@ -8,6 +8,7 @@ import {
   pickRequestHost,
   type DomainBrandingEntry,
 } from '@/lib/admin/domain-branding';
+import { cssTokens } from './helpers/theme-colors';
 
 function mockHeaders(map: Record<string, string>): Headers {
   const lc: Record<string, string> = {};
@@ -291,27 +292,16 @@ describe('brandPaletteCss', () => {
       dark: { primary: 'expression(alert(1))' },
     })).toBe('');
   });
-
-  it('only declares --brand-* variables, never a --color-* token', () => {
-    const css = brandPaletteCss({
-      light: { primary: '#000001', 'primary-foreground': '#000002', accent: '#000003', 'accent-foreground': '#000004' },
-      dark: { primary: '#000005', 'primary-foreground': '#000006', accent: '#000007', 'accent-foreground': '#000008' },
-    });
-    expect(css).toMatch(/^:root\{(--brand-(dark-)?[a-z-]+:#[0-9a-f]{6};?){8}\}$/);
-    expect(css).not.toContain('--color-');
-  });
 });
 
 describe('app/globals.css', () => {
   const css = readFileSync(path.join(process.cwd(), 'app', 'globals.css'), 'utf8');
-  function tokens(selector: string): Record<string, string> {
-    const m = new RegExp(`(?:^|\\n)${selector.replace('.', '\\.')}\\s*\\{([^}]*)\\}`).exec(css);
-    return Object.fromEntries([...(m?.[1] ?? '').matchAll(/(--color-[\w-]+):\s*([^;]+);/g)].map(([, k, v]) => [k, v.trim()]));
-  }
+  // The e-mail area's styles load with the reader, out of the boot stylesheet.
+  const emailCss = readFileSync(path.join(process.cwd(), 'components', 'email', 'email-content.css'), 'utf8');
 
   it('gives the light e-mail area in the dark theme the light palette', () => {
-    const root = tokens(':root');
-    const light = tokens('.email-content-light');
+    const root = cssTokens(css, ':root');
+    const light = cssTokens(emailCss, '.email-content-light');
     const branded = Object.keys(light).filter((k) => root[k]?.startsWith('var(--brand-'));
     expect(branded).toEqual(['--color-accent', '--color-accent-foreground']);
     for (const k of branded) expect(light[k]).toBe(root[k]);

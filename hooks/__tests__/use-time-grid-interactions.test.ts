@@ -7,13 +7,26 @@ import { useAuthStore } from "@/stores/auth-store";
 import { useSettingsStore } from "@/stores/settings-store";
 import type { CalendarEvent } from "@/lib/jmap/types";
 
-const errorMessages = { resize: "resize", move: "move", created: "created", error: "error" };
+const errorMessages = { resize: "resize", move: "move" };
 
 function renderInteractions(onCreateRange = vi.fn()) {
   const { result } = renderHook(() =>
-    useTimeGridInteractions({ hourHeight: 60, calendars: [], onCreateRange, errorMessages }),
+    useTimeGridInteractions({ hourHeight: 60, onCreateRange, errorMessages }),
   );
   return { result, onCreateRange };
+}
+
+/** A mouse at a height of the window, over a day column that starts at `top()`. */
+function pointerOver(top: () => number) {
+  const column = {
+    getBoundingClientRect: () => ({ top: top() }),
+    setPointerCapture: vi.fn(),
+    releasePointerCapture: vi.fn(),
+  };
+  return (clientY: number) => ({
+    pointerType: "mouse", button: 0, pointerId: 1, clientY,
+    target: { closest: () => null }, currentTarget: column,
+  }) as unknown as React.PointerEvent<HTMLDivElement>;
 }
 
 describe("useTimeGridInteractions slot clicks (#435)", () => {
@@ -62,20 +75,12 @@ describe("useTimeGridInteractions slot clicks (#435)", () => {
     const onCreateRange = vi.fn();
     const { result } = renderHook(() =>
       useTimeGridInteractions({
-        hourHeight: 60, calendars: [], onCreateRange, errorMessages,
+        hourHeight: 60, onCreateRange, errorMessages,
         gridStartMinutes: 480, gridEndMinutes: 1200,
       }),
     );
     const day = new Date(2026, 8, 3);
-    const column = {
-      getBoundingClientRect: () => ({ top: 100 }),
-      setPointerCapture: vi.fn(),
-      releasePointerCapture: vi.fn(),
-    };
-    const pointer = (clientY: number) => ({
-      pointerType: "mouse", button: 0, pointerId: 1, clientY,
-      target: { closest: () => null }, currentTarget: column,
-    }) as unknown as React.PointerEvent<HTMLDivElement>;
+    const pointer = pointerOver(() => 100);
 
     // 60 px below the grid top is 09:00 on an 08:00 grid; past the bottom
     // clamps to the last visible minute.
@@ -96,15 +101,7 @@ describe("useTimeGridInteractions slot clicks (#435)", () => {
   describe("drag-to-create creates what the selection shows", () => {
     const day = new Date(2026, 10, 2);
     let top = 0;
-    const column = {
-      getBoundingClientRect: () => ({ top }),
-      setPointerCapture: vi.fn(),
-      releasePointerCapture: vi.fn(),
-    };
-    const pointer = (clientY: number) => ({
-      pointerType: "mouse", button: 0, pointerId: 1, clientY,
-      target: { closest: () => null }, currentTarget: column,
-    }) as unknown as React.PointerEvent<HTMLDivElement>;
+    const pointer = pointerOver(() => top);
     beforeEach(() => { top = 0; });
 
     it("commits the range last drawn, not one measured again on release", () => {
@@ -156,6 +153,18 @@ describe("useTimeGridInteractions slot clicks (#435)", () => {
     expect(start).toEqual(new Date(2026, 8, 3, 23, 0, 0, 0));
     expect(end).toEqual(new Date(2026, 8, 4, 0, 0, 0, 0));
   });
+
+  // #1318: the default length for new events, not always an hour.
+  describe("with new events set to last 30 minutes", () => {
+    beforeEach(() => useSettingsStore.setState({ defaultEventLength: 30 }));
+    afterEach(() => useSettingsStore.setState({ defaultEventLength: 60 }));
+
+    it("ends a clicked slot after 30 minutes", () => {
+      const { result, onCreateRange } = renderInteractions();
+      act(() => result.current.handleSlotDoubleClick(new Date(2026, 8, 3), 9));
+      expect(onCreateRange.mock.calls[0][1]).toEqual(new Date(2026, 8, 3, 9, 30, 0, 0));
+    });
+  });
 });
 
 
@@ -167,6 +176,8 @@ describe("useTimeGridInteractions slot clicks (#435)", () => {
 describe.each<["0.16" | "1.0"]>([["0.16"], ["1.0"]])("useTimeGridInteractions moves on Stalwart %s", (version) => {
   const client = { id: "client" };
   const original = useCalendarStore.getState().updateEvent;
+  const originalTimeZone = useSettingsStore.getState().timeZone;
+  const timeZone = "Europe/Berlin";
   let updateEvent: ReturnType<typeof vi.fn>;
 
   // isOrigin as the server says it: whether the organizer is an address of
@@ -174,7 +185,7 @@ describe.each<["0.16" | "1.0"]>([["0.16"], ["1.0"]])("useTimeGridInteractions mo
   function meeting(organizer: string, extra: Partial<CalendarEvent> = {}): CalendarEvent {
     return {
       id: "e1", uid: "u1", title: "Planning", start: "2026-09-03T10:00:00", duration: "PT1H",
-      timeZone: "Europe/Berlin", showWithoutTime: false, calendarIds: { cal: true },
+      timeZone, showWithoutTime: false, calendarIds: { cal: true },
       organizerCalendarAddress: `mailto:${organizer}`, isOrigin: organizer === "me@example.com",
       ...extra,
       participants: {
@@ -190,7 +201,7 @@ describe.each<["0.16" | "1.0"]>([["0.16"], ["1.0"]])("useTimeGridInteractions mo
 
   function interactions() {
     return renderHook(() => useTimeGridInteractions({
-      hourHeight: 60, calendars: [], onCreateRange: vi.fn(), errorMessages, currentUserEmails: ["me@example.com"],
+      hourHeight: 60, onCreateRange: vi.fn(), errorMessages, currentUserEmails: ["me@example.com"],
     })).result;
   }
 
@@ -202,11 +213,15 @@ describe.each<["0.16" | "1.0"]>([["0.16"], ["1.0"]])("useTimeGridInteractions mo
   }) as unknown as DragEvent<HTMLDivElement>;
 
   beforeEach(() => {
+    // The drop coordinates use the grid's display zone. Keep them in the
+    // event's zone so 11:00 moves the 10:00 meeting in every host zone.
+    useSettingsStore.setState({ timeZone });
     updateEvent = vi.fn().mockResolvedValue(undefined);
     useCalendarStore.setState({ updateEvent: updateEvent as never });
     useAuthStore.setState({ client: client as never });
   });
   afterEach(() => {
+    useSettingsStore.setState({ timeZone: originalTimeZone });
     useCalendarStore.setState({ events: [], updateEvent: original });
     useAuthStore.setState({ client: null });
   });
@@ -219,7 +234,7 @@ describe.each<["0.16" | "1.0"]>([["0.16"], ["1.0"]])("useTimeGridInteractions mo
 
     const [, id, updates, send] = updateEvent.mock.calls[0];
     expect(id).toBe("e1");
-    expect(updates.start).toMatch(/^2026-09-03T/);
+    expect(updates.start).toBe("2026-09-03T11:00:00");
     expect(updates.participants.org.participationStatus).toBe("accepted");
     expect(updates.participants.bob.participationStatus).toBe("needs-action");
     expect(send).toBe(true);
@@ -232,6 +247,7 @@ describe.each<["0.16" | "1.0"]>([["0.16"], ["1.0"]])("useTimeGridInteractions mo
     await act(() => result.current.handleColumnDrop(drop("e1"), new Date(2026, 8, 3)));
 
     const [, , updates, send] = updateEvent.mock.calls[0];
+    expect(updates.start).toBe("2026-09-03T11:00:00");
     expect(updates).not.toHaveProperty("participants");
     expect(send).toBeUndefined();
   });
@@ -247,6 +263,7 @@ describe.each<["0.16" | "1.0"]>([["0.16"], ["1.0"]])("useTimeGridInteractions mo
 
     const [, id, updates, send] = updateEvent.mock.calls[0];
     expect(id).toBe("f:e1");
+    expect(updates.start).toBe("2026-09-03T11:00:00");
     expect(updates.participants.org.participationStatus).toBe("accepted");
     expect(updates.participants.bob.participationStatus).toBe("needs-action");
     expect(send).toBe(true);
@@ -269,9 +286,6 @@ describe.each<["0.16" | "1.0"]>([["0.16"], ["1.0"]])("useTimeGridInteractions mo
   });
 });
 
-// The grid places events by wall clock (7845b2ca). On 2026-10-25 Berlin's
-// 02:00-03:00 happens twice, so a resize across it has to land where the
-// edge was dropped, not an hour off (#1348).
 describe("useTimeGridInteractions drops that are not events", () => {
   it("leaves a Pro tab dropped on a column to the shell", async () => {
     const { result } = renderHook(() => useTimeGridInteractions({
@@ -287,6 +301,9 @@ describe("useTimeGridInteractions drops that are not events", () => {
   });
 });
 
+// The grid places events by wall clock (7845b2ca). On 2026-10-25 Berlin's
+// 02:00-03:00 happens twice, so a resize across it has to land where the
+// edge was dropped, not an hour off (#1348).
 describe("useTimeGridInteractions resize on a DST change day (#1348)", () => {
   const original = useCalendarStore.getState().updateEvent;
   const originalTimeZone = useSettingsStore.getState().timeZone;
@@ -303,7 +320,7 @@ describe("useTimeGridInteractions resize on a DST change day (#1348)", () => {
 
   async function resize(edge: "top" | "bottom", startMinutes: number, durationMinutes: number, deltaY: number) {
     const { result } = renderHook(() =>
-      useTimeGridInteractions({ hourHeight: 60, calendars: [], onCreateRange: vi.fn(), errorMessages }),
+      useTimeGridInteractions({ hourHeight: 60, onCreateRange: vi.fn(), errorMessages }),
     );
     act(() => result.current.handleResizePointerDown("e1", edge, startMinutes, durationMinutes, {
       stopPropagation: () => {}, preventDefault: () => {}, clientY: 0, pointerId: 1, target,

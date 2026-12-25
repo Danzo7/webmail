@@ -83,14 +83,6 @@ describe('encryptPayload / decryptPayload', () => {
     });
   });
 
-  it('does NOT enforce the version/field guard that decryptSession applies', () => {
-    // CHARACTERISATION: decryptPayload returns whatever JSON parsed, with no
-    // v===1 / required-field validation (unlike decryptSession). The purpose
-    // is the only thing it enforces.
-    const token = encryptPayload({ v: 2, anything: 'goes' }, 'sso-pending');
-    expect(decryptPayload(token, 'sso-pending')).toEqual({ v: 2, anything: 'goes', p: 'sso-pending' });
-  });
-
   it('returns null on a tampered token', () => {
     const token = encryptPayload({ a: 1 }, 'session-context');
     const buf = Buffer.from(token, 'base64');
@@ -121,8 +113,9 @@ describe('encryptPayload / decryptPayload', () => {
   });
 
   describe('payloads minted before purposes were bound', () => {
-    // Blobs from <= 1.9.3 carry no AAD. They are still opened on the path that
-    // minted them - otherwise upgrading logs everyone out - but only there.
+    // Blobs from 1.9.x and older carry no AAD. Upgrades start at 1.10.0, which
+    // already bound every purpose, so such a blob reads as absent on every
+    // path: the user signs in again, nothing throws.
     function mintLegacy(payload: Record<string, unknown>): string {
       const key = createHash('sha256').update(SECRET).digest();
       const iv = randomBytes(12);
@@ -131,28 +124,18 @@ describe('encryptPayload / decryptPayload', () => {
       return Buffer.concat([iv, cipher.getAuthTag(), body]).toString('base64');
     }
 
-    it('still opens a legacy session context', () => {
-      const legacy = mintLegacy({ serverUrl: 'https://mail.example.com', username: 'alice', authHeader: 'Basic abc' });
-      expect(decryptPayload(legacy, 'session-context')).toMatchObject({ username: 'alice' });
-    });
-
-    it('still opens a legacy pairing proof and SSO pending state', () => {
-      expect(decryptPayload(mintLegacy({ purpose: 'pair', created_at: 1 }), 'pair-reauth')).toMatchObject({ purpose: 'pair' });
-      expect(decryptPayload(mintLegacy({ state: 's', code_verifier: 'v' }), 'sso-pending')).toMatchObject({ state: 's' });
-      expect(decryptPayload(mintLegacy({ state: 's', purpose: 'reauth' }), 'sso-pending')).toMatchObject({ purpose: 'reauth' });
-    });
-
-    it('does not let a legacy editor token in through the session path', () => {
+    it('reads a session context, pairing proof, SSO state or editor token from before 1.10.0 as absent', () => {
       const legacyWopi = mintLegacy({
         v: 1, t: 'wopi', serverUrl: 'https://mail.example.com', username: 'alice',
         authHeader: 'Basic abc', fileId: 'd', exp: Date.now() + 1000,
       });
+      expect(() => decryptPayload(legacyWopi, 'wopi-token')).not.toThrow();
+      expect(decryptPayload(mintLegacy({ serverUrl: 'https://mail.example.com', username: 'alice', authHeader: 'Basic abc' }), 'session-context')).toBeNull();
+      expect(decryptPayload(mintLegacy({ purpose: 'pair', created_at: 1 }), 'pair-reauth')).toBeNull();
+      expect(decryptPayload(mintLegacy({ state: 's', code_verifier: 'v' }), 'sso-pending')).toBeNull();
+      expect(decryptPayload(mintLegacy({ state: 's', purpose: 'reauth' }), 'sso-pending')).toBeNull();
+      expect(decryptPayload(legacyWopi, 'wopi-token')).toBeNull();
       expect(decryptPayload(legacyWopi, 'session-context')).toBeNull();
-      expect(decryptPayload(legacyWopi, 'wopi-token')).toMatchObject({ t: 'wopi' });
-    });
-
-    it('does not let a legacy pairing proof in through the session path', () => {
-      expect(decryptPayload(mintLegacy({ purpose: 'pair', created_at: 1 }), 'session-context')).toBeNull();
     });
   });
 });

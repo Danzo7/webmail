@@ -14,6 +14,7 @@ import { JmapMethodError, responseFor, type JmapResponse, type MethodCall } from
 import { EMAIL_LIST_PROPERTIES, MAIL_USING, type EmailObject } from '../mail/records';
 import type { ConflictReason } from './items';
 import { destroyConflicts, patchConflicts, type Patch, type RecordState } from './patches';
+import { errorMessage } from '@/lib/error-message';
 
 export interface PendingPatch {
   jmap: string;
@@ -42,6 +43,8 @@ export type PatchOutcome =
 
 export interface PatchIo {
   request(calls: MethodCall[], using: string[]): Promise<JmapResponse>;
+  /** The most records the server takes in one get and one set. */
+  maxObjects?: number;
 }
 
 const BATCH = 200;
@@ -72,10 +75,6 @@ function done(row: PendingPatch): PatchOutcome {
   return { jmap: row.jmap, type: row.type, recordId: row.recordId, seq: row.seq, outcome: 'done' };
 }
 
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
 async function readRecords(io: PatchIo, jmap: string, rows: PendingPatch[]): Promise<Map<string, EmailObject>> {
   const read = await io.request([['Email/get', {
     accountId: jmap,
@@ -100,7 +99,7 @@ async function refusedOutcomes(io: PatchIo, jmap: string, rows: PendingPatch[], 
   }
   return rows.map((row) => {
     if (current && !current.has(row.recordId)) return row.op === 'destroy' ? done(row) : conflict(row, 'gone', null);
-    return conflict(row, 'refused', current?.get(row.recordId), errorText(refusal));
+    return conflict(row, 'refused', current?.get(row.recordId), errorMessage(refusal));
   });
 }
 
@@ -158,16 +157,24 @@ export async function flushPatches(
   const byAccount = new Map<string, PendingPatch[]>();
   for (const row of pending) byAccount.set(row.jmap, [...(byAccount.get(row.jmap) ?? []), row]);
   for (const [jmap, rows] of byAccount) {
-    for (let i = 0; i < rows.length; i += BATCH) {
-      const batch = rows.slice(i, i + BATCH);
+    let size = Math.min(BATCH, io.maxObjects ?? BATCH);
+    let next = 0;
+    while (next < rows.length) {
+      const batch = rows.slice(next, next + size);
       let outcomes: PatchOutcome[] | null;
       try {
         outcomes = await flushBatch(io, jmap, batch);
       } catch (error) {
-        if (isLater(error)) return false;
+        const tooLarge = error instanceof JmapMethodError && error.type === 'requestTooLarge';
+        if (tooLarge && batch.length > 1) {
+          size = Math.ceil(batch.length / 2);
+          continue;
+        }
+        if (isLater(error) && !tooLarge) return false;
         outcomes = await refusedOutcomes(io, jmap, batch, error);
         if (!outcomes) return false;
       }
+      next += batch.length;
       await report(outcomes);
     }
   }

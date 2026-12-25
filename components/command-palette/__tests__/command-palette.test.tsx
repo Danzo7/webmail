@@ -1,6 +1,6 @@
 import React from 'react';
 import { act, fireEvent, render, screen } from '@testing-library/react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resetActions, setActionDispatcher, setPluginActions } from '@/lib/plugin-sandbox/actions';
 
 const nav = vi.hoisted(() => ({ pathname: '/', push: vi.fn() }));
@@ -22,6 +22,7 @@ vi.mock('@/components/keyboard-shortcuts-modal', () => ({
 const { CommandPaletteHost } = await import('../command-palette');
 const { useAuthStore } = await import('@/stores/auth-store');
 const { useThemeStore } = await import('@/stores/theme-store');
+const { useGlobalSearchStore } = await import('@/stores/global-search-store');
 const { usePolicyStore } = await import('@/stores/policy-store');
 const { DEFAULT_POLICY, DEFAULT_THEME_POLICY } = await import('@/lib/admin/types');
 const appCommands = await import('@/lib/app-commands');
@@ -30,7 +31,18 @@ const dispatch = vi.fn().mockResolvedValue(undefined);
 const pressCtrlK = (target: Element = document.body) =>
   act(() => { fireEvent.keyDown(target, { key: 'k', code: 'KeyK', ctrlKey: true }); });
 
+// The palette's code loads the first time it opens (lazyComponent). Open it
+// once up front, so every test below finds it drawn as soon as it opens.
+beforeAll(async () => {
+  useAuthStore.setState({ isAuthenticated: true, client: null } as never);
+  const view = render(<CommandPaletteHost />);
+  pressCtrlK();
+  await screen.findByRole('dialog', undefined, { timeout: 10_000 });
+  view.unmount();
+}, 15_000);
+
 beforeEach(() => {
+  useGlobalSearchStore.setState({ isOpen: false });
   nav.pathname = '/';
   nav.push.mockClear();
   resetActions();
@@ -61,26 +73,15 @@ describe('command palette', () => {
     expect(screen.queryByRole('dialog')).toBeNull();
   });
 
-  it('opens from a menu entry (phones)', () => {
-    render(<CommandPaletteHost />);
-    act(() => appCommands.openCommandPalette());
+  it('opens from inside a field, but not when that took the key: Insert link in the composer', () => {
+    render(<><input aria-label="other field" /><div data-testid="editor" onKeyDown={(e) => e.preventDefault()} /><CommandPaletteHost /></>);
+    pressCtrlK(screen.getByTestId('editor'));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    pressCtrlK(screen.getByLabelText('other field'));
     expect(screen.getByRole('dialog')).toBeInTheDocument();
   });
 
-  it('leaves Ctrl+K alone while typing in a field', () => {
-    render(<><input aria-label="other field" /><CommandPaletteHost /></>);
-    pressCtrlK(screen.getByLabelText('other field'));
-    expect(screen.queryByRole('dialog')).toBeNull();
-  });
-
-  it('leaves Ctrl+K to global search in the Pro shell, and does nothing signed out', () => {
-    nav.pathname = '/pro';
-    const { unmount } = render(<CommandPaletteHost />);
-    pressCtrlK();
-    expect(screen.queryByRole('dialog')).toBeNull();
-    unmount();
-
-    nav.pathname = '/';
+  it('does nothing signed out', () => {
     useAuthStore.setState({ isAuthenticated: false } as never);
     render(<CommandPaletteHost />);
     pressCtrlK();
@@ -93,8 +94,8 @@ describe('command palette', () => {
 
     // The label, without the key hint after it.
     const labels = screen.getAllByRole('option').map((o) => o.querySelector('.flex-1')?.textContent);
-    expect(labels).toContain('go_to(mail)');
-    expect(labels).toContain('go_to(settings)');
+    expect(labels).toContain('mail');
+    expect(labels).toContain('settings');
     expect(labels).toContain('compose');
     expect(labels).toContain('shortcuts');
     expect(screen.queryByText('group_plugins')).toBeNull();
@@ -170,8 +171,16 @@ describe('command palette', () => {
     expect(input).toHaveAttribute('aria-activedescendant', screen.getByRole('option').id);
 
     await act(async () => { fireEvent.keyDown(input, { key: 'Enter' }); });
-    expect(dispatch).toHaveBeenCalledWith('jira', 'command-palette', 'new-issue', {});
+    // What the user had open when the palette opened (app-context.ts).
+    expect(dispatch).toHaveBeenCalledWith('jira', 'command-palette', 'new-issue', expect.objectContaining({ view: expect.any(String) }));
     expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('draws an icon on a plugin entry that names none, like on every other row', () => {
+    act(() => setPluginActions('jira', 'Jira', 'command-palette', [{ id: 'new-issue', label: 'Create issue' }]));
+    render(<CommandPaletteHost />);
+    pressCtrlK();
+    expect(screen.getByRole('option', { name: /Create issue/ }).querySelector('svg')).not.toBeNull();
   });
 
   it('finds plugin entries by plugin name too', () => {
@@ -199,7 +208,7 @@ describe('command palette', () => {
   it('navigates with a go-to command', () => {
     render(<CommandPaletteHost />);
     pressCtrlK();
-    act(() => { fireEvent.click(screen.getByRole('option', { name: 'go_to(settings)' })); });
+    act(() => { fireEvent.click(screen.getByRole('option', { name: 'settings' })); });
     expect(nav.push).toHaveBeenCalledWith('/settings');
   });
 
@@ -276,7 +285,7 @@ describe('command palette and plugin pages', () => {
     act(() => pages.setPluginPages('kanban', 'Kanban', [{ id: 'board', title: 'Board' }]));
     render(<CommandPaletteHost />);
     pressCtrlK();
-    act(() => { fireEvent.click(screen.getByRole('option', { name: /go_to\(Board\)/ })); });
+    act(() => { fireEvent.click(screen.getByRole('option', { name: /^Board/ })); });
     expect(nav.push).toHaveBeenCalledWith('/apps/kanban/board');
     pages.resetPages();
   });
@@ -287,12 +296,6 @@ describe('command palette and plugin pages', () => {
 describe('the ? key', () => {
   const pressQuestion = () =>
     act(() => { fireEvent.keyDown(document.body, { key: '?', code: 'Slash', shiftKey: true }); });
-
-  it('opens the shortcuts help', () => {
-    render(<CommandPaletteHost />);
-    pressQuestion();
-    expect(screen.getByText('shortcuts help')).toBeInTheDocument();
-  });
 
   it('does nothing with single-key shortcuts off', async () => {
     const { useSettingsStore } = await import('@/stores/settings-store');

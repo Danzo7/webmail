@@ -1,4 +1,16 @@
-import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+
+// The build target is a constant the client reads when it builds its hooks,
+// once per client: each test picks it before it creates one.
+const build = vi.hoisted(() => ({ liteOnStalwart: false }));
+vi.mock('@/lib/lite', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/lib/lite')>(),
+  get IS_LITE_STALWART() { return build.liteOnStalwart; },
+}));
+
+import { JMAPClient } from '../jmap/client';
+import { jmapSession } from './helpers/jmap-server';
+import { UploadXHR } from './helpers/upload-xhr';
 
 /**
  * #1396: in the Lite bundle served by Stalwart, JMAP requests share the page's
@@ -7,15 +19,7 @@ import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vite
  * build must keep sending cookies (cookie-gated proxies in front of JMAP).
  */
 
-const session = {
-  capabilities: { 'urn:ietf:params:jmap:core': {} },
-  accounts: { 'acct-1': { name: 'test', isPersonal: true, accountCapabilities: {} } },
-  primaryAccounts: { 'urn:ietf:params:jmap:mail': 'acct-1' },
-  apiUrl: 'https://mail.example.com/jmap/api',
-  downloadUrl: 'https://mail.example.com/jmap/download/{accountId}/{blobId}/{name}',
-  uploadUrl: 'https://mail.example.com/jmap/upload/{accountId}/',
-  eventSourceUrl: 'https://mail.example.com/jmap/eventsource?types={types}&closeafter={closeafter}&ping={ping}',
-};
+const session = jmapSession();
 
 function json(status: number, body?: unknown): Response {
   return new Response(body ? JSON.stringify(body) : null, {
@@ -26,56 +30,22 @@ function json(status: number, body?: unknown): Response {
 
 /**
  * XMLHttpRequest has no credentials mode, so the upload-with-progress path
- * can't omit them: records the Authorization header each upload went out with.
+ * can't omit them. This one finishes every upload by itself.
  */
-const xhrAuthHeaders: string[] = [];
-class FakeXHR {
-  status = 0;
-  responseText = '';
-  responseType = '';
-  upload: { onprogress: ((ev: ProgressEvent) => void) | null } = { onprogress: null };
-  onload: (() => void) | null = null;
-  onerror: (() => void) | null = null;
-  onabort: (() => void) | null = null;
-  private headers: Record<string, string> = {};
-  open() {}
-  abort() {}
-  setRequestHeader(name: string, value: string) {
-    this.headers[name] = value;
-  }
-  send() {
-    xhrAuthHeaders.push(this.headers.Authorization);
-    queueMicrotask(() => {
-      this.status = 201;
-      this.responseText = JSON.stringify({ blobId: 'blob-1', size: 3, type: 'text/plain' });
-      this.onload?.();
-    });
+class FinishingXHR extends UploadXHR {
+  send(body: File) {
+    super.send(body);
+    queueMicrotask(() => this.load());
   }
 }
+/** The Authorization header each upload went out with. */
+const xhrAuthHeaders = () => UploadXHR.instances.map((xhr) => xhr.headers.Authorization);
 
-type Client = typeof import('../jmap/client').JMAPClient;
-
-// The build target is read once at import, so each mode needs a fresh module.
-// A cold import of the client takes a few seconds, hence the hook timeout.
-const IMPORT_TIMEOUT = 30_000;
-const clients: Partial<Record<'lite' | 'regular', Client>> = {};
-
-async function loadClient(liteTarget: 'stalwart' | null): Promise<Client> {
-  vi.resetModules();
-  vi.stubEnv('NEXT_PUBLIC_BULWARK_LITE', liteTarget ? '1' : '');
-  vi.stubEnv('NEXT_PUBLIC_LITE_TARGET', liteTarget ?? '');
-  const { JMAPClient } = await import('../jmap/client');
-  vi.unstubAllEnvs();
-  return JMAPClient;
-}
+const liteOnStalwart = () => { build.liteOnStalwart = true; };
+const regularBuild = () => { build.liteOnStalwart = false; };
 
 describe('JMAP request credentials mode', () => {
   let fetchSpy: ReturnType<typeof vi.spyOn>;
-
-  beforeAll(async () => {
-    clients.lite = await loadClient('stalwart');
-    clients.regular = await loadClient(null);
-  }, IMPORT_TIMEOUT);
 
   beforeEach(() => {
     fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation((url) =>
@@ -87,7 +57,7 @@ describe('JMAP request credentials mode', () => {
   });
 
   it('omits credentials on the session fetch, the request and its refresh retry in Lite on Stalwart', async () => {
-    const JMAPClient = clients.lite!;
+    liteOnStalwart();
     const refresh = vi.fn().mockResolvedValue('fresh-token');
     fetchSpy.mockResolvedValueOnce(json(200, session));
     const client = JMAPClient.withBearer('https://mail.example.com', 'expired', 'user@test.com', refresh);
@@ -107,7 +77,7 @@ describe('JMAP request credentials mode', () => {
   });
 
   it('keeps an explicit credentials mode chosen by the caller', async () => {
-    const JMAPClient = clients.lite!;
+    liteOnStalwart();
     fetchSpy.mockResolvedValueOnce(json(200, session));
     const client = JMAPClient.withBearer('https://mail.example.com', 'token', 'user@test.com');
     await client.connect();
@@ -123,7 +93,7 @@ describe('JMAP request credentials mode', () => {
   });
 
   it('leaves the browser default in the regular build', async () => {
-    const JMAPClient = clients.regular!;
+    regularBuild();
     fetchSpy.mockResolvedValueOnce(json(200, session));
     const client = JMAPClient.withBearer('https://mail.example.com', 'token', 'user@test.com');
     await client.connect();
@@ -136,8 +106,8 @@ describe('JMAP request credentials mode', () => {
     const file = () => new File(['abc'], 'a.txt', { type: 'text/plain' });
 
     beforeEach(() => {
-      xhrAuthHeaders.length = 0;
-      vi.stubGlobal('XMLHttpRequest', FakeXHR);
+      UploadXHR.instances = [];
+      vi.stubGlobal('XMLHttpRequest', FinishingXHR);
     });
 
     afterEach(() => {
@@ -146,7 +116,7 @@ describe('JMAP request credentials mode', () => {
     });
 
     it('refreshes an access token that may have expired before the XHR goes out in Lite on Stalwart', async () => {
-      const JMAPClient = clients.lite!;
+      liteOnStalwart();
       const refresh = vi.fn().mockResolvedValue('fresh-token');
       fetchSpy.mockResolvedValueOnce(json(200, session));
       const client = JMAPClient.withBearer('https://mail.example.com', 'expired', 'user@test.com', refresh);
@@ -164,11 +134,11 @@ describe('JMAP request credentials mode', () => {
       expect(refresh).toHaveBeenCalledOnce();
       expect(fetchSpy).toHaveBeenCalledTimes(3);
       expect((fetchSpy.mock.calls[1][1] as RequestInit).credentials).toBe('omit');
-      expect(xhrAuthHeaders).toEqual(['Bearer fresh-token']);
+      expect(xhrAuthHeaders()).toEqual(['Bearer fresh-token']);
     });
 
     it('sends the XHR straight away when a request just confirmed the token', async () => {
-      const JMAPClient = clients.lite!;
+      liteOnStalwart();
       fetchSpy.mockResolvedValueOnce(json(200, session));
       const client = JMAPClient.withBearer('https://mail.example.com', 'token', 'user@test.com', vi.fn());
       await client.connect();
@@ -177,11 +147,11 @@ describe('JMAP request credentials mode', () => {
       client.disconnect();
 
       expect(fetchSpy).toHaveBeenCalledTimes(1);
-      expect(xhrAuthHeaders).toEqual(['Bearer token']);
+      expect(xhrAuthHeaders()).toEqual(['Bearer token']);
     });
 
     it('sends the XHR straight away in the regular build', async () => {
-      const JMAPClient = clients.regular!;
+      regularBuild();
       fetchSpy.mockResolvedValueOnce(json(200, session));
       const client = JMAPClient.withBearer('https://mail.example.com', 'token', 'user@test.com', vi.fn());
       await client.connect();
@@ -192,7 +162,7 @@ describe('JMAP request credentials mode', () => {
       client.disconnect();
 
       expect(fetchSpy).toHaveBeenCalledTimes(1);
-      expect(xhrAuthHeaders).toEqual(['Bearer token']);
+      expect(xhrAuthHeaders()).toEqual(['Bearer token']);
     });
   });
 });

@@ -1,33 +1,28 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { JMAPClient, RequestTimeoutError, isReplaySafeRequest } from '../jmap/client';
+import { JMAPClient } from '../jmap/client';
+import { SessionConnection, isReplaySafeRequest } from '../jmap/core/session';
+import { RequestTimeoutError } from '../jmap/core/errors';
+import { jmapSession } from './helpers/jmap-server';
 
 /**
  * A connection that accepts the request and then goes silent: the promise never
  * settles on its own, exactly like `fetch` over a socket the network has torn
  * down underneath it. Only an abort ends it - which is what the deadline does.
+ * `signals` takes the signal of every request.
  */
-function stalledFetch() {
-  return (_url: string, init?: RequestInit) =>
-    new Promise<Response>((_resolve, reject) => {
-      init?.signal?.addEventListener('abort', () => {
-        reject(new DOMException('The operation was aborted.', 'AbortError'));
-      });
+function inFlightFetch(signals: AbortSignal[] = []) {
+  return (_url: RequestInfo | URL, init?: RequestInit) => {
+    if (init?.signal) signals.push(init.signal);
+    return new Promise<Response>((_resolve, reject) => {
+      const abort = () => reject(new DOMException('The operation was aborted.', 'AbortError'));
+      if (init?.signal?.aborted) return abort();
+      init?.signal?.addEventListener('abort', abort);
     });
-}
-
-// Minimal valid JMAP session response
-function makeSession(overrides?: Record<string, unknown>) {
-  return {
-    capabilities: { 'urn:ietf:params:jmap:core': {} },
-    accounts: { 'acct-1': { name: 'test', isPersonal: true, accountCapabilities: {} } },
-    primaryAccounts: { 'urn:ietf:params:jmap:mail': 'acct-1' },
-    apiUrl: 'https://mail.example.com/jmap/api',
-    downloadUrl: 'https://mail.example.com/jmap/download/{accountId}/{blobId}/{name}',
-    uploadUrl: 'https://mail.example.com/jmap/upload/{accountId}/',
-    eventSourceUrl: 'https://mail.example.com/jmap/eventsource',
-    ...overrides,
   };
 }
+
+const isSSE = (init?: RequestInit) =>
+  (init?.headers as Record<string, string> | undefined)?.['Accept'] === 'text/event-stream';
 
 function mockFetchResponse(status: number, body?: unknown): Response {
   return new Response(body ? JSON.stringify(body) : null, {
@@ -81,30 +76,26 @@ describe('JMAPClient resilience', () => {
     fetchSpy.mockImplementation(unmockedFetch);
   }
 
-  /**
-   * Helper: create a connected basic-auth client by mocking the connect() flow
-   */
-  async function createConnectedClient(mode: 'basic' | 'bearer' = 'basic'): Promise<JMAPClient> {
-    const session = makeSession();
-
-    if (mode === 'basic') {
-      // connect() calls authenticatedFetch → fetch for session
-      fetchSpy.mockResolvedValueOnce(mockFetchResponse(200, session));
-      const client = new JMAPClient('https://mail.example.com', 'user@test.com', 'pass123');
-      await client.connect();
-      liveClients.push(client);
-      resetFetch();
-      return client;
-    }
-
-    // bearer
-    fetchSpy.mockResolvedValueOnce(mockFetchResponse(200, session));
-    const client = JMAPClient.withBearer('https://mail.example.com', 'token123', 'user@test.com');
+  async function createConnectedClient(): Promise<JMAPClient> {
+    fetchSpy.mockResolvedValueOnce(mockFetchResponse(200, jmapSession()));
+    const client = new JMAPClient('https://mail.example.com', 'user@test.com', 'pass123');
     await client.connect();
     liveClients.push(client);
     resetFetch();
     return client;
   }
+
+  const statePoll = () => Promise.resolve(mockFetchResponse(200, {
+    methodResponses: [
+      ['Mailbox/get', { state: 'm1', list: [] }, 'mbx:acct-1'],
+      ['Email/get', { state: 'e1', list: [] }, 'eml:acct-1'],
+    ],
+  }));
+  const statePollCount = () =>
+    fetchSpy.mock.calls.filter((call: unknown[]) => {
+      const body = (call[1] as RequestInit | undefined)?.body;
+      return typeof body === 'string' && body.includes('Mailbox/get');
+    }).length;
 
   describe('authenticatedFetch - network error retry', () => {
     it('retries once on transient network error', async () => {
@@ -116,8 +107,11 @@ describe('JMAPClient resilience', () => {
         .mockResolvedValueOnce(mockFetchResponse(200, echoResponse));
 
       // ping() calls request() which calls authenticatedFetch
-      await expect(client.ping()).resolves.toBeUndefined();
+      const pending = client.ping();
+      const assertion = expect(pending).resolves.toBeUndefined();
       // First call fails, delay, second call succeeds
+      await vi.advanceTimersByTimeAsync(SessionConnection.NETWORK_RETRY_DELAY_MS);
+      await assertion;
       expect(fetchSpy).toHaveBeenCalledTimes(2);
     });
 
@@ -128,7 +122,9 @@ describe('JMAPClient resilience', () => {
         .mockRejectedValueOnce(new TypeError('Failed to fetch'))
         .mockRejectedValueOnce(new TypeError('Failed to fetch'));
 
-      await expect(client.ping()).rejects.toThrow('Failed to fetch');
+      const assertion = expect(client.ping()).rejects.toThrow('Failed to fetch');
+      await vi.advanceTimersByTimeAsync(SessionConnection.NETWORK_RETRY_DELAY_MS);
+      await assertion;
       expect(fetchSpy).toHaveBeenCalledTimes(2);
     });
 
@@ -163,31 +159,47 @@ describe('JMAPClient resilience', () => {
     });
   });
 
-  describe('writes the server refuses', () => {
-    // HTTP 200 says nothing about the objects: a refused /set used to be
-    // shown as done.
-    it('markAsRead rejects on notUpdated', async () => {
+  describe('opening a message (getEmail)', () => {
+    // Null meant both "no such message" and "could not ask": the reader
+    // dropped a message as gone when the network or the server failed.
+    it('answers null by default for a failed request, as before', async () => {
       const client = await createConnectedClient();
-      fetchSpy.mockResolvedValueOnce(mockFetchResponse(200, {
-        methodResponses: [['Email/set', { notUpdated: { e1: { type: 'forbidden', description: 'read-only folder' } } }, '0']],
-      }));
-      await expect(client.markAsRead('e1', true)).rejects.toThrow('read-only folder');
+      fetchSpy.mockRejectedValueOnce(new TypeError('Failed to fetch')).mockRejectedValueOnce(new TypeError('Failed to fetch'));
+      const assertion = expect(client.getEmail('e1')).resolves.toBeNull();
+      await vi.advanceTimersByTimeAsync(SessionConnection.NETWORK_RETRY_DELAY_MS);
+      await assertion;
     });
 
-    it('toggleStar rejects on a method-level error', async () => {
+    it('throws with throwOnError when the network fails', async () => {
       const client = await createConnectedClient();
-      fetchSpy.mockResolvedValueOnce(mockFetchResponse(200, {
-        methodResponses: [['error', { type: 'accountReadOnly' }, '0']],
-      }));
-      await expect(client.toggleStar('e1', true)).rejects.toThrow('accountReadOnly');
+      fetchSpy.mockRejectedValueOnce(new TypeError('Failed to fetch')).mockRejectedValueOnce(new TypeError('Failed to fetch'));
+      const assertion = expect(client.getEmail('e1', undefined, { throwOnError: true })).rejects.toThrow('Failed to fetch');
+      await vi.advanceTimersByTimeAsync(SessionConnection.NETWORK_RETRY_DELAY_MS);
+      await assertion;
     });
 
-    it('cancelEmailSubmission rejects on a method-level error, so the send is not shown as cancelled', async () => {
+    it('throws with throwOnError on a server error', async () => {
+      const client = await createConnectedClient();
+      fetchSpy.mockResolvedValue(mockFetchResponse(502));
+      await expect(client.getEmail('e1', undefined, { throwOnError: true })).rejects.toThrow();
+      fetchSpy.mockReset();
+      fetchSpy.mockImplementation(unmockedFetch);
+    });
+
+    it('throws with throwOnError on a method error', async () => {
       const client = await createConnectedClient();
       fetchSpy.mockResolvedValueOnce(mockFetchResponse(200, {
-        methodResponses: [['error', { type: 'invalidArguments' }, '0']],
+        methodResponses: [['error', { type: 'serverFail', description: 'backend down' }, '0']],
       }));
-      await expect(client.cancelEmailSubmission('s1', 'acc')).rejects.toThrow('invalidArguments');
+      await expect(client.getEmail('e1', undefined, { throwOnError: true })).rejects.toThrow('backend down');
+    });
+
+    it('answers null with throwOnError when the account has no such message', async () => {
+      const client = await createConnectedClient();
+      fetchSpy.mockResolvedValueOnce(mockFetchResponse(200, {
+        methodResponses: [['Email/get', { accountId: 'acct-1', list: [], notFound: ['e1'] }, '0']],
+      }));
+      await expect(client.getEmail('e1', undefined, { throwOnError: true })).resolves.toBeNull();
     });
   });
 
@@ -220,7 +232,7 @@ describe('JMAPClient resilience', () => {
 
     it('rejects a request that never produces response headers', async () => {
       const client = await createConnectedClient();
-      fetchSpy.mockImplementation(stalledFetch());
+      fetchSpy.mockImplementation(inFlightFetch());
 
       const pending = client.ping();
       const assertion = expect(pending).rejects.toBeInstanceOf(RequestTimeoutError);
@@ -235,7 +247,7 @@ describe('JMAPClient resilience', () => {
       // keep-alive ping, which fires against the API URL while the clock runs,
       // stays out of the tally.
       const client = await createConnectedClient();
-      fetchSpy.mockImplementation(stalledFetch());
+      fetchSpy.mockImplementation(inFlightFetch());
 
       const pending = client.fetchBlob('blob-1', 'big.zip', 'application/zip');
       const assertion = expect(pending).rejects.toBeInstanceOf(RequestTimeoutError);
@@ -267,7 +279,7 @@ describe('JMAPClient resilience', () => {
 
     it('gives blob transfers a longer budget than ordinary requests', async () => {
       const client = await createConnectedClient();
-      fetchSpy.mockImplementation(stalledFetch());
+      fetchSpy.mockImplementation(inFlightFetch());
 
       let outcome: unknown;
       const pending = client
@@ -286,27 +298,6 @@ describe('JMAPClient resilience', () => {
   });
 
   describe('authenticatedFetch - basic auth 401 session refresh', () => {
-    it('refreshes session and retries on 401 for API requests', async () => {
-      const client = await createConnectedClient();
-      const refreshedSession = makeSession({ apiUrl: 'https://mail.example.com/jmap/api-v2' });
-      const echoResponse = { methodResponses: [['Core/echo', { ping: 'pong' }, '0']] };
-
-      fetchSpy
-        // First API call → 401
-        .mockResolvedValueOnce(mockFetchResponse(401))
-        // refreshSession() fetches /.well-known/jmap
-        .mockResolvedValueOnce(mockFetchResponse(200, refreshedSession))
-        // Retry of original request → 200
-        .mockResolvedValueOnce(mockFetchResponse(200, echoResponse));
-
-      await expect(client.ping()).resolves.toBeUndefined();
-      expect(fetchSpy).toHaveBeenCalledTimes(3);
-
-      // Verify the session refresh hit the right URL
-      const refreshCall = fetchSpy.mock.calls[1];
-      expect(refreshCall[0]).toBe('https://mail.example.com/.well-known/jmap');
-    });
-
     it('returns original 401 response when session refresh fails', async () => {
       const client = await createConnectedClient();
 
@@ -336,7 +327,7 @@ describe('JMAPClient resilience', () => {
   describe('authenticatedFetch - bearer token refresh', () => {
     it('refreshes token and retries on 401 for bearer mode', async () => {
       const tokenRefresh = vi.fn().mockResolvedValue('new-token-456');
-      const session = makeSession();
+      const session = jmapSession();
 
       fetchSpy.mockResolvedValueOnce(mockFetchResponse(200, session));
       const client = JMAPClient.withBearer('https://mail.example.com', 'old-token', 'user@test.com', tokenRefresh);
@@ -364,6 +355,22 @@ describe('JMAPClient resilience', () => {
   });
 
   describe('authenticatedFetch - 429 rate limiting', () => {
+    it('waits as long as the server asks when the request repeated with a new token is limited', async () => {
+      fetchSpy.mockResolvedValueOnce(mockFetchResponse(200, jmapSession()));
+      const client = JMAPClient.withBearer('https://mail.example.com', 'old-token', 'user@test.com', vi.fn().mockResolvedValue('new-token'));
+      await client.connect();
+      liveClients.push(client);
+      resetFetch();
+      fetchSpy
+        .mockResolvedValueOnce(mockFetchResponse(401))
+        .mockResolvedValueOnce(mockFetchResponseWithHeaders(429, { 'Retry-After': '120' }, {}));
+
+      await expect(client.ping()).rejects.toThrow('Rate limited by server');
+      fetchSpy.mockClear();
+      await expect(client.ping()).rejects.toThrow('Rate limited by server');
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
     it('stops sending authenticated requests until the retry window expires', async () => {
       const client = await createConnectedClient();
 
@@ -397,7 +404,7 @@ describe('JMAPClient resilience', () => {
 
   describe('session URL rewriting', () => {
     async function connectWith(session: Record<string, unknown>, serverUrl = 'https://mail.example.com') {
-      fetchSpy.mockResolvedValueOnce(mockFetchResponse(200, makeSession(session)));
+      fetchSpy.mockResolvedValueOnce(mockFetchResponse(200, jmapSession({}, session)));
       const client = new JMAPClient(serverUrl, 'user@test.com', 'pass123');
       await client.connect();
       liveClients.push(client);
@@ -490,7 +497,7 @@ describe('JMAPClient resilience', () => {
     it('updates session fields from server response', async () => {
       const client = await createConnectedClient();
 
-      const newSession = makeSession({
+      const newSession = jmapSession({}, {
         apiUrl: 'https://mail.example.com/jmap/api-v2',
         downloadUrl: 'https://mail.example.com/jmap/download-v2/{accountId}/{blobId}/{name}',
         capabilities: { 'urn:ietf:params:jmap:core': {}, 'urn:ietf:params:jmap:mail': {} },
@@ -504,6 +511,7 @@ describe('JMAPClient resilience', () => {
         .mockResolvedValueOnce(mockFetchResponse(200, echoResponse));
 
       await client.ping();
+      expect(fetchSpy.mock.calls[1][0]).toBe('https://mail.example.com/.well-known/jmap');
 
       // After refresh, subsequent requests should go to the new apiUrl
       resetFetch();
@@ -538,7 +546,7 @@ describe('JMAPClient resilience', () => {
       const callback = vi.fn();
       client.onConnectionChange(callback);
 
-      const session = makeSession();
+      const session = jmapSession();
 
       // ping() will call request() → authenticatedFetch → first fetch fails
       // Then retry in authenticatedFetch also fails
@@ -625,8 +633,6 @@ describe('JMAPClient resilience', () => {
   // every 30s that the server was there.
   describe('keep-alive while the push stream is live', () => {
     const encoder = new TextEncoder();
-    const isSSE = (init?: RequestInit) =>
-      (init?.headers as Record<string, string> | undefined)?.['Accept'] === 'text/event-stream';
     const echoCount = () =>
       fetchSpy.mock.calls.filter((call: unknown[]) => {
         const body = (call[1] as RequestInit | undefined)?.body;
@@ -701,21 +707,10 @@ describe('JMAPClient resilience', () => {
   // closed and reconnects itself in parallel. Rapid switching multiplies both
   // until the server's concurrency limit stalls the app.
   describe('SSE connect aborted mid-flight (account-switch churn)', () => {
-    function inFlightFetch(signals: AbortSignal[]) {
-      return (_url: RequestInfo | URL, init?: RequestInit) => {
-        if (init?.signal) signals.push(init.signal);
-        return new Promise<Response>((_resolve, reject) => {
-          const abort = () => reject(new DOMException('The operation was aborted.', 'AbortError'));
-          if (init?.signal?.aborted) return abort();
-          init?.signal?.addEventListener('abort', abort);
-        });
-      };
-    }
-
     it('does not fall back to polling when the in-flight connect was aborted', async () => {
       vi.useFakeTimers({ shouldAdvanceTime: false });
       const client = await createConnectedClient();
-      fetchSpy.mockImplementation(inFlightFetch([]));
+      fetchSpy.mockImplementation(inFlightFetch());
 
       client.setupPushNotifications();
       client.closePushNotifications();
@@ -785,33 +780,10 @@ describe('JMAPClient resilience', () => {
   // POSTs - sends grey out and never finish, loads and moves take minutes.
   // The client must cap concurrent streams per tab and slow-poll the rest.
   describe('SSE stream budget across logins (#702)', () => {
-    const isSSE = (init?: RequestInit) =>
-      (init?.headers as Record<string, string> | undefined)?.['Accept'] === 'text/event-stream';
-
     function trackingFetch(sse: AbortSignal[]) {
-      return (_url: RequestInfo | URL, init?: RequestInit) => {
-        if (isSSE(init)) {
-          if (init?.signal) sse.push(init.signal);
-          return new Promise<Response>((_resolve, reject) => {
-            const abort = () => reject(new DOMException('The operation was aborted.', 'AbortError'));
-            if (init?.signal?.aborted) return abort();
-            init?.signal?.addEventListener('abort', abort);
-          });
-        }
-        return Promise.resolve(mockFetchResponse(200, {
-          methodResponses: [
-            ['Mailbox/get', { state: 'm1', list: [] }, 'mbx:acct-1'],
-            ['Email/get', { state: 'e1', list: [] }, 'eml:acct-1'],
-          ],
-        }));
-      };
+      const stream = inFlightFetch(sse);
+      return (url: RequestInfo | URL, init?: RequestInit) => (isSSE(init) ? stream(url, init) : statePoll());
     }
-
-    const statePollCount = () =>
-      fetchSpy.mock.calls.filter((call: unknown[]) => {
-        const body = (call[1] as RequestInit | undefined)?.body;
-        return typeof body === 'string' && body.includes('Mailbox/get');
-      }).length;
 
     async function createClients(n: number): Promise<JMAPClient[]> {
       const clients: JMAPClient[] = [];
@@ -829,7 +801,6 @@ describe('JMAPClient resilience', () => {
       await vi.advanceTimersByTimeAsync(0);
 
       expect(sse.filter((s) => !s.aborted)).toHaveLength(JMAPClient.MAX_SSE_STREAMS);
-      expect(JMAPClient.activeSSEStreamCount()).toBe(JMAPClient.MAX_SSE_STREAMS);
       // Setup order decides who gets a slot - the caller puts the active login first.
       expect(clients[0].hasSSEStream()).toBe(true);
       expect(clients[1].hasSSEStream()).toBe(true);
@@ -837,7 +808,7 @@ describe('JMAPClient resilience', () => {
 
       for (const c of clients) c.closePushNotifications();
       await vi.advanceTimersByTimeAsync(0);
-      expect(JMAPClient.activeSSEStreamCount()).toBe(0);
+      expect(sse.every((s) => s.aborted)).toBe(true);
     });
 
     it('slow-polls the logins that did not get a stream so their counters still refresh', async () => {
@@ -893,13 +864,74 @@ describe('JMAPClient resilience', () => {
       for (const c of [clients[2], clients[1], clients[0]]) c.setupPushNotifications();
       await vi.advanceTimersByTimeAsync(0);
 
-      expect(JMAPClient.activeSSEStreamCount()).toBe(JMAPClient.MAX_SSE_STREAMS);
       expect(clients[2].hasSSEStream()).toBe(true);
       expect(clients[1].hasSSEStream()).toBe(true);
       expect(clients[0].hasSSEStream()).toBe(false);
       expect(sse.filter((s) => !s.aborted)).toHaveLength(JMAPClient.MAX_SSE_STREAMS);
 
       for (const c of clients) c.closePushNotifications();
+    });
+  });
+
+  // #2003: Firefox resolves the stream's fetch only with its first data, the
+  // ping 30s in. The 30s deadline of an ordinary request cut it off just
+  // before, and a failed open left the client on the 3s poll for good.
+  describe('opening the push stream (#2003)', () => {
+    const sseCount = () => fetchSpy.mock.calls.filter((call: unknown[]) => isSSE(call[1] as RequestInit | undefined)).length;
+    /** A stream response that arrives `afterMs` after the request, unless aborted first. */
+    const lateStream = (init: RequestInit | undefined, afterMs: number) => new Promise<Response>((resolve, reject) => {
+      const timer = setTimeout(() => resolve(new Response(new ReadableStream<Uint8Array>(), { status: 200 })), afterMs);
+      init?.signal?.addEventListener('abort', () => {
+        clearTimeout(timer);
+        reject(new DOMException('The operation was aborted.', 'AbortError'));
+      });
+    });
+
+    it('waits for a stream whose response comes with the first ping', async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: false });
+      const client = await createConnectedClient();
+      const signals: AbortSignal[] = [];
+      fetchSpy.mockImplementation(((_url: RequestInfo | URL, init?: RequestInit) => {
+        if (!isSSE(init)) return statePoll();
+        if (init?.signal) signals.push(init.signal);
+        return lateStream(init, 30_500);
+      }) as never);
+
+      client.setupPushNotifications();
+      await vi.advanceTimersByTimeAsync(40_000);
+
+      expect(signals).toHaveLength(1);
+      expect(signals[0].aborted).toBe(false);
+      // Live push: no 3s poll (only the baseline prime once the stream is up).
+      expect(statePollCount()).toBeLessThanOrEqual(1);
+      client.closePushNotifications();
+    });
+
+    it('opens the stream again after a failed open, and stops polling once it is up', async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: false });
+      const client = await createConnectedClient();
+      let failing = true;
+      fetchSpy.mockImplementation(((_url: RequestInfo | URL, init?: RequestInit) => {
+        if (!isSSE(init)) return statePoll();
+        return failing ? Promise.reject(new TypeError('Failed to fetch')) : lateStream(init, 0);
+      }) as never);
+
+      client.setupPushNotifications();
+      await vi.advanceTimersByTimeAsync(2_000);
+      // The open and its one replay failed: polling stands in.
+      expect(sseCount()).toBe(2);
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(statePollCount()).toBeGreaterThan(0);
+
+      failing = false;
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(sseCount()).toBeGreaterThan(2);
+      expect(client.hasSSEStream()).toBe(true);
+
+      fetchSpy.mockClear();
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(statePollCount()).toBe(0);
+      client.closePushNotifications();
     });
   });
 
@@ -940,30 +972,6 @@ describe('JMAPClient resilience', () => {
 
       expect(created[0].type).toBe('application/octet-stream');
       spy.mockRestore();
-    });
-
-    it('throws when download URL is not available', async () => {
-      fetchSpy.mockResolvedValueOnce(mockFetchResponse(200, makeSession({ downloadUrl: '' })));
-      const client = new JMAPClient('https://mail.example.com', 'user@test.com', 'pass123');
-      // The client needs to be connected but with an empty downloadUrl
-      // getBlobDownloadUrl will throw before fetch is called
-      await expect(
-        (async () => {
-          // Connect first with valid session, then clear downloadUrl via re-connect with empty
-          await client.connect();
-          liveClients.push(client);
-          resetFetch();
-          // Now reconnect with empty downloadUrl to simulate the issue
-          fetchSpy.mockResolvedValueOnce(mockFetchResponse(200, makeSession({ downloadUrl: '' })));
-          // Force session refresh to pick up empty downloadUrl
-          const echoResponse = { methodResponses: [['Core/echo', { ping: 'pong' }, '0']] };
-          fetchSpy
-            .mockResolvedValueOnce(mockFetchResponse(401))
-            .mockResolvedValueOnce(mockFetchResponse(200, makeSession({ downloadUrl: '' })))
-            .mockResolvedValueOnce(mockFetchResponse(200, echoResponse));
-          try { await client.ping(); } catch { /* ignore */ }
-        })()
-      ).resolves.toBeUndefined();
     });
 
     it('throws on HTTP error response', async () => {

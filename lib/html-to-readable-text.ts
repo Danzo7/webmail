@@ -8,6 +8,9 @@
  * formatted mail offered is lost.
  */
 
+import { parseHtmlSafely } from './email-text';
+import { trimEndOf } from './trim-end';
+
 const BLOCK = new Set([
   'ADDRESS', 'ARTICLE', 'ASIDE', 'BLOCKQUOTE', 'CENTER', 'DD', 'DETAILS', 'DIV', 'DL', 'DT', 'FIELDSET', 'FIGCAPTION',
   'FIGURE', 'FOOTER', 'FORM', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'HEADER', 'HR', 'LI', 'MAIN', 'NAV', 'OL', 'P', 'PRE',
@@ -36,10 +39,21 @@ function sameTarget(text: string, href: string): boolean {
   return strip(text) === strip(href);
 }
 
+/** The written pieces as text: no blanks at line ends, at most one blank line in a row, none around it. */
+function tidyLines(pieces: string[]): string {
+  return pieces
+    .join('')
+    .split('\n')
+    .map((line) => trimEndOf(line, ' \t'))
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
 export function htmlToReadableText(html: string): string {
   if (!html) return '';
-  const doc = new DOMParser().parseFromString(html, 'text/html');
-  const out: string[] = [];
+  const doc = parseHtmlSafely(html);
+  let out: string[] = [];
   // Pending line breaks, so runs of empty blocks collapse to one blank line.
   let pendingBreaks = 0;
   let atLineStart = true;
@@ -98,10 +112,21 @@ export function htmlToReadableText(html: string): string {
     if (tag === 'TD' || tag === 'TH') {
       if (!atLineStart && pendingBreaks === 0) write(' ');
     }
-    if (tag === 'BLOCKQUOTE') write('> ');
-
     const childPre = pre || tag === 'PRE';
     const childDepth = tag === 'UL' || tag === 'OL' ? listDepth + 1 : listDepth;
+    if (tag === 'BLOCKQUOTE') {
+      // The quote as lines of its own first, so that each gets the mark.
+      const around = { out, pendingBreaks, atLineStart };
+      out = [];
+      pendingBreaks = 0;
+      atLineStart = true;
+      el.childNodes.forEach((child) => walk(child, childPre, childDepth));
+      const quoted = tidyLines(out);
+      ({ out, pendingBreaks, atLineStart } = around);
+      if (quoted) write(quoted.split('\n').map((line) => (line ? `> ${line}` : '>')).join('\n'));
+      breakLine(gap);
+      return;
+    }
     const start = out.length;
     el.childNodes.forEach((child) => walk(child, childPre, childDepth));
 
@@ -114,11 +139,5 @@ export function htmlToReadableText(html: string): string {
   };
 
   walk(doc.body, false, 0);
-  return out
-    .join('')
-    .split('\n')
-    .map((line) => line.replace(/[ \t]+$/g, ''))
-    .join('\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
+  return tidyLines(out);
 }

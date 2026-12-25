@@ -14,11 +14,6 @@ vi.mock('next/navigation', () => ({
   useRouter: () => ({ push: vi.fn(), replace: vi.fn(), prefetch: vi.fn() }),
   usePathname: () => '/login',
 }));
-vi.mock('@/i18n/navigation', () => ({
-  useRouter: () => ({ push: vi.fn(), replace: vi.fn(), prefetch: vi.fn() }),
-  usePathname: () => '/login',
-  Link: ({ children }: { children: React.ReactNode }) => children,
-}));
 
 const configOverrides = vi.hoisted(() => ({ value: {} as Record<string, unknown> }));
 
@@ -328,6 +323,14 @@ describe('the page the app opens in the browser', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'consent_confirm' }));
     await waitFor(() => expect(screen.queryByText('consent_title')).toBeNull());
     expect(await screen.findByText(/totp_invalid/)).toBeInTheDocument();
+  }, 30_000);
+
+  it('a server too old for Bulwark at the yes says so', async () => {
+    handoffPage(undefined, () => new Response(JSON.stringify({ error: 'server_too_old' }), { status: 409 }));
+    await submit('123456');
+    fireEvent.click(await screen.findByRole('button', { name: 'consent_confirm' }));
+    expect(await screen.findByText('error.server_too_old')).toBeInTheDocument();
+    expect(screen.queryByText('error.server_error')).toBeNull();
   }, 30_000);
 
   it('is the ordinary page when the instance\'s admin turned it off', async () => {

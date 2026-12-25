@@ -43,19 +43,21 @@ import { clearAllPluginStorage, clearPluginStorageForAccount } from '@/lib/plugi
 import { fileStorage } from '@/lib/plugin-storage';
 import { clearHandoffs } from '@/lib/launch-handoff';
 import { apiFetch } from '@/lib/browser-navigation';
-import { SW_SCOPE } from '@/lib/app-update';
+import { markSignedOut } from '@/lib/auto-sso-guards';
+import { appServiceWorker } from '@/lib/app-update';
 import { devicesForAccount, devicesForNoOne } from '@/lib/device-policy';
 import { getDesktopBridge } from '@/lib/desktop/bridge';
 import { IS_DESKTOP_BUILD } from '@/lib/desktop/flag';
 import { shellControls } from '@/lib/app-lock/shell';
 import { forgetAppLockAtSignOut } from '@/lib/app-lock/sign-out';
 import { isAppLockedNow, readAppLockFile } from '@/lib/app-lock/state';
-import { clearSealed, VAULT_DB } from '@/lib/app-lock/vault';
+import { ownerOfRow } from '@/lib/app-lock/own-work';
+import { clearSealed, VAULT_DB, XWING_DB } from '@/lib/app-lock/vault';
 import { clearRescuedDrafts } from '@/lib/popout/rescued-drafts';
 import { isPopoutWindow } from '@/lib/popout/window-role';
 import { PUSH_STATE_CACHE } from '@/lib/push-preferences';
 import { loginFingerprint } from '@/lib/pwa-notify/login-fingerprint';
-import { ACCOUNT_STORAGE_KEYS, closeShownNotifications, onBeforeSignOut, SIGNED_OUT_STORAGE_PREFIXES } from '@/lib/sign-out-cleanup';
+import { ACCOUNT_STORAGE_KEYS, clearSessionHandoffs, closeShownNotifications, onBeforeSignOut, SIGNED_OUT_STORAGE_PREFIXES } from '@/lib/sign-out-cleanup';
 import {
   checkInWithInstance,
   registerWithInstance,
@@ -90,12 +92,15 @@ import { useAuthStore } from '@/stores/auth-store';
 import { usePolicyStore } from '@/stores/policy-store';
 import { onCredentialsRejected, type ForcedSignOutKind } from './credentials-rejected';
 import { forgetEvictedSecrets } from './evicted-secrets';
+import { deleteDatabase as deleteAnyway } from '@/lib/idb';
 // Offline mode itself only when a wipe runs: the check that runs on every start
 // (startDeviceWipe) doesn't need it, and it's a big module.
 const offlineMode = () => import('./offline-mode');
-import { clearEvicted, forgetMailSnapshot, isEvicted, readEvicted, readEvictedOwners, serverKey, useOfflineStore } from './state';
+import { clearEvicted, isEvicted, readEvicted, readEvictedOwners, serverKey, useOfflineStore } from './state';
 import { runWipeCleaners } from './wipe-registry';
+import { KEYS_BY_LOGIN, forgetLoginLeftovers } from '@/lib/login-leftovers';
 import { forgetLocalImportOf } from '@/lib/desktop/local-import';
+import { removeKeys } from '@/lib/browser-storage';
 
 /** How long a start holds the local copy back for the instance's answer. Offline, it doesn't wait at all. */
 export const BOOT_CHECK_IN_BUDGET_MS = 1_000;
@@ -115,7 +120,10 @@ const DATABASE_BUDGET_MS = 2_000;
 const WIPE_CHANNEL = 'bulwark-device-wipe';
 const WIPE_LOCK = 'bulwark-device-wipe';
 
-/** The webmail's own databases. Any other on this origin was made by a privileged plugin. */
+/**
+ * The webmail's own databases a wipe handles one by one. Any other on this origin is deleted whole
+ * by deletePluginDatabases: those privileged plugins made.
+ */
 const APP_DATABASES = new Set([
   'bulwark-store',
   'bulwark-plugins',
@@ -124,6 +132,8 @@ const APP_DATABASES = new Set([
   'bulwark-offline',
   // The other accounts' way in: it goes when no account is left, see `forgetLockIfNobodyLeft`.
   VAULT_DB,
+  // Its sealed rows: the ones known to be another account's stay (clearSealed).
+  XWING_DB,
 ]);
 /** Deleted by name too, for browsers without `indexedDB.databases()`. */
 const KNOWN_PLUGIN_DATABASES = ['smime-plugin-store', 'bulwark-openpgp', 'smime-capability-probe', 'openpgp-capability-probe'];
@@ -139,7 +149,7 @@ const KNOWN_PLUGIN_DATABASES = ['smime-plugin-store', 'bulwark-openpgp', 'smime-
 const KEPT_BY_SIGN_OUT = ['webmail_usernames', 'template-storage'];
 
 /** What every account shared and can't be told apart by account. */
-export const SHARED_LOCAL_KEYS = [...ACCOUNT_STORAGE_KEYS, ...KEPT_BY_SIGN_OUT];
+export const SHARED_LOCAL_KEYS = [...ACCOUNT_STORAGE_KEYS.filter((key) => !KEYS_BY_LOGIN.includes(key)), ...KEPT_BY_SIGN_OUT];
 export const SHARED_LOCAL_PREFIXES = SIGNED_OUT_STORAGE_PREFIXES;
 
 const running = new Map<string, Promise<void>>();
@@ -176,7 +186,7 @@ function deleteDatabase(name: string): Promise<boolean> {
 }
 
 /**
- * Plugin-owned databases. S/MIME and OpenPGP keys aren't kept per account, so a
+ * Every database not in APP_DATABASES: plugin-owned ones. S/MIME and OpenPGP keys aren't kept per account, so a
  * wipe of one account takes everyone's: keeping them would leave a wiped user's
  * private key behind. They're encrypted and come back from the user's own backup.
  * One a running frame holds open stays on the list, and the wipe isn't reported
@@ -206,11 +216,7 @@ async function deletePluginDatabases(): Promise<void> {
  * older shell has none of them and a browser no bridge.
  */
 async function clearShellFiles(): Promise<void> {
-  const bridge = getDesktopBridge() as unknown as {
-    os?: { clearSurfaces?: () => void };
-    clipboard?: { clearFiles?: () => void | Promise<void> };
-    httpCache?: { clear?: () => Promise<void> };
-  } | null;
+  const bridge = getDesktopBridge();
   bridge?.os?.clearSurfaces?.();
   let timer: ReturnType<typeof setTimeout> | undefined;
   await Promise.race([
@@ -243,36 +249,34 @@ async function forgetPluginSettings(): Promise<void> {
   usePluginStore.setState((state) => ({ plugins: state.plugins.map((plugin) => ({ ...plugin, settings: {} })) }));
 }
 
-function removeLocalKeys(keys: string[], prefixes: string[]): void {
-  try {
-    const doomed = [...keys];
-    for (let index = 0; index < localStorage.length; index += 1) {
-      const key = localStorage.key(index);
-      if (key && prefixes.some((prefix) => key.startsWith(prefix))) doomed.push(key);
-    }
-    for (const key of doomed) localStorage.removeItem(key);
-  } catch {
-    /* storage unavailable */
-  }
+/**
+ * With nobody staying: every plugin stopped, its code, its place in the
+ * installed list and every key of the plugin system gone. A sign-out keeps
+ * the list (the plugins are this browser's, not an account's); a wipe leaves
+ * nothing of them.
+ */
+async function forgetPluginSystem(): Promise<void> {
+  const { forgetPluginsOnDevice } = await import('@/stores/plugin-store');
+  await forgetPluginsOnDevice();
 }
 
-async function pushRegistration(): Promise<ServiceWorkerRegistration | null> {
-  if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return null;
-  return (await navigator.serviceWorker.getRegistration(SW_SCOPE).catch(() => null)) ?? null;
+/** An entry that only waits for a sign-in keeps nothing on this device for anyone. */
+function isSignedIn(entry: { awaitingSignIn?: boolean }): boolean {
+  return !entry.awaitingSignIn;
 }
 
 /** The subscription is the browser's, shared by every account on this origin. */
 async function endWebPushIfNobodyLeft(): Promise<void> {
-  if (useAccountStore.getState().accounts.length > 0) return;
-  const registration = await pushRegistration();
-  const subscription = await registration?.pushManager?.getSubscription();
+  if (useAccountStore.getState().accounts.some(isSignedIn)) return;
+  const registration = await appServiceWorker();
+  const subscription = await registration?.pushManager?.getSubscription().catch(() => null);
   await subscription?.unsubscribe();
-  removeLocalKeys([], ['bulwark.push.']);
+  removeKeys((key) => key.startsWith('bulwark.push.'));
 }
 
 /** With nobody left after this there's nothing to lock for, and a next person shouldn't meet it. */
 async function forgetLockIfNobodyStays(leaving: string | null): Promise<void> {
-  if (leaving !== null && useAccountStore.getState().accounts.some((entry) => entry.id !== leaving)) return;
+  if (leaving !== null && useAccountStore.getState().accounts.some((entry) => entry.id !== leaving && isSignedIn(entry))) return;
   await forgetAppLockAtSignOut();
 }
 
@@ -282,8 +286,23 @@ async function scrubAccount(account: string): Promise<boolean> {
   await forgetLocalImportOf(account).catch(() => {});
   await forgetPluginAccounts(account).catch(() => {});
   clearPluginStorageForAccount(account);
-  forgetMailSnapshot(account);
+  forgetLoginLeftovers(account);
+  await forgetTemplates(account).catch(() => {});
+  // The same, sealed by a lock.
+  await clearSealed((row) => ownerOfRow(row) !== account).catch(() => {});
   return complete;
+}
+
+/**
+ * The templates kept per account, unsent ones too, and with nobody staying the
+ * browser's own list. The stores hold them in memory and would write them back.
+ */
+async function forgetTemplates(account: string | null): Promise<void> {
+  const { useAccountTemplatesStore } = await import('@/stores/account-templates-store');
+  useAccountTemplatesStore.getState().forgetTemplates(account);
+  if (account !== null) return;
+  const { useTemplateStore } = await import('@/stores/template-store');
+  useTemplateStore.setState({ templates: [], recentTemplateIds: [], deletedTemplateIds: {} });
 }
 
 interface LeavingLogin {
@@ -318,7 +337,7 @@ function leavingLoginOf(account: string): LeavingLogin | undefined {
  */
 async function scrubPushState(account: string | null, leaving: LeavingLogin | undefined): Promise<void> {
   if (typeof caches === 'undefined') return;
-  const staying = account === null ? [] : useAccountStore.getState().accounts.filter((entry) => entry.id !== account);
+  const staying = account === null ? [] : useAccountStore.getState().accounts.filter((entry) => entry.id !== account && isSignedIn(entry));
   if (staying.length === 0) {
     await caches.delete(PUSH_STATE_CACHE);
     return;
@@ -390,28 +409,30 @@ function tellWorkerAppLock(): void {
  * Everything accounts share, or that can't be told apart by account. `account`: the one a
  * wipe of one account takes, null for everyone.
  */
-async function scrubShared(account: string | null, leaving?: LeavingLogin): Promise<void> {
+async function scrubShared(account: string | null, leaving?: LeavingLogin, nobodyStays = account === null): Promise<void> {
   await clearShellFiles().catch(() => {});
   // Before clearAllCheckpoints takes the job records: they're how the shell's paths get named.
   await forgetLocalImportOf('all').catch(() => {});
   await deletePluginDatabases();
   await forgetPluginSettings().catch(() => {});
+  // Before the keys below go: stopping the plugins makes other stores write theirs once more.
+  if (nobodyStays) await forgetPluginSystem().catch(() => {});
   await fileStorage.clearFiles().catch(() => {});
   await clearAllCheckpoints().catch(() => {});
   await sweepPrivateExports({ force: true }).catch(() => {});
-  try {
-    indexedDB.deleteDatabase('bulwark-company-calendars');
-  } catch {
-    /* storage unavailable */
-  }
+  void deleteAnyway('bulwark-company-calendars');
   clearHandoffs();
+  clearSessionHandoffs();
   clearRescuedDrafts();
-  await clearSealed().catch(() => {});
+  // Sealed like what scrubAccount leaves the others: their templates, starred folders and plugin values.
+  await clearSealed((row) => !nobodyStays && ownerOfRow(row) !== null && ownerOfRow(row) !== account).catch(() => {});
   const { useNotificationCenterStore } = await import('@/stores/notification-center-store');
   useNotificationCenterStore.getState().clear();
   await closeShownNotifications().catch(() => {});
   await scrubPushState(account, leaving).catch(() => {});
-  removeLocalKeys(SHARED_LOCAL_KEYS, SHARED_LOCAL_PREFIXES);
+  if (nobodyStays) await forgetTemplates(null).catch(() => {});
+  const keys = nobodyStays ? [...SHARED_LOCAL_KEYS, ...KEYS_BY_LOGIN, 'account-templates'] : SHARED_LOCAL_KEYS;
+  removeKeys((key) => keys.includes(key) || SHARED_LOCAL_PREFIXES.some((prefix) => key.startsWith(prefix)));
 }
 
 /**
@@ -464,11 +485,7 @@ async function finishInMain(): Promise<void> {
 
 function signalSignedOut(): void {
   // The login page would otherwise sign straight back in through a provider session.
-  try {
-    sessionStorage.setItem('signed_out', 'true');
-  } catch {
-    /* noop */
-  }
+  markSignedOut();
 }
 
 /** One object for sending and hearing: a channel doesn't hear itself, so this window doesn't reload. */
@@ -562,13 +579,12 @@ async function eraseAccount(account: string, reason: WipeReason, options: WipeAc
   dropRefusedLogin(account);
   // A copy a program still holds: tried again at the next start, like the store.
   if (!(await scrubAccount(account).catch(() => true))) deleted = false;
-  if (!ownOnly) await scrubShared(account, leaving).catch(() => {});
+  // A refused login takes what's the account's own, also when it was the last one.
+  const nobodyLeft = !ownOnly && !useAccountStore.getState().accounts.some((entry) => entry.id !== account && isSignedIn(entry));
+  if (!ownOnly) await scrubShared(account, leaving, nobodyLeft).catch(() => {});
 
   await deleteDeviceRecord(account).catch(() => {});
   await putRowsBack(records, account);
-
-  // A refused login takes what's the account's own, also when it was the last one.
-  const nobodyLeft = !ownOnly && !useAccountStore.getState().accounts.some((entry) => entry.id !== account);
   if (!(await wipeInMain(reason, nobodyLeft ? null : account))) deleted = false;
   await flushConfirmations(deleted ? account : undefined);
   const wasLocked = isAppLockedNow();
@@ -799,8 +815,8 @@ export async function finishInterruptedWipes(): Promise<void> {
 // ---- A refused login ----
 
 function policyKnown(): boolean {
-  const { loaded, partial } = usePolicyStore.getState();
-  return loaded && !partial;
+  const { loaded, partial, missing } = usePolicyStore.getState();
+  return loaded && !partial && !missing;
 }
 
 /** A number, for the sign-in page. Unknown stays unknown, and is asked again at the next look. */

@@ -1,7 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getStalwartCredentials } from '@/lib/stalwart/credentials';
+import { getLiveStalwartCredentials } from '@/lib/stalwart/credentials';
 import { getWopiActions } from '@/lib/wopi/discovery';
 import { getBlankTemplate, getNewFileFormats } from '@/lib/wopi/new-file';
+import { notAuthenticated } from '@/lib/api/responses';
+import { noStore } from '@/lib/api/no-store';
 
 /**
  * GET /api/wopi/template?ext=docx
@@ -10,11 +12,9 @@ import { getBlankTemplate, getNewFileFormats } from '@/lib/wopi/new-file';
  * create (#1393). Only formats /api/wopi/status lists under newExtensions.
  * Session-authenticated.
  */
-export async function GET(request: NextRequest) {
-  const creds = await getStalwartCredentials(request);
-  if (!creds) {
-    return NextResponse.json({ error: 'Not authenticated' }, { status: 401 });
-  }
+export const GET = noStore(async function GET(request: NextRequest) {
+  const creds = await getLiveStalwartCredentials(request);
+  if (!creds) return notAuthenticated();
 
   const ext = (request.nextUrl.searchParams.get('ext') ?? '').toLowerCase();
   const actions = await getWopiActions();
@@ -32,4 +32,4 @@ export async function GET(request: NextRequest) {
       'Cache-Control': 'private, no-cache',
     },
   });
-}
+});

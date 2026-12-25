@@ -1,8 +1,10 @@
 import type { ComposerDraftData } from '@/components/email/email-composer';
 import { findDraftIdentityIdForLogin, type DraftSource } from '@/lib/draft-source';
+import { findDraftIdentityId } from '@/lib/reply-identity';
 import { getDraftComposerBody } from '@/lib/email-body-selection';
 import type { Email, Identity, Mailbox } from '@/lib/jmap/types';
 import { messagePriorityFromHeaders } from '@/lib/message-priority';
+import { draftSignatureAtEnd } from '@/lib/compose/draft-signature';
 import { reopenedLabelChoice } from '@/lib/outgoing/classification';
 import { formatRecipient, parseRecipientList } from '@/lib/email-composer-utils';
 import { buildReplyRecipients, type ReplySource } from '@/lib/reply-recipients';
@@ -72,6 +74,7 @@ export function composerDataFromDraft(
     body,
     // Re-open in the format the draft was written in (#1022).
     plainTextMode,
+    signatureAtEnd: draftSignatureAtEnd(draft.headers),
     showCc: (draft.cc?.length || 0) > 0,
     showBcc: (draft.bcc?.length || 0) > 0,
     // Restore the identity the draft was composed with: the saved From (name and
@@ -83,6 +86,7 @@ export function composerDataFromDraft(
     draftId: draft.id,
     draftAccountId: accountId,
     draftLocalAccountId: localAccountId,
+    composerLogin: localAccountId,
     // A reply draft re-opens in compose mode; its threading headers must
     // come along or the reply leaves its thread.
     inReplyTo: draft.inReplyTo ?? undefined,
@@ -105,5 +109,45 @@ export function composerDataFromDraft(
         cid: a.cid,
         disposition: a.disposition,
       })),
+  };
+}
+
+/**
+ * "Edit as new" on any message (#1781, #2327): a new message filled in from
+ * the original. When the original sender is one of the user's identities (a
+ * sent message, including one filed outside Sent), its From, recipients,
+ * subject, body and attachments come along as it went out. For a message from
+ * someone else, the recipients are left empty so they are not addressed to
+ * the original thread by accident; subject, body, inline images and
+ * attachments still come along without a Fwd: prefix or quoted header block.
+ * It is neither the original message, which stays as it is (no draft id), nor
+ * a reply to it (no In-Reply-To or References). The attachments still point at
+ * the original's parts; the composer copies them when it saves through another
+ * login or account (rehomeForeignBlobs), and to the draft's own parts after
+ * the first save.
+ */
+export function composerDataForEditAsNew(
+  sent: Email,
+  source: DraftSource & { identities: Identity[]; noSubject: string },
+): ComposerDraftData {
+  const data = composerDataFromDraft(sent, source);
+  const ownSender = findDraftIdentityId(source.identities, sent.from?.[0]) !== null;
+  return {
+    ...data,
+    // Nor does a label header someone else wrote preset this message's label.
+    ...(ownSender ? {} : { to: '', cc: '', bcc: '', showCc: false, showBcc: false, classification: undefined }),
+    draftId: null,
+    draftAccountId: undefined,
+    draftLocalAccountId: undefined,
+    inReplyTo: undefined,
+    references: undefined,
+    kind: undefined,
+    // Tags are the original's, not part of what was sent.
+    tags: undefined,
+    attachments: data.attachments?.map((attachment) => ({
+      ...attachment,
+      ...(source.localAccountId ? { sourceAccountId: source.localAccountId } : {}),
+      ...(source.accountId ? { sourceJmapAccountId: source.accountId } : {}),
+    })),
   };
 }

@@ -91,8 +91,20 @@ describe('isExternalAddress', () => {
     expect(isExternalAddress('x@eu.partner.com', internal)).toBe(false);
     expect(isExternalAddress('dave@org-two.test', internal)).toBe(true);
   });
+  it('is external when the domain can\'t be read', () => {
+    for (const address of ['x@xn--99999999.org-two.test', 'Ben <ben@xn--99999999.example.org>', 'x@[192.0.2.1]']) {
+      expect(isExternalAddress(address, internal), address).toBe(true);
+    }
+    expect(externalRecipients({ to: ['x@xn--99999999.Org-Two.test', 'bob@example.org'], cc: [], bcc: [] }, internal))
+      .toEqual([{ address: 'x@xn--99999999.Org-Two.test', domain: 'xn--99999999.org-two.test', field: 'to' }]);
+  });
+  it('leaves out what is no address yet', () => {
+    expect(isExternalAddress('bob', internal)).toBe(false);
+    expect(isExternalAddress('bob@', internal)).toBe(false);
+  });
   it('calls nobody external when no internal domain is known', () => {
     expect(isExternalAddress('dave@org-two.test', [])).toBe(false);
+    expect(isExternalAddress('x@xn--99999999.org-two.test', [])).toBe(false);
   });
 });
 
@@ -243,5 +255,21 @@ describe('the active account', () => {
       ] as unknown as ContactCard[],
     });
     expect([...contactAddresses()].sort()).toEqual(['carol@partner.example', 'dave@org-two.test']);
+  });
+
+  it('leaves out cards that are only in the Collected Addresses book', () => {
+    useContactStore.setState({
+      addressBooks: [
+        { id: 'book-main', name: 'Contacts' },
+        { id: 'book-collected', name: 'Collected Addresses' },
+      ] as never,
+      trustedSendersBookId: null,
+      contacts: [
+        // Written to once and collected: the warning still asks about it.
+        { id: 'c1', addressBookIds: { 'book-collected': true }, emails: { e: { address: 'typo@partner.example' } } },
+        { id: 'c2', addressBookIds: { 'book-main': true }, emails: { e: { address: 'carol@partner.example' } } },
+      ] as unknown as ContactCard[],
+    });
+    expect([...contactAddresses()]).toEqual(['carol@partner.example']);
   });
 });

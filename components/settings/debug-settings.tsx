@@ -4,7 +4,8 @@ import { useEffect, useState } from 'react';
 import { useTranslations } from 'next-intl';
 import { getDesktopBridge } from '@/lib/desktop/bridge';
 import { DesktopDevToolsSettings } from './desktop-devtools-settings';
-import { useSettingsStore, ALL_DEBUG_CATEGORIES } from '@/stores/settings-store';
+import { useSettingsStore } from '@/stores/settings-store';
+import { ALL_DEBUG_CATEGORIES } from '@/stores/settings-state';
 import { SettingsSection, SettingItem, ToggleSwitch } from './settings-section';
 import { usePolicyStore } from '@/stores/policy-store';
 
@@ -25,8 +26,8 @@ export function DebugSettings() {
   if (!logging && !devTools) return null;
 
   return (
-    <SettingsSection id="debug" advanced title={t('debug_mode.label')} description={logging ? t('debug_mode.description') : undefined}>
-      {devTools && <DesktopDevToolsSettings bare />}
+    <SettingsSection id="debug" advanced title={t('debug_mode.label')}>
+      {devTools && <DesktopDevToolsSettings />}
       {logging && (
       <SettingItem label={t('debug_mode.toggle')} description={t('debug_mode.description')} locked={isSettingLocked('debugMode')}>
         <ToggleSwitch checked={debugMode} onChange={(checked) => updateSetting('debugMode', checked)} />

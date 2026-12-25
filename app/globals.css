@@ -84,12 +84,19 @@
   --color-info: #3b82f6;
   --color-info-foreground: #ffffff;
 
+  /* Team notes: internal notes between the messages, clearly not mail */
+  --color-note: #fefce8;
+  --color-note-foreground: #0a0a0a;
+  --color-note-border: #fde68a;
+
   /* Selection states */
   --color-selection: var(--brand-accent, #dbeafe);
   --color-selection-foreground: var(--brand-accent-foreground, #1e40af);
 
   /* Unread indicator */
   --color-unread: var(--brand-primary, #3b82f6);
+
+  --color-pane-hover: color-mix(in srgb, var(--color-foreground) 8%, transparent);
 
   /* Chart colors */
   --color-chart-1: #3b82f6;
@@ -161,6 +168,10 @@
   --color-warning-foreground: #ffffff;
   --color-info: #60a5fa;
   --color-info-foreground: #ffffff;
+
+  --color-note: #2b250f;
+  --color-note-foreground: #fafafa;
+  --color-note-border: #574818;
 
   /* Selection states */
   --color-selection: rgba(59, 130, 246, 0.25);
@@ -326,244 +337,21 @@ optgroup {
   }
 }
 
-/* Enhanced Email Content Styling */
-
-.email-content-wrapper {
-  min-width: 100%;
-}
-
-/* Forces light-theme CSS variables inside the email content area, so when
-   "Always Show Emails in Light Mode" is enabled in dark theme the surrounding
-   sender info / attachments / plain-text body don't end up with light text
-   on a white background. */
-.email-content-light {
-  --color-background: #ffffff;
-  --color-foreground: #0f172a;
-  --color-muted: #f1f5f9;
-  --color-muted-foreground: #64748b;
-  --color-border: #e2e8f0;
-  --color-card: #ffffff;
-  --color-card-foreground: #0f172a;
-  --color-popover: #ffffff;
-  --color-popover-foreground: #0f172a;
-  --color-secondary: #f8fafc;
-  --color-secondary-foreground: #0f172a;
-  --color-accent: var(--brand-accent, #dbeafe);
-  --color-accent-foreground: var(--brand-accent-foreground, #1e40af);
-  --color-input: #e2e8f0;
-}
-
-.email-content-light .email-content-text a {
-  color: #2563eb;
-}
-
-.email-content-text {
-  padding: 1rem 1.25rem;
-}
-
-@media (max-width: 640px) {
-  .email-content-text {
-    padding-left: 0.75rem;
-    padding-right: 0.75rem;
+/* The page lists of admin and settings scroll on their own next to the page.
+   Their thumb shows only while the pointer or focus is in the list, so a long
+   page doesn't get a second scrollbar beside its own (#2192). Only where a
+   pointer can hover, so touch screens keep theirs. This uses scrollbar-color,
+   not ::-webkit-scrollbar-thumb: Chromium doesn't repaint the latter when
+   only the list's :hover changes. */
+@media (hover: hover) {
+  :root:not([data-native-scrollbars="on"]) [data-page-list] {
+    scrollbar-width: thin;
+    scrollbar-color: transparent transparent;
   }
-}
 
-.email-content-text a {
-  color: #2563eb;
-  text-decoration: underline;
-}
-
-.dark .email-content-text a {
-  color: #60a5fa;
-}
-
-.email-content {
-  font-family:
-    -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue",
-    Arial, sans-serif;
-  font-size: 0.9375rem;
-  line-height: 1.6;
-  color: var(--color-foreground);
-  max-width: none;
-  overflow-wrap: break-word;
-  word-wrap: break-word;
-  padding: 1rem 1.25rem;
-}
-
-/* Remove padding for rich HTML emails with table-based layouts */
-.email-content:has(> table) {
-  padding: 0;
-}
-
-.email-content p {
-  margin: 0.75rem 0;
-}
-
-.email-content a {
-  color: var(--color-primary);
-  text-decoration: none;
-  transition: color 0.2s;
-}
-
-.email-content a:hover {
-  text-decoration: underline;
-  color: var(--color-accent-foreground);
-}
-
-.email-content img {
-  max-width: 100%;
-  height: auto;
-  border-radius: 0.375rem;
-  margin: 1rem 0;
-  display: block;
-}
-
-.email-content blockquote {
-  border-left: 3px solid var(--color-border);
-  padding-left: 1rem;
-  margin: 1rem 0;
-  color: var(--color-muted-foreground);
-  font-style: italic;
-}
-
-.email-content pre {
-  background-color: var(--color-muted);
-  border: 1px solid var(--color-border);
-  border-radius: 0.375rem;
-  padding: 1rem;
-  font-family: "SF Mono", Monaco, Menlo, Consolas, monospace;
-  font-size: 0.875rem;
-  overflow-x: auto;
-  margin: 1rem 0;
-}
-
-.email-content code {
-  background-color: var(--color-muted);
-  padding: 0.125rem 0.375rem;
-  border-radius: 0.25rem;
-  font-family: "SF Mono", Monaco, Menlo, Consolas, monospace;
-  font-size: 0.875rem;
-  color: var(--color-destructive);
-}
-
-.email-content h1,
-.email-content h2,
-.email-content h3,
-.email-content h4 {
-  margin-top: 1.5rem;
-  margin-bottom: 0.75rem;
-  font-weight: 600;
-  line-height: 1.25;
-  color: var(--color-foreground);
-}
-
-.email-content h1 {
-  font-size: 1.5rem;
-}
-.email-content h2 {
-  font-size: 1.25rem;
-}
-.email-content h3 {
-  font-size: 1.125rem;
-}
-.email-content h4 {
-  font-size: 1rem;
-}
-
-.email-content ul,
-.email-content ol {
-  margin: 1rem 0;
-  padding-left: 1.75rem;
-}
-
-.email-content li {
-  margin: 0.375rem 0;
-  line-height: 1.6;
-}
-
-.email-content ul li {
-  list-style-type: disc;
-}
-
-.email-content ol li {
-  list-style-type: decimal;
-}
-
-/* Reply quoted HTML - preserves original inline styles/colors */
-.email-reply-quote {
-  overflow-wrap: break-word;
-  word-wrap: break-word;
-  max-width: none;
-}
-
-.email-reply-quote p {
-  margin: 0.5rem 0;
-}
-
-.email-reply-quote img {
-  max-width: 100%;
-  height: auto;
-}
-
-.email-reply-quote a {
-  text-decoration: underline;
-}
-
-/* Only style tables that are actual data tables, not layout tables */
-.email-content table.data-table,
-.email-content table[border="1"] {
-  border-collapse: collapse;
-  width: 100%;
-  margin: 1rem 0;
-  font-size: 0.875rem;
-}
-
-.email-content table.data-table th,
-.email-content table.data-table td,
-.email-content table[border="1"] th,
-.email-content table[border="1"] td {
-  padding: 0.625rem;
-  border: 1px solid var(--color-border);
-  text-align: left;
-}
-
-.email-content table.data-table th,
-.email-content table[border="1"] th {
-  background-color: var(--color-muted);
-  font-weight: 600;
-  color: var(--color-foreground);
-}
-
-/* Reset styles for layout tables (commonly used in HTML emails) */
-.email-content table {
-  border-collapse: collapse;
-  border-spacing: 0;
-}
-
-/* Let HTML email's own styles take precedence */
-.email-content table:not(.data-table):not([border="1"]) {
-  border: initial;
-}
-
-.email-content table:not(.data-table):not([border="1"]) td,
-.email-content table:not(.data-table):not([border="1"]) th {
-  border: initial;
-  padding: initial;
-}
-
-.email-content hr {
-  border: none;
-  border-top: 1px solid var(--color-border);
-  margin: 1.5rem 0;
-}
-
-/* Email thread quoted text */
-.email-content .quoted-text {
-  border-left: 3px solid var(--color-border);
-  padding-left: 1rem;
-  margin: 1rem 0;
-  color: var(--color-muted-foreground);
-  opacity: 0.8;
+  :root:not([data-native-scrollbars="on"]) [data-page-list]:is(:hover, :focus-within) {
+    scrollbar-color: var(--color-border) transparent;
+  }
 }
 
 /* Toast animations. They slide in from the end edge: --toast-slide is -1 in RTL. */
@@ -598,12 +386,33 @@ optgroup {
   }
 }
 
+/* The page-loading bar (components/layout/navigation-progress.tsx): a segment
+   that runs along the top edge, toward the end edge in RTL too. With reduced
+   motion the animation ends at once and the segment rests at its own size,
+   the whole width. */
+@keyframes navigation-progress {
+  from {
+    inset-inline-start: -30%;
+    inline-size: 30%;
+  }
+  to {
+    inset-inline-start: 100%;
+    inline-size: 30%;
+  }
+}
+
+.navigation-progress-segment {
+  inset-inline-start: 0;
+  inline-size: 100%;
+  animation: navigation-progress 1.2s ease-in-out infinite;
+}
+
 .toast-enter {
-  animation: toast-enter 0.32s cubic-bezier(0.21, 1.02, 0.73, 1) forwards;
+  animation: toast-enter var(--toast-move) var(--toast-ease) forwards;
 }
 
 .toast-exit {
-  animation: toast-exit 0.28s cubic-bezier(0.06, 0.71, 0.55, 1) forwards;
+  animation: toast-exit var(--toast-leave) var(--toast-ease) forwards;
 }
 
 /* The reader toolbar with no room for its labels: icons only, the names stay in the tooltips.
@@ -736,6 +545,19 @@ html[data-window-controls] [data-pane-strip] {
 }
 
 /*
+ * With the bar above the tabs on (components/layout/mv-top-bar.tsx), that is the top row, and
+ * the strip and the side panel below it are as without the controls.
+ */
+html[data-window-controls] [data-top-bar] {
+  height: max(var(--titlebar-row-height), 2.75rem);
+}
+
+html[data-window-controls] [data-top-bar] ~ * [data-pane-strip] {
+  height: 2.25rem;
+  align-items: stretch;
+}
+
+/*
  * As far as the traffic lights reach into the row, which lib/window-controls-overlay.ts
  * sets on each: a row right of the rail needs only the part past the rail.
  */
@@ -754,7 +576,8 @@ html[data-menu-bar] {
   --titlebar-inset: var(--menu-bar-height);
 }
 
-html[data-menu-bar][data-window-controls] [data-window-end-column] {
+html[data-menu-bar][data-window-controls] [data-window-end-column],
+html[data-window-controls] [data-top-bar] ~ * [data-window-end-column] {
   padding-top: 0;
 }
 
@@ -863,46 +686,51 @@ html:has([data-window-menu-bar]) [data-window-drag-band] {
   display: none;
 }
 
-/* macOS: the traffic lights sit at the top of the rail, with room there only. */
+/*
+ * macOS: reserve a dedicated top strip above the app's columns for the traffic
+ * lights so they never overlap the narrow rail or folder column. Collapses to
+ * 0 in fullscreen when Chromium hides the overlay and removes the attribute.
+ */
+html[data-window-controls-left] {
+  --app-top-inset: calc(env(safe-area-inset-top, 0px) + var(--titlebar-row-height));
+  --titlebar-inset: var(--titlebar-row-height);
+}
+
+html[data-window-controls-left][data-window-controls]:not([data-menu-bar]) {
+  --drawer-band: 0px;
+}
+
+html[data-window-controls-left][data-window-controls]:not([data-menu-bar]):not([dir="rtl"])[data-left-drawer="inset"],
+html[data-window-controls-left][data-window-controls]:not([data-menu-bar])[dir="rtl"][data-right-drawer="inset"] {
+  --drawer-inset: 0px;
+}
+
 html[data-window-controls-left] [data-window-rail] {
+  padding-top: 0;
+}
+
+/* In a right-to-left page the rail is under the controls at the right (Windows, Linux), beside the bar above the tabs too. */
+html[data-window-controls][dir="rtl"]:not([data-window-controls-left]):not([data-menu-bar]) [data-window-rail] {
   padding-top: var(--titlebar-row-height);
 }
 
-/* Safe area insets for notched devices (iPhone X+, etc.) */
-.safe-area-inset-top {
-  padding-top: env(safe-area-inset-top);
+/* Pro's tab strip under that strip, or the bar above it: its empty part drags the window as well. */
+html[data-window-controls-left] :is([data-pane-strip], [data-top-bar]) {
+  app-region: drag;
+  -webkit-app-region: drag;
 }
 
-.safe-area-inset-bottom {
-  padding-bottom: env(safe-area-inset-bottom);
+html[data-window-controls-left][data-window-controls]:not([data-interface-layout="mountain-view"]) [data-window-end-column] {
+  padding-top: 0;
 }
 
-.safe-area-inset-left {
-  padding-left: env(safe-area-inset-left);
+html[data-window-controls-left][data-window-controls]:not([data-interface-layout="mountain-view"]) [data-window-only] {
+  display: none !important;
 }
 
-.safe-area-inset-right {
-  padding-right: env(safe-area-inset-right);
-}
-
-/* Minimum touch targets (44x44px recommended by Apple HIG) */
-.touch-target {
-  min-height: 44px;
-  min-width: 44px;
-}
-
-/* Prevent text selection on mobile for UI elements */
-.no-select {
-  -webkit-user-select: none;
-  user-select: none;
-  -webkit-touch-callout: none;
-}
-
-/* Smooth transitions for view switching */
-.view-transition {
-  transition:
-    transform 0.3s ease-in-out,
-    opacity 0.3s ease-in-out;
+html[data-window-controls-left][data-window-controls]:not([dir="rtl"]) [data-window-beside-controls] {
+  top: calc(var(--app-top-inset) + 1.25rem);
+  right: 1.25rem;
 }
 
 /* Hide scrollbar on mobile while keeping functionality */
@@ -924,19 +752,6 @@ html[data-window-controls-left] [data-window-rail] {
 .scroll-hidden {
   -ms-overflow-style: none;
   scrollbar-width: none;
-}
-
-/* Mobile backdrop blur support */
-@supports (backdrop-filter: blur(8px)) {
-  .mobile-backdrop {
-    backdrop-filter: blur(8px);
-    -webkit-backdrop-filter: blur(8px);
-  }
-}
-
-/* Prevent overscroll bounce on iOS */
-.no-overscroll {
-  overscroll-behavior: none;
 }
 
 /* iOS Safari zooms the viewport whenever a focused field computes below 16px,
@@ -984,79 +799,6 @@ html[data-window-controls-left] [data-window-rail] {
   animation: shake 0.4s ease-in-out;
 }
 
-/* Fade in animation (for popovers) */
-@keyframes fade-in {
-  from {
-    opacity: 0;
-  }
-  to {
-    opacity: 1;
-  }
-}
-
-.animate-fade-in {
-  animation: fade-in 0.2s ease-out;
-}
-
-/* Slide in from right animation (for mobile views) */
-@keyframes slide-in-from-right {
-  from {
-    transform: translateX(100%);
-  }
-  to {
-    transform: translateX(0);
-  }
-}
-
-.animate-slide-in-from-right {
-  animation: slide-in-from-right 0.3s ease-out;
-}
-
-/* Slide in from left animation (for sidebar) */
-@keyframes slide-in-from-left {
-  from {
-    transform: translateX(-100%);
-  }
-  to {
-    transform: translateX(0);
-  }
-}
-
-.animate-slide-in-from-left {
-  animation: slide-in-from-left 0.3s ease-out;
-}
-
-/* Calendar swipe animations (subtler slide for view transitions) */
-@keyframes cal-slide-in-right {
-  from {
-    opacity: 0;
-    transform: translateX(30%);
-  }
-  to {
-    opacity: 1;
-    transform: translateX(0);
-  }
-}
-
-@keyframes cal-slide-in-left {
-  from {
-    opacity: 0;
-    transform: translateX(-30%);
-  }
-  to {
-    opacity: 1;
-    transform: translateX(0);
-  }
-}
-
-.animate-slide-in-right {
-  animation: cal-slide-in-right 0.25s ease-out;
-}
-
-.animate-slide-in-left {
-  animation: cal-slide-in-left 0.25s ease-out;
-}
-
 /* Reduced motion: respect the OS preference unless the user turned Reduce
    motion off in Settings > Accessibility. */
 @media (prefers-reduced-motion: reduce) {
@@ -1088,300 +830,6 @@ html[data-window-controls-left] [data-window-rail] {
   scroll-behavior: auto !important;
 }
 
-/* Disable backdrop-filter on mobile for performance */
-@media (max-width: 767px) {
-  .mobile-backdrop {
-    backdrop-filter: none !important;
-    -webkit-backdrop-filter: none !important;
-  }
-}
-
-/* TipTap Rich Text Editor */
-.tiptap {
-  outline: none;
-}
-
-/* View-only quote decorations must survive a node view refreshing its inline styles. */
-.tiptap [data-reply-quote-collapsed] {
-  display: none !important;
-}
-
-.tiptap p {
-  margin: 0.25rem 0;
-}
-
-.tiptap h1 {
-  font-size: 1.5rem;
-  font-weight: 700;
-  margin: 0.5rem 0;
-}
-
-.tiptap h2 {
-  font-size: 1.25rem;
-  font-weight: 600;
-  margin: 0.5rem 0;
-}
-
-.tiptap ul {
-  list-style-type: disc;
-  padding-inline-start: 1.5rem;
-  margin: 0.25rem 0;
-}
-
-.tiptap ol {
-  list-style-type: decimal;
-  padding-inline-start: 1.5rem;
-  margin: 0.25rem 0;
-}
-
-.tiptap li {
-  margin: 0.125rem 0;
-}
-
-.tiptap blockquote {
-  border-inline-start: 3px solid var(--color-border);
-  padding-inline-start: 1rem;
-  margin: 0.5rem 0;
-  color: var(--color-muted-foreground);
-}
-
-.tiptap pre {
-  background-color: var(--color-muted);
-  border: 1px solid var(--color-border);
-  border-radius: 0.375rem;
-  padding: 0.75rem;
-  font-family: monospace;
-  font-size: 0.875rem;
-  overflow-x: auto;
-  margin: 0.5rem 0;
-}
-
-.tiptap code {
-  background-color: var(--color-muted);
-  padding: 0.125rem 0.25rem;
-  border-radius: 0.25rem;
-  font-family: monospace;
-  font-size: 0.875rem;
-}
-
-.tiptap a {
-  color: var(--color-primary);
-  text-decoration: underline;
-  cursor: pointer;
-}
-
-/* @mention chip (mention-chip.tsx). In the sent mail it is a plain mailto link. */
-.tiptap a.mention {
-  display: inline-block;
-  padding: 0 0.3em;
-  border-radius: 0.375rem;
-  background-color: color-mix(in srgb, var(--color-primary) 14%, transparent);
-  color: var(--color-primary);
-  font-weight: 500;
-  line-height: 1.35;
-  text-decoration: none;
-  cursor: pointer;
-  user-select: none;
-  transition: background-color 120ms, box-shadow 120ms;
-}
-
-/* Hover says it opens something on click; the card itself waits for the click. */
-.tiptap a.mention:hover {
-  background-color: color-mix(in srgb, var(--color-primary) 24%, transparent);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--color-primary) 45%, transparent);
-}
-
-.tiptap a.mention.mention-outside:hover {
-  background-color: color-mix(in srgb, currentColor 10%, transparent);
-  box-shadow: inset 0 0 0 1px currentColor;
-}
-
-.tiptap a.mention.ProseMirror-selectednode {
-  outline: 2px solid var(--color-primary);
-  outline-offset: 1px;
-}
-
-/* Named in the text but not in To or Cc. */
-.tiptap a.mention.mention-outside {
-  background-color: transparent;
-  color: var(--color-muted-foreground);
-  box-shadow: inset 0 0 0 1px currentColor;
-  border: 0;
-}
-
-.tiptap img {
-  max-width: 100%;
-  height: auto;
-}
-
-/*
- * Proofreading underlines (components/email/proofreading). The kind shows in
- * the line's style as well as its colour, so it survives forced colours and
- * colour blindness: spelling wavy, grammar double, style dotted, other dashed.
- */
-:root {
-  --text-issue-spelling: var(--color-destructive);
-  --text-issue-grammar: #2563eb;
-  --text-issue-style: #b45309;
-  --text-issue-other: #6b7280;
-}
-.dark {
-  --text-issue-grammar: #60a5fa;
-  --text-issue-style: #fbbf24;
-  --text-issue-other: #9ca3af;
-}
-.tiptap .text-issue {
-  text-decoration-line: underline;
-  text-decoration-thickness: 1.5px;
-  text-underline-offset: 3px;
-  text-decoration-skip-ink: none;
-}
-.tiptap .text-issue-spelling {
-  text-decoration-style: wavy;
-  text-decoration-color: var(--text-issue-spelling);
-}
-.tiptap .text-issue-grammar {
-  text-decoration-style: double;
-  text-decoration-color: var(--text-issue-grammar);
-}
-.tiptap .text-issue-style {
-  text-decoration-style: dotted;
-  text-decoration-thickness: 2px;
-  text-decoration-color: var(--text-issue-style);
-}
-.tiptap .text-issue-other {
-  text-decoration-style: dashed;
-  text-decoration-color: var(--text-issue-other);
-}
-.tiptap .text-issue-active {
-  background-color: color-mix(in srgb, var(--color-primary) 18%, transparent);
-  outline: 1px solid var(--color-primary);
-  outline-offset: 1px;
-  border-radius: 2px;
-}
-
-.tiptap hr {
-  border: none;
-  border-top: 1px solid var(--color-border);
-  margin: 1rem 0;
-}
-
-.tiptap p.is-editor-empty:first-child::before {
-  content: attr(data-placeholder);
-  float: inline-start;
-  color: var(--color-muted-foreground);
-  pointer-events: none;
-  height: 0;
-}
-
-.tiptap .ProseMirror-selectednode img {
-  outline: none;
-}
-
-.tiptap table {
-  border-collapse: collapse;
-  margin: 0.5rem 0;
-  table-layout: fixed;
-  width: 100%;
-  overflow: hidden;
-}
-
-/* A pasted spreadsheet table keeps its source grid (fixed layout with
-   colgroup widths, see components/email/table-paste.ts), which can add up
-   to more than the composer's width. Scroll the wrapper instead of letting
-   the table stick out of the compose pane. */
-.tiptap .tableWrapper {
-  overflow-x: auto;
-}
-
-.tiptap table td,
-.tiptap table th {
-  border: 1px solid var(--color-border);
-  padding: 0.375rem 0.5rem;
-  vertical-align: top;
-  position: relative;
-  min-width: 1em;
-}
-
-/* The theme look for header cells. !important because every th carries the
-   sent mail's light grey header look inline, which would glare in the dark
-   composer. A header cell with its own background (set from the table menu
-   or pasted from a spreadsheet) is marked data-cell-background in the
-   editor (table-paste.ts) and keeps its colours. */
-.tiptap table th {
-  font-weight: 600;
-  text-align: left;
-}
-
-.tiptap table th:not([data-cell-background]) {
-  background-color: var(--color-muted) !important;
-  color: var(--color-foreground) !important;
-}
-
-.tiptap table p {
-  margin: 0;
-}
-
-.tiptap table .selectedCell::after {
-  background: rgba(99, 102, 241, 0.15);
-  content: "";
-  inset: 0;
-  pointer-events: none;
-  position: absolute;
-  z-index: 2;
-}
-
-.tiptap table .column-resize-handle {
-  background-color: var(--color-primary);
-  bottom: -2px;
-  pointer-events: none;
-  position: absolute;
-  right: -2px;
-  top: 0;
-  width: 4px;
-}
-
-.tiptap.resize-cursor {
-  cursor: col-resize;
-}
-
-/* Smooth halo applied to a setting row when the user clicks a sub-result in
-   the settings search. It is drawn by a pseudo-element behind the row's
-   content, so the row keeps its own shape and divider. It stays inside the
-   row's padding box vertically (never over the dividers above and below) and
-   reaches 10px past it sideways so the text isn't flush with its edge. Uses
-   the primary theme color so it adapts to light/dark. */
-@keyframes settings-search-pulse {
-  0% {
-    background-color: color-mix(in srgb, var(--color-primary) 0%, transparent);
-    border-color: color-mix(in srgb, var(--color-primary) 0%, transparent);
-  }
-  30% {
-    background-color: color-mix(in srgb, var(--color-primary) 12%, transparent);
-    border-color: color-mix(in srgb, var(--color-primary) 40%, transparent);
-  }
-  100% {
-    background-color: color-mix(in srgb, var(--color-primary) 0%, transparent);
-    border-color: color-mix(in srgb, var(--color-primary) 0%, transparent);
-  }
-}
-
-.settings-search-highlight {
-  position: relative;
-  isolation: isolate;
-}
-
-.settings-search-highlight::before {
-  content: "";
-  position: absolute;
-  inset: 0 -10px;
-  z-index: -1;
-  border: 1px solid transparent;
-  border-radius: 8px;
-  pointer-events: none;
-  animation: settings-search-pulse 1.6s ease-in-out forwards;
-}
-
 /* RTL: mirror directional icons (chevrons/arrows) so prev/next, back/forward,
    reply/forward and panel-collapse affordances point the correct way in
    right-to-left layouts.
@@ -1400,7 +848,14 @@ html[data-window-controls-left] [data-window-rail] {
 [dir="rtl"] .tabler-icon-arrow-forward-up,
 [dir="rtl"] .tabler-icon-arrow-forward-up-double,
 [dir="rtl"] .tabler-icon-layout-sidebar-left,
-[dir="rtl"] .tabler-icon-layout-sidebar-right {
+[dir="rtl"] .tabler-icon-layout-sidebar-right,
+[dir="rtl"] .tabler-icon-layout-sidebar-left-collapse,
+[dir="rtl"] .tabler-icon-layout-sidebar-left-expand,
+[dir="rtl"] .tabler-icon-layout-sidebar-right-collapse,
+[dir="rtl"] .tabler-icon-layout-sidebar-right-expand,
+[dir="rtl"] .tabler-icon-mail-forward,
+[dir="rtl"] .tabler-icon-column-insert-left,
+[dir="rtl"] .tabler-icon-column-insert-right {
   transform: scaleX(-1);
 }
 
@@ -1438,6 +893,7 @@ html[data-window-controls-left] [data-window-rail] {
   --mv-compose-bg: color-mix(in oklab, var(--color-primary) 24%, var(--color-background));
   --mv-compose-fg: color-mix(in oklab, var(--color-primary) 30%, var(--color-foreground));
   --mv-row-read: color-mix(in oklab, var(--color-primary) 3%, var(--color-background));
+  --mv-row-unread: var(--color-background);
 }
 
 /* The content card: everything that is not chrome sits on one rounded sheet
@@ -1582,7 +1038,7 @@ html[data-window-controls-left] [data-window-rail] {
   box-shadow: none;
 }
 [data-interface-layout="mountain-view"] [data-mv-row][data-unread="true"] {
-  background-color: var(--color-background);
+  background-color: var(--mv-row-unread);
 }
 [data-interface-layout="mountain-view"] [data-mv-row][data-checked] {
   background-color: var(--mv-nav-selected);
@@ -1616,9 +1072,13 @@ html[data-window-controls-left] [data-window-rail] {
   min-width: 40px;
   padding-inline: 10px;
   border-radius: 9999px;
+}
+/* The filled buttons (Edit on a draft, Send now) keep their own text colour
+   on the primary background (#1903). */
+[data-interface-layout="mountain-view"] [data-mv-viewer-toolbar] button:not([role="menu"] *):not([data-mv-pager] *):not([data-filled]) {
   color: var(--color-muted-foreground);
 }
-[data-interface-layout="mountain-view"] [data-mv-viewer-toolbar] button:not([role="menu"] *):not([data-mv-pager] *):hover {
+[data-interface-layout="mountain-view"] [data-mv-viewer-toolbar] button:not([role="menu"] *):not([data-mv-pager] *):not([data-filled]):hover {
   color: var(--color-foreground);
 }
 [data-interface-layout="mountain-view"] [data-mv-viewer-toolbar] button:not([role="menu"] *) > svg {
@@ -1730,15 +1190,63 @@ html[data-window-controls-left] [data-window-rail] {
   outline-offset: -2px;
 }
 
-/* Right to left, a row's hover actions sit at its left end, where an English
-   subject starts: its text keeps clear of them while they show, by the strip's
-   width (set by components/email/email-hover-actions.tsx) and the room the
-   strip keeps off the edge, instead of lying under them (mail-p3-10). */
-html[dir="rtl"] [data-menu-row][data-hover-actions-shown] > [data-row-text] {
+/* A single-line row needs horizontal room for the actions. Stacked rows
+   keep the sender, date, tags and count at full width. In RTL the English
+   subject starts on the strip's side, so only the lines below the header
+   make room for it. The strip reports its width while visible. */
+[data-menu-row][data-hover-actions-shown] > [data-row-text="line"],
+html[dir="rtl"] [data-menu-row][data-hover-actions-shown] > [data-row-text="mv"],
+html[dir="rtl"] [data-menu-row][data-hover-actions-shown] [data-row-header] ~ * {
   padding-inline-end: calc(var(--row-actions-w, 0px) + var(--focus-ring-width, 2px));
+}
+[data-menu-row][data-hover-actions-shown]:has([data-floating-side="left"]) > [data-row-text="line"] {
+  padding-left: calc(var(--row-actions-w) + 0.5rem);
+  padding-right: 0.75rem;
+}
+[data-menu-row][data-hover-actions-shown]:has([data-floating-side="right"]) > [data-row-text="line"] {
+  padding-right: calc(var(--row-actions-w) + 0.5rem);
+  padding-left: 0.75rem;
+}
+html[dir="rtl"] [data-row-line=""][data-hover-actions-shown] {
+  padding-left: var(--row-actions-w, 0px);
+  max-height: var(--row-line-h);
 }
 
 /* A menu opened under the pointer: the item there isn't hovered until the pointer moves. */
 [data-pointer-unarmed] :is([role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"]):hover {
   background-color: transparent;
+}
+/* On the way to an open submenu (hooks/use-menu-aim.ts) the entries crossed don't light up, whatever the theme. */
+[data-menu-aiming] :is([role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"]):hover:not([aria-expanded="true"]) {
+  background-color: transparent !important;
+  color: inherit !important;
+}
+/* Print root wrapper is hidden outside print media, and device-policy print
+   blocking hides the app on Ctrl+P before any PrintRoot mounts. */
+[data-print-root] {
+  display: none;
+}
+
+[data-print-blocked] {
+  display: none;
+}
+
+@media print {
+  html[data-no-print] body > :not([data-print-blocked]):not([data-print-blocked]) {
+    display: none !important;
+  }
+
+  html[data-no-print] body > [data-print-blocked][data-print-blocked] {
+    display: block !important;
+    margin: 30mm 20mm;
+    color: #111;
+    font: 14pt/1.4 var(--font-sans, system-ui, sans-serif);
+  }
+}
+
+/* A frame swallows a drag: while a tab, a message or a folder is dragged over the window
+   (components/pro/pro-tab-drag.ts), what lies around the frame gets it instead. Apps and
+   documents are laid over their pane, so there the whole layer steps aside. */
+html[data-tab-drag] :is(iframe, [data-sidebar-app-frames], [data-sidebar-app-frames] *, [data-document-frame]) {
+  pointer-events: none;
 }

@@ -2,13 +2,15 @@
 
 import { useEffect, useRef, useState } from "react";
 import { useTranslations } from "next-intl";
-import { Share2, Users } from "@/components/icons";
-import { cn, formatFileSize } from "@/lib/utils";
+import { Share } from "@/components/icons";
+import { cn } from "@/lib/cn";
+import { formatFileSize } from "@/lib/file-size";
 import { getEffectiveTimeZone } from "@/lib/timezone";
 import { getEffectiveLocale } from "@/i18n/detect-locale";
 import { useSettingsStore } from "@/stores/settings-store";
 import type { FileResource } from "@/stores/file-store";
 import { getFileIconByName, getFolderIcon, getSymlinkIcon, isImageFile, type FileIconSize } from "@/components/files/file-icons";
+import { useSeenOnScreen } from "@/hooks/use-seen-on-screen";
 
 /** How list and grid items draw their icon, from Settings > Files. */
 export interface IconOptions {
@@ -46,25 +48,8 @@ export function Thumbnail({ resource, getImageUrl, className, wrapperClassName, 
   fallback: React.ReactNode;
 }) {
   const [src, setSrc] = useState<string | null>(null);
-  const [visible, setVisible] = useState(false);
   const ref = useRef<HTMLSpanElement>(null);
-
-  useEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    if (typeof IntersectionObserver === "undefined") {
-      setVisible(true);
-      return;
-    }
-    const observer = new IntersectionObserver((entries) => {
-      if (entries.some((e) => e.isIntersecting)) {
-        setVisible(true);
-        observer.disconnect();
-      }
-    }, { rootMargin: "200px" });
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, []);
+  const visible = useSeenOnScreen(ref, true);
 
   useEffect(() => {
     if (!visible || !resource.blobId) return;
@@ -111,16 +96,16 @@ export function ShareBadge({ resource, t, className }: {
   if (resource.isShared) {
     const label = resource.ownerName ? t("shared_by", { name: resource.ownerName }) : t("shared_with_me");
     return (
-      <Share2 className={cn("w-3.5 h-3.5 text-muted-foreground shrink-0", className)} aria-label={label}>
+      <Share className={cn("w-3.5 h-3.5 text-muted-foreground shrink-0", className)} aria-label={label}>
         <title>{label}</title>
-      </Share2>
+      </Share>
     );
   }
   if (sharedOut) {
     return (
-      <Users className={cn("w-3.5 h-3.5 text-muted-foreground shrink-0", className)} aria-label={t("shared")}>
+      <Share className={cn("w-3.5 h-3.5 text-muted-foreground shrink-0", className)} aria-label={t("shared")}>
         <title>{t("shared")}</title>
-      </Users>
+      </Share>
     );
   }
   return null;

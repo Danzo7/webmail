@@ -5,6 +5,7 @@ import { useTranslations } from "next-intl";
 import { EmailComposer, type ComposerDraftData } from "@/components/email/email-composer";
 import { ErrorBoundary, ComposerErrorFallback } from "@/components/error";
 import { useDocumentTitle } from "@/hooks/use-document-title";
+import { useSavedDraft } from "@/hooks/use-saved-draft";
 import { useDesktopWindowName } from "@/lib/desktop/window-name";
 import { useAccountStore } from "@/stores/account-store";
 import { mailLinkAccountId } from "@/lib/protocol-handlers/session";
@@ -14,12 +15,19 @@ import { usePluginStore } from "@/stores/plugin-store";
 import { usePolicyStore } from "@/stores/policy-store";
 import { toast } from "@/stores/toast-store";
 import { useSettingsStore } from "@/stores/settings-store";
+import { isUndoWindow } from "@/lib/held-send";
+import { markAnsweredByInReplyTo, markOriginal, replyKeyword } from "@/lib/outgoing/held-sends";
+import { announceUndoneHold, type HeldReplyNotice } from "@/lib/outgoing/popout-reply";
 import { secondsUntilSend, undoEndsAt } from "@/lib/outgoing/send-progress-toast";
-import { formatRejectedRecipients } from "@/lib/jmap/client";
+import { formatRejectedRecipients } from "@/lib/jmap/email-submission";
 import { debug } from "@/lib/debug";
-import { composerSendOptions } from "@/lib/outgoing/composer-send-options";
-import { announceSent, cancelAnnouncedSend, releaseAnnouncedSend } from "@/lib/plugin-after-send";
-import { cancelFailureToast } from "@/lib/send-failure-message";
+import { sendComposerMessage } from "@/lib/outgoing/send-composer-message";
+import { clientForLogin } from "@/lib/login-client";
+import { discardSavedDraft } from "@/lib/compose/discard-saved-draft";
+import { announceSent } from "@/lib/plugin-after-send";
+import { releaseHeldSend, takeHeldSend } from "@/lib/outgoing/held-registry";
+import { confirmUndo, onUndoConfirmed, undoFailureToast, UnconfirmedCancellation } from "@/lib/outgoing/undo";
+import { SendCancelledCleanupError } from "@/lib/send-failure-message";
 import { announceDraftKept, announceMailChanged, announceSentToMainWindow, askRescuedDraftId, watchMainWindow, type PopoutSentNotice, type RescuedDraft } from "@/lib/popout/channel";
 import { acknowledgeComposeHandoff, forgetComposePayload, receiveComposeHandoff, rememberComposePayload, rememberedComposePayload, watchHandoffCancel } from "@/lib/popout/compose-handoff";
 import type { ComposePopoutPayload } from "@/lib/popout/compose-payload";
@@ -29,11 +37,8 @@ import { hasDesktopWindows } from "@/lib/popout/support";
 import { getDesktopBridge } from "@/lib/desktop/bridge";
 import { Button } from "@/components/ui/button";
 import { composeOptionsFor, runBeforeCompose } from "@/lib/plugin-compose-gate";
-import { composerDataFromDraft, isRestorableDraft } from "@/lib/draft-composer-data";
 import { noteOpenDraft } from "@/lib/desktop/window-restore";
-import { findDraftIdentityIdForLogin } from "@/lib/draft-source";
 import { emailHooks } from "@/lib/plugin-hooks";
-import { useProMultiAccountIdentities } from "@/hooks/use-pro-multi-account-identities";
 import { useIdentityStore } from "@/stores/identity-store";
 import type { Email } from "@/lib/jmap/types";
 import { Send } from "@/components/icons";
@@ -56,10 +61,11 @@ const MAIN_CHECK_MS = 1000;
 /** How long a reloaded window waits to hear what became of the text it handed over on the way out. */
 const RESCUE_ANSWER_MS = 2000;
 
-/** A send held this long or less is an undo window ("Sending in 5 s"), not a message scheduled for later. */
-const UNDO_WINDOW_MS = 120_000;
 /** What the plugins are told when the hold runs out gets this long before the window goes. */
 const RELEASE_WAIT_MS = 1000;
+
+/** How long a window without a main window stays open for the answered flag it writes as it goes. */
+const FLAG_WRITE_WAIT_MS = 2000;
 
 type HeldSend = NonNullable<PopoutSentNotice["pendingUndoSend"]>;
 
@@ -86,63 +92,78 @@ function SendStatus({ text, seconds, children }: { text: string; seconds?: numbe
  * user is looking, and quick compose is used with the main window out of sight.
  * The window stays until the hold runs out, then goes.
  */
-function SendingWithUndo({ held, onUndone, onGone }: {
+function SendingWithUndo({ held, onUndone, onReleased, onGone }: {
   held: HeldSend;
   /** The send was taken back; the message, back in Drafts, when there is one to open. */
   onUndone: (restored: Email | null) => void;
+  /** Undo is over: what waits for the send starts now. */
+  onReleased: () => void;
   onGone: () => void;
 }) {
   const tViewer = useTranslations("email_viewer");
   const tSend = useTranslations("compose_send");
   const [now, setNow] = useState(() => Date.now());
   const [busy, setBusy] = useState(false);
+  const [stopped, setStopped] = useState<string>();
   const sendAt = Date.parse(held.sendAt);
   // The whole delay from now, as the main window's toast counts it (compose-p3-8).
   const [undoEnd] = useState(() => undoEndsAt(sendAt, Date.now(), useSettingsStore.getState().sendDelaySeconds));
   const over = !Number.isFinite(sendAt) || now >= undoEnd;
 
   useEffect(() => {
-    if (over) return;
+    if (over || stopped) return;
     const timer = setInterval(() => setNow(Date.now()), 250);
     return () => clearInterval(timer);
-  }, [over]);
+  }, [over, stopped]);
 
   // Too late to undo: the plugins hear of the send now, and the window goes.
   useEffect(() => {
-    if (!over || busy) return;
-    releaseAnnouncedSend(held.submissionId);
+    if (!over || busy || stopped) return;
+    releaseHeldSend(undefined, held);
+    onReleased();
     const timer = setTimeout(onGone, RELEASE_WAIT_MS);
     return () => clearTimeout(timer);
-  }, [over, busy, held.submissionId, onGone]);
+  }, [over, busy, stopped, held, onReleased, onGone]);
 
   const undo = async () => {
-    const auth = useAuthStore.getState();
     // Never another login: the submission id names another submission there.
     // The window's own login is the auth store's client while the login
     // table has no entry for it.
-    const client = held.localAccountId
-      ? auth.getClientForAccount(held.localAccountId) ?? (held.localAccountId === auth.activeAccountId ? auth.client : null)
-      : auth.client;
+    const client = clientForLogin(held.localAccountId, useAuthStore.getState().client);
     if (!client) {
       toast.error(tViewer("undo_send_signed_out"));
       return;
     }
     setBusy(true);
+    const login = held.localAccountId ?? useAuthStore.getState().activeAccountId;
+    announceUndoneHold(login, held, true);
+    onUndoConfirmed(held, () => {
+      takeHeldSend(client, held);
+      announceUndoneHold(login, held);
+      setStopped(tViewer('send_cancelled'));
+    });
     let restored: Email | null;
     try {
       restored = await useEmailStore.getState().cancelUndoSend(client, held);
     } catch (error) {
       debug.error("Failed to undo the send:", error);
-      const { title, message } = cancelFailureToast(error, tViewer, tViewer("undo_send_failed"));
+      const { title, message } = undoFailureToast(error, tViewer, tViewer("undo_send_failed"));
       toast.error(title, message ? { message } : undefined);
-      setBusy(false);
+      if (error instanceof SendCancelledCleanupError || error instanceof UnconfirmedCancellation) {
+        confirmUndo(held);
+        setStopped(title);
+      } else {
+        announceUndoneHold(login, held, false);
+        setBusy(false);
+      }
       return;
     }
     // Never left the server: plugins don't hear about it.
-    cancelAnnouncedSend(held.submissionId);
+    confirmUndo(held);
     onUndone(held.isSmime ? null : restored);
   };
 
+  if (stopped) return <SendStatus text={stopped} />;
   // As the main window's toast counts: never past the delay the user picked.
   const seconds = secondsUntilSend(undoEnd, now, useSettingsStore.getState().sendDelaySeconds);
   // Once Undo is over, "Sent" for the moment before the window goes, as the
@@ -181,20 +202,10 @@ function newMessageLogin(): string | undefined {
   return mailLinkAccountId(accounts.filter((account) => account.isConnected), defaultAccountId, useAuthStore.getState().activeAccountId) ?? undefined;
 }
 
-/** How long a restored draft waits for the identity that wrote it to load. */
-const IDENTITY_WAIT_MS = 4000;
-
 /**
- * The composer that was open when the desktop app quit, back on its draft. A draft
- * that has gone since (sent or deleted elsewhere) means there's nothing to show.
- * A server that doesn't answer says nothing about it: the window stays, offers to try
- * again, and the draft stays on the list for the next start.
- *
- * Only through the login the address names, and never without one: ids repeat across
- * accounts, so another login could hold someone else's message under this id.
- *
- * The From stays what it was. With several accounts the other accounts' identities
- * load later, and the composer would otherwise start on the default and save that.
+ * The composer that was open when the desktop app quit, back on its draft
+ * (hooks/use-saved-draft.ts). While the server doesn't answer the window stays, offers to
+ * try again, and the draft stays on the list for the next start.
  */
 function RestoredDraft({ draftId, accountId, ownerAccountId, onReady }: {
   draftId: string;
@@ -202,17 +213,12 @@ function RestoredDraft({ draftId, accountId, ownerAccountId, onReady }: {
   ownerAccountId?: string;
   onReady: (payload: ComposePopoutPayload) => void;
 }) {
-  const t = useTranslations();
   const tRestore = useTranslations("desktopUi.restore");
   const tWindows = useTranslations("pwaWindows");
-  const client = useAuthStore((s) => (accountId ? s.getClientForAccount(accountId) : undefined));
-  const ownIdentities = useIdentityStore((s) => s.identities);
-  const multi = useProMultiAccountIdentities();
-  const identities = multi.enabled ? multi.allIdentities : ownIdentities;
-  const [draft, setDraft] = useState<Email | null>(null);
-  const [failed, setFailed] = useState(false);
-  const [attempt, setAttempt] = useState(0);
-  const [waitOver, setWaitOver] = useState(false);
+  const { failed, retry } = useSavedDraft(
+    { draftId, localAccountId: accountId, ownerAccountId },
+    { onReady: (initialData) => onReady({ mode: "compose", initialData }), onGone: closePopoutWindow },
+  );
 
   // Until the composer takes over, this window still stands for the draft.
   useEffect(() => {
@@ -221,70 +227,10 @@ function RestoredDraft({ draftId, accountId, ownerAccountId, onReady }: {
     return () => noteOpenDraft(key, null);
   }, [draftId, accountId, ownerAccountId]);
 
-  useEffect(() => {
-    if (!accountId) {
-      closePopoutWindow();
-      return;
-    }
-    if (!client) return;
-    let cancelled = false;
-    setFailed(false);
-    void Promise.all([client.getEmail(draftId, ownerAccountId), client.getMailboxes(ownerAccountId)]).then(async ([found, mailboxes]) => {
-      if (cancelled) return;
-      if (!found || !isRestorableDraft(found, mailboxes)) {
-        closePopoutWindow();
-        return;
-      }
-      const transformed = await emailHooks.onBeforeEditDraft.transform(found);
-      if (!cancelled) setDraft(transformed);
-    }).catch((error) => {
-      debug.error("Failed to reopen a draft:", error);
-      if (!cancelled) setFailed(true);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [client, accountId, draftId, ownerAccountId, attempt]);
-
-  // Back online: try by itself.
-  useEffect(() => {
-    if (!failed) return;
-    const retry = () => setAttempt((n) => n + 1);
-    window.addEventListener("online", retry);
-    return () => window.removeEventListener("online", retry);
-  }, [failed]);
-
-  useEffect(() => {
-    const timer = setTimeout(() => setWaitOver(true), IDENTITY_WAIT_MS);
-    return () => clearTimeout(timer);
-  }, []);
-
-  useEffect(() => {
-    if (!draft) return;
-    const from = draft.from?.[0];
-    const matched = findDraftIdentityIdForLogin(identities, from, accountId);
-    // The identity may still be on its way: wait for it, then keep the address as it was.
-    if (!matched && from && !waitOver) return;
-    const data = composerDataFromDraft(draft, {
-      accountId: ownerAccountId,
-      localAccountId: accountId,
-      identities,
-      noSubject: t("email_composer.no_subject"),
-    });
-    onReady({
-      mode: "compose",
-      initialData: !matched && from?.email
-        ? { ...data, fromOverrideEnabled: true, fromOverrideEmail: from.email, fromOverrideName: from.name ?? "" }
-        : data,
-    });
-    // onReady swaps this component out; `t` changes nothing here.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [draft, identities, waitOver]);
-
   if (failed) {
     return (
       <PopoutNotice title={tRestore("unavailable_title")} body={tRestore("unavailable_body")}>
-        <Button onClick={() => setAttempt((n) => n + 1)}>{tRestore("try_again")}</Button>
+        <Button onClick={retry}>{tRestore("try_again")}</Button>
         <Button variant="ghost" onClick={closePopoutWindow}>{tRestore("close")}</Button>
       </PopoutNotice>
     );
@@ -370,10 +316,7 @@ function PopoutComposer({ payload, handoffId, onReopen }: {
   const [sending, setSending] = useState(false);
   const sendFromWindow = useCallback(async (data: SendData) => {
     if (!client) return false;
-    const auth = useAuthStore.getState();
-    const sendClient = data.localAccountId
-      ? auth.getClientForAccount(data.localAccountId) ?? (data.localAccountId === auth.activeAccountId ? client : undefined)
-      : client;
+    const sendClient = clientForLogin(data.localAccountId, client);
     // The login the From address belongs to has no client: nothing leaves
     // through another login, which would send it as its own user. The
     // composer keeps the message.
@@ -381,37 +324,18 @@ function PopoutComposer({ payload, handoffId, onReopen }: {
       toast.error(t("notifications.error_sending"), t("notifications.not_connected"));
       return false;
     }
-    const emailStore = useEmailStore.getState();
     // A send that fails goes to the composer, which stays open with the text.
-    const result = await emailStore.sendEmail(
-      sendClient,
-      data.to,
-      data.subject,
-      data.body,
-      data.cc,
-      data.bcc,
-      data.identityId,
-      data.fromEmail,
-      data.draftId,
-      data.fromName,
-      data.htmlBody,
-      data.attachments,
-      data.inReplyTo,
-      data.references,
-      data.delayedUntil,
-      data.envelopeMailFrom,
-      composerSendOptions(data),
-    );
-    announceSent(result, data);
+    const result = await sendComposerMessage(useEmailStore.getState().sendEmail, sendClient, data);
+    announceSent(result, data, sendClient);
 
-    if (payload.sourceEmailId && (mode === "reply" || mode === "replyAll" || mode === "forward")) {
-      const keyword = mode === "forward" ? "$forwarded" : "$answered";
-      try {
-        await useEmailStore.getState().markEmailKeyword(client, payload.sourceEmailId, keyword, payload.sourceEmailSource ?? undefined);
-      } catch (error) {
-        debug.error(`Failed to set ${keyword} keyword:`, error);
-      }
-    }
+    const keyword = replyKeyword(mode);
+    const original = payload.sourceEmailId;
+    const source = payload.sourceEmailSource ?? undefined;
+    const flag = original && keyword
+      ? () => markOriginal(client, original, keyword, source)
+      : (!original && data.inReplyTo?.length
+        ? () => markAnsweredByInReplyTo(sendClient, result, data.inReplyTo, data.localAccountId)
+        : null);
 
     const accountId = data.localAccountId ?? useAuthStore.getState().activeAccountId;
     const pending = useEmailStore.getState().pendingUndoSend;
@@ -419,14 +343,15 @@ function PopoutComposer({ payload, handoffId, onReopen }: {
     // An undo window stays here, where Send was pressed: the window shows it
     // and closes when it runs out. A message scheduled for later goes to the
     // main window as before.
-    const remaining = withLogin ? Date.parse(withLogin.sendAt) - Date.now() : NaN;
-    const keepHere = result.scheduled && withLogin && Number.isFinite(remaining) && remaining <= UNDO_WINDOW_MS ? withLogin : null;
+    const keepHere = result.scheduled && withLogin && isUndoWindow(withLogin.sendAt) ? withLogin : null;
     if (keepHere) {
       heldRef.current = keepHere;
       useEmailStore.setState({ pendingUndoSend: null });
+    } else {
+      await flag?.();
     }
     const rejectedRecipients = result.rejectedRecipients?.length ? formatRejectedRecipients(result.rejectedRecipients) : undefined;
-    const taken = await announceSentToMainWindow({
+    const notice: HeldReplyNotice = {
       accountId,
       scheduled: !!result.scheduled,
       queued: !!result.queued,
@@ -435,7 +360,20 @@ function PopoutComposer({ payload, handoffId, onReopen }: {
       pendingUndoSend: keepHere ? null : withLogin,
       releasesAt: keepHere?.sendAt,
       heldSubmissionId: keepHere?.submissionId,
+      ...(keepHere && original && keyword ? {
+        sourceEmailId: original, sourceEmailSource: source, keyword,
+        submissionAccountId: keepHere.submissionAccountId,
+        sourceLogin: useAuthStore.getState().activeAccountId,
+      } : {}),
+    };
+    // A main window that answers late, while the send is still held, took
+    // the flag on too: it is written there, not twice (#2130).
+    const { taken, flagged } = await announceSentToMainWindow(notice, undefined, (lateFlagged) => {
+      if (lateFlagged && heldSettleRef.current === flag) heldSettleRef.current = null;
     });
+    // Standalone quick compose may be the only window, and a main window
+    // without the logins of this send can't write the flag.
+    if (keepHere && !flagged) heldSettleRef.current = flag;
     // No main window to say so, and this is the only notice these get (#1123).
     if (!taken && (result.filingError || rejectedRecipients)) {
       if (result.filingError) toast.warning(t("email_composer.send_filing_warning"));
@@ -460,22 +398,13 @@ function PopoutComposer({ payload, handoffId, onReopen }: {
   const handleDiscardDraft = useCallback(async (draftId: string, draft?: { accountId?: string; localAccountId?: string }) => {
     if (!client) return;
     // Through the login the draft was saved with, and never another: the id names another message there.
-    const draftClient = draft?.localAccountId
-      ? useAuthStore.getState().getClientForAccount(draft.localAccountId)
-      : client;
-    if (!draftClient) {
-      toast.error(t("email_composer.discard_signed_out"));
-      return;
-    }
-    try {
-      await draftClient.deleteEmail(draftId, draft?.accountId);
-    } catch (error) {
-      console.error("Failed to discard draft:", error);
-    }
+    await discardSavedDraft(draftId, draft, client, () => toast.error(t("email_composer.discard_signed_out")));
   }, [client, t]);
 
-  // A send held for undo, kept in this window until it runs out.
+  // A send held for undo, kept in this window until it runs out, and what
+  // waits for it to go.
   const heldRef = useRef<HeldSend | null>(null);
+  const heldSettleRef = useRef<(() => Promise<void>) | null>(null);
   const [held, setHeld] = useState<HeldSend | null>(null);
 
   const handleClose = useCallback(() => {
@@ -487,14 +416,34 @@ function PopoutComposer({ payload, handoffId, onReopen }: {
     closePopoutWindow();
   }, []);
 
+  // Only a standalone window has no main window to finish this write, and
+  // closing stops it. It starts as Undo ends, so the window goes with the
+  // others once it is written, or after a while when the server doesn't
+  // answer (#2130).
+  const heldWriteRef = useRef<Promise<unknown> | null>(null);
+  const heldReleased = useCallback(() => {
+    const settle = heldSettleRef.current;
+    heldSettleRef.current = null;
+    if (!settle) return;
+    const limit = new Promise((resolve) => setTimeout(resolve, FLAG_WRITE_WAIT_MS));
+    heldWriteRef.current = Promise.race([settle().catch(() => {}), limit]);
+  }, []);
   const heldGone = useCallback(() => {
+    const writing = heldWriteRef.current;
+    heldWriteRef.current = null;
     announceMailChanged(useAuthStore.getState().activeAccountId);
-    closePopoutWindow();
+    if (!writing) {
+      closePopoutWindow();
+      return;
+    }
+    void writing.then(closePopoutWindow);
   }, []);
 
   const heldUndone = useCallback((restored: Email | null) => {
     const sent = heldRef.current;
     heldRef.current = null;
+    heldSettleRef.current = null;
+    heldWriteRef.current = null;
     const login = sent?.localAccountId ?? useAuthStore.getState().activeAccountId;
     announceMailChanged(login);
     if (!restored || !login) {
@@ -584,7 +533,7 @@ function PopoutComposer({ payload, handoffId, onReopen }: {
     },
   }), [handoffId, mainWindow, payload]);
 
-  if (held) return <SendingWithUndo held={held} onUndone={heldUndone} onGone={heldGone} />;
+  if (held) return <SendingWithUndo held={held} onUndone={heldUndone} onReleased={heldReleased} onGone={heldGone} />;
 
   return (
     <>

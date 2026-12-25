@@ -1,14 +1,17 @@
 "use client";
 
-import { AlignLeft, Building2, CalendarDays, Clock, ExternalLink, FileText, Folder, HardDrive, Mail, MapPin, Phone, Repeat, Users } from "@/components/icons";
+import { AlignLeft, Building2, Clock, ExternalLink, FileText, Folder, Mail, MapPin, Phone, Repeat, Users, CalendarEvent } from "@/components/icons";
 import { useTranslations } from "next-intl";
 import { Avatar } from "@/components/ui/avatar";
-import { ProEmailView } from "@/components/pro/pro-email-tab-body";
+import { ProEmailView } from "@/components/pro/pro-email-view";
 import type { CalendarHit, ContactHit, FileHit, GlobalSearchHit } from "@/lib/global-search/types";
 import { getContactDisplayName, getContactPhotoRef, getContactPrimaryEmail } from "@/stores/contact-store";
 import { useAuthStore } from "@/stores/auth-store";
-import { useSettingsStore, type TimeFormat } from "@/stores/settings-store";
-import { cn, formatFileSize } from "@/lib/utils";
+import { useSettingsStore } from "@/stores/settings-store";
+import type { TimeFormat } from "@/stores/settings-state";
+import { cn } from "@/lib/cn";
+import { formatFileSize } from "@/lib/file-size";
+import { getEventStartDate } from "@/lib/calendar-utils";
 import { descriptionAsText } from "@/lib/calendar-description";
 import { useHitSubtitle } from "./hit-subtitle";
 
@@ -16,7 +19,10 @@ function formatDateTime(iso: string | null, timeFormat: TimeFormat): string {
   if (!iso) return '';
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return iso;
-  const withTime = iso.includes('T');
+  return formatDate(date, iso.includes('T'), timeFormat);
+}
+
+function formatDate(date: Date, withTime: boolean, timeFormat: TimeFormat): string {
   return new Intl.DateTimeFormat(undefined, { dateStyle: 'full', ...(withTime ? { timeStyle: 'short', hour12: timeFormat === '12h' } : {}) }).format(date);
 }
 
@@ -58,7 +64,7 @@ function PreviewHeader({ visual, title, badge, subtitle, action }: {
   );
 }
 
-function IconChip({ icon: Icon, tint }: { icon: typeof CalendarDays; tint: string }) {
+function IconChip({ icon: Icon, tint }: { icon: typeof CalendarEvent; tint: string }) {
   return (
     <span className={cn("flex h-10 w-10 shrink-0 items-center justify-center rounded-lg", tint)}>
       <Icon className="h-5 w-5" />
@@ -105,6 +111,7 @@ function CalendarPreview({ hit, onOpen, openLabel, recurringLabel }: { hit: Cale
   const subtitleOf = useHitSubtitle();
   const timeFormat = useSettingsStore((s) => s.timeFormat);
   const event = hit.event;
+  const start = event.start ? getEventStartDate(event) : null;
   const description = descriptionAsText(event);
   const locations = Object.values(event.locations ?? {}).map((l) => l?.name).filter(Boolean);
   const participants = Object.values(event.participants ?? {})
@@ -114,7 +121,7 @@ function CalendarPreview({ hit, onOpen, openLabel, recurringLabel }: { hit: Cale
   return (
     <div className="p-4 flex flex-col gap-4">
       <PreviewHeader
-        visual={<IconChip icon={CalendarDays} tint="bg-violet-500/15 text-violet-600 dark:text-violet-400" />}
+        visual={<IconChip icon={CalendarEvent} tint="bg-violet-500/15 text-violet-600 dark:text-violet-400" />}
         title={hit.title}
         badge={hit.isRecurring ? (
           <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-muted px-2 py-0.5 text-xs font-medium text-muted-foreground">
@@ -127,7 +134,7 @@ function CalendarPreview({ hit, onOpen, openLabel, recurringLabel }: { hit: Cale
       />
       <div className="border-t border-border" />
       <dl className="flex flex-col gap-2.5">
-        <DetailRow icon={Clock}>{formatDateTime(event.start, timeFormat)}</DetailRow>
+        <DetailRow icon={Clock}>{start && !Number.isNaN(start.getTime()) ? formatDate(start, !event.showWithoutTime, timeFormat) : event.start}</DetailRow>
         {locations.map((location) => <DetailRow key={location} icon={MapPin}>{location}</DetailRow>)}
         {description && <DetailRow icon={AlignLeft} pre>{description}</DetailRow>}
         {participants.length > 0 && <DetailRow icon={Users}>{participants.join(', ')}</DetailRow>}
@@ -148,7 +155,7 @@ function FilePreview({ hit, onOpen, openLabel }: { hit: FileHit; onOpen: (hit: G
       />
       <div className="border-t border-border" />
       <dl className="flex flex-col gap-2.5">
-        {!hit.isFolder && <DetailRow icon={HardDrive}>{formatFileSize(hit.node.size)}{hit.node.type ? ` · ${hit.node.type}` : ''}</DetailRow>}
+        {!hit.isFolder && <DetailRow icon={Folder}>{formatFileSize(hit.node.size)}{hit.node.type ? ` · ${hit.node.type}` : ''}</DetailRow>}
         {hit.date && <DetailRow icon={Clock}>{formatDateTime(hit.date, timeFormat)}</DetailRow>}
         <DetailRow icon={Folder}>{hit.folderPath}</DetailRow>
       </dl>

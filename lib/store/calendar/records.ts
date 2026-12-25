@@ -2,9 +2,8 @@
 
 import { parseISO } from 'date-fns';
 import { isTaskLikeObject } from '@/lib/calendar-component-detection';
-import { parseDurationSeconds } from '@/lib/calendar-event-normalization';
-import { pointerTokenValue } from '@/lib/jmap/patch-pointer';
-import { wallClockFieldsAsUtc, zonedWallTimeToUtc } from '@/lib/recurrence-expansion';
+import { parseDurationSeconds } from '@/lib/calendar-duration';
+import { wallClockFieldsAsUtc, zonedWallTimeToUtc } from '@/lib/calendar-zoned-time';
 import type { StoreSession } from '../engine/transport';
 import type { SqlValue, StorageAdapter } from '../storage';
 
@@ -44,16 +43,6 @@ export function isSeries(object: Record<string, unknown>): boolean {
   return Array.isArray(rule) ? rule.length > 0 : Boolean(rule);
 }
 
-/** The value a PatchObject key points at. */
-export function valueAtPointer(object: unknown, pointer: string): unknown {
-  let value = object;
-  for (const token of pointer.split('/')) {
-    if (value === null || typeof value !== 'object') return undefined;
-    value = (value as Record<string, unknown>)[pointerTokenValue(token)];
-  }
-  return value;
-}
-
 /** A LocalDateTime without any `Z` or offset: Stalwart drops those instead of honouring them. */
 export function wallClock(value: string): string {
   return value.replace(/(?:Z|[+-]\d{2}:?\d{2})$/, '');
@@ -71,7 +60,13 @@ export function instantOf(value: string, zone: string | null | undefined): numbe
 export function instantsOf(object: Record<string, unknown>, zone: string | null | undefined): { start: number | null; end: number | null } {
   const at = typeof object.start === 'string' ? object.start : typeof object.due === 'string' ? object.due : null;
   if (!at) return { start: null, end: null };
-  const start = instantOf(at, typeof object.timeZone === 'string' ? object.timeZone : zone);
+  let start: number | null;
+  if (/(?:Z|[+-]\d{2}:?\d{2})$/i.test(at)) {
+    const instant = parseISO(at);
+    start = Number.isNaN(instant.getTime()) ? null : instant.getTime();
+  } else {
+    start = instantOf(at, typeof object.timeZone === 'string' ? object.timeZone : zone);
+  }
   if (start === null) return { start: null, end: null };
   const seconds = typeof object.duration === 'string' ? parseDurationSeconds(object.duration) : null;
   return { start, end: start + (seconds ?? 0) * 1000 };

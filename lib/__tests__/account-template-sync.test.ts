@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // Personal templates kept in the user's own Inbox metadata on Stalwart
 // v1.0.0, one namespace per template plus a marker entry holding the
@@ -13,6 +13,7 @@ vi.mock('@/hooks/use-config', async (importOriginal) => ({
 }));
 
 import { JMAPClient } from '../jmap/client';
+import { SessionConnection } from '../jmap/core/session';
 import { syncPersonalTemplates, type BrowserList } from '../templates/account-template-sync';
 import { planPersonalSync, pruneTombstones, storableId } from '../templates/metadata-templates';
 import { browserListFor, flushAccountTemplates, personalTemplatesFor, syncAccountTemplates } from '../templates/personal-templates';
@@ -108,6 +109,11 @@ async function connect(withMetadata = true) {
   connection = vi.fn<(connected: boolean) => void>();
   client.onConnectionChange(connection);
 }
+
+// A dropped connection is retried once after a second; the retry itself isn't under test here.
+const networkRetryDelay = SessionConnection.NETWORK_RETRY_DELAY_MS;
+beforeAll(() => { SessionConnection.NETWORK_RETRY_DELAY_MS = 0; });
+afterAll(() => { SessionConnection.NETWORK_RETRY_DELAY_MS = networkRetryDelay; });
 
 const original = useAuthStore.getState();
 const asCarol = () => useAuthStore.setState({
@@ -397,6 +403,20 @@ describe('signing out', () => {
 
   it('drops an account copy that the server holds in full', () => {
     purgeSignedOutData();
+    expect(useAccountTemplatesStore.getState().personal['carol@mail']).toBeUndefined();
+  });
+
+  it('a sign-out of one account drops its copy alone, and keeps what it hasn\'t sent', () => {
+    const store = useAccountTemplatesStore.getState();
+    store.setPersonal('dave@mail', { ...partition(), templates: [...partition().templates] });
+    store.forgetServerCopies('carol@mail');
+    expect(Object.keys(useAccountTemplatesStore.getState().personal)).toEqual(['dave@mail']);
+  });
+
+  it('a sync that ends after the sign-out brings nothing back', async () => {
+    const round = syncAccountTemplates('carol@mail');
+    useAccountTemplatesStore.getState().forgetServerCopies('carol@mail');
+    await round;
     expect(useAccountTemplatesStore.getState().personal['carol@mail']).toBeUndefined();
   });
 });

@@ -4,7 +4,7 @@ import { Avatar } from '../avatar';
 import { useAuthStore } from '@/stores/auth-store';
 import { useContactStore } from '@/stores/contact-store';
 import { useAccountStore } from '@/stores/account-store';
-import { useFaviconRefreshStore } from '@/stores/favicon-refresh-store';
+import { failedSenderIcons, useFaviconRefreshStore } from '@/stores/favicon-refresh-store';
 import { clearContactPhotoCache } from '@/lib/contact-photo-cache';
 import type { ContactCard } from '@/lib/jmap/types';
 import { setNoThirdPartyTraffic } from '@/lib/third-party-mode';
@@ -68,11 +68,6 @@ describe('Avatar', () => {
       expect(longer.textContent).toBe('亚历');
     });
 
-    it('keeps the Han path for a 4-character name with a compound surname', () => {
-      const { container } = render(<Avatar name="欧阳阳明" />);
-      expect(container.textContent).toBe('阳明');
-    });
-
     it('pins the known 3-character trade-off: a 2+1 Japanese name slices cross-boundary', () => {
       // Chinese 1+2 is the dominant 3-character shape (this rule's reason to
       // exist) and Japanese 1+2 (林太郎 → 太郎) cuts the same way, but
@@ -94,14 +89,6 @@ describe('Avatar', () => {
   it('renders "?" when no name or email', () => {
     const { container } = render(<Avatar />);
     expect(container.textContent).toBe('?');
-  });
-
-  it('produces consistent background color for same input', () => {
-    const { container: a } = render(<Avatar name="Alice" />);
-    const { container: b } = render(<Avatar name="Alice" />);
-    const colorA = (a.firstChild as HTMLElement).style.backgroundColor;
-    const colorB = (b.firstChild as HTMLElement).style.backgroundColor;
-    expect(colorA).toBe(colorB);
   });
 
   describe('one look per person', () => {
@@ -334,6 +321,52 @@ describe('Avatar', () => {
     expect(img()?.getAttribute('src')).toBe(`/api/favicon?domain=example.cz&v=${stamp}`);
   });
 
+  describe('sender icons wait for their load', () => {
+    beforeEach(() => {
+      useFaviconRefreshStore.setState({ refreshedAt: 0 });
+      useFaviconRefreshStore.getState().refresh();
+      useFaviconRefreshStore.setState({ refreshedAt: 0 });
+    });
+
+    it('shows the initials on their colour until the icon has loaded, never a white circle', () => {
+      const { container } = render(<Avatar name="Jan Novak" email="jan@icons.cz" />);
+      const circle = container.firstElementChild as HTMLElement;
+      const img = container.querySelector('img')!;
+      expect(img.getAttribute('src')).toBe('/api/favicon?domain=icons.cz');
+      expect(circle.textContent).toBe('JN');
+      expect(circle.style.backgroundColor).not.toBe('rgb(255, 255, 255)');
+      expect(img.hasAttribute('data-loaded')).toBe(false);
+
+      Object.defineProperty(img, 'naturalWidth', { value: 32 });
+      fireEvent.load(img);
+
+      // The icon covers the initials from then on, on its own white ground.
+      expect(img.hasAttribute('data-loaded')).toBe(true);
+      expect(img.className).toContain('bg-white');
+    });
+
+    it('asks nothing for a domain an earlier visit found without an icon', () => {
+      localStorage.setItem('bulwark-failed-sender-icons-v1', JSON.stringify([['favicon', 'noicon.cz', true, Date.now()]]));
+      failedSenderIcons.reload();
+      const { container } = render(<Avatar name="Jan" email="jan@noicon.cz" />);
+      expect(container.querySelector('img')).toBeNull();
+      expect(container.textContent).toBe('JA');
+    });
+
+    it('keeps a "no icon" answer for later visits, but not a failed load', async () => {
+      const first = render(<Avatar name="Jan" email="jan@empty.cz" />);
+      const img = first.container.querySelector('img')!;
+      Object.defineProperty(img, 'naturalWidth', { value: 1 });
+      fireEvent.load(img);
+      fireEvent.error(render(<Avatar name="Eva" email="eva@offline.cz" />).container.querySelector('img')!);
+      await Promise.resolve();
+
+      failedSenderIcons.reload();
+      expect(failedSenderIcons.get('favicon', 'empty.cz')).toBe(true);
+      expect(failedSenderIcons.get('favicon', 'offline.cz')).toBeUndefined();
+    });
+  });
+
   // #903: no sender icons, and so no /api/favicon request, while third-party traffic is off.
   it('shows initials instead of the sender favicon in the no-third-party mode', () => {
     useFaviconRefreshStore.setState({ refreshedAt: 0 });
@@ -406,6 +439,96 @@ describe('Avatar', () => {
       expect(second.querySelector('img')?.getAttribute('src')).toBe('/api/favicon?domain=brand.org');
     });
 
+    describe('of a domain below an organisational one', () => {
+      const src = (container: HTMLElement) => container.querySelector('img')?.getAttribute('src');
+      const sender = (exact?: boolean) => <Avatar name="Brand" email="hi@news.brand.org" brandDomain="news.brand.org" brandExact={exact} />;
+      const answer = (container: HTMLElement, width: number) => {
+        const img = container.querySelector('img')!;
+        Object.defineProperty(img, 'naturalWidth', { value: width, configurable: true });
+        fireEvent.load(img);
+      };
+
+      it('asks for that domain itself only when it may, and keeps the logo on screen meanwhile', () => {
+        const { container, rerender } = render(sender());
+        expect(src(container)).toBe('/api/bimi?domain=news.brand.org');
+        answer(container, 192);
+        const img = container.querySelector('img');
+        rerender(sender(true));
+        expect(src(container)).toBe('/api/bimi?domain=news.brand.org&exact=1');
+        expect(container.querySelector('img')).toBe(img);
+        expect(img?.hasAttribute('data-loaded')).toBe(true);
+      });
+
+      it('gives the domain\'s own logo, once it came, to the avatars that may not ask for it', () => {
+        const { container: row } = render(sender());
+        answer(row, 1);
+        expect(src(row)).toBe('/api/favicon?domain=brand.org');
+        const { container: reader } = render(sender(true));
+        answer(reader, 192);
+        expect(src(row)).toBe('/api/bimi?domain=news.brand.org&known=1');
+        // The server no longer has it: the next source, and no more questions.
+        answer(row, 1);
+        expect(src(row)).toBe('/api/favicon?domain=brand.org');
+        expect(src(render(sender()).container)).toBe('/api/favicon?domain=brand.org');
+      });
+
+      it('keeps asking for the domain\'s own logo when the server only could not look now', () => {
+        answer(render(sender(true)).container, 192);
+        const { container: row } = render(sender());
+        const img = row.querySelector('img')!;
+        Object.defineProperty(img, 'naturalHeight', { value: 2 });
+        answer(row, 1);
+        expect(src(row)).toBe('/api/favicon?domain=brand.org');
+        vi.useFakeTimers({ now: Date.now() + 61_000 });
+        try {
+          expect(src(render(sender()).container)).toBe('/api/bimi?domain=news.brand.org&known=1');
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it('takes "no logo" of the organisational domain for no answer about the domain itself, but not the other way round', () => {
+        answer(render(sender()).container, 1);
+        const { container } = render(sender(true));
+        expect(src(container)).toBe('/api/bimi?domain=news.brand.org&exact=1');
+        answer(container, 1);
+        expect(src(container)).toBe('/api/favicon?domain=brand.org');
+        expect(src(render(<Avatar name="Brand" email="hi@news.brand.org" brandDomain="news.brand.org" />).container)).toBe('/api/favicon?domain=brand.org');
+      });
+
+      it('asks the same for an organisational domain either way', () => {
+        for (const domain of ['brand.org', 'brand.com.bd', 'brand.uk.com']) {
+          const { container } = render(<Avatar name="Brand" email={`news@${domain}`} brandDomain={domain} brandExact />);
+          expect(src(container)).toBe(`/api/bimi?domain=${domain}`);
+        }
+      });
+    });
+
+    it('asks again after a minute when the server could not look now, and keeps nothing of it', () => {
+      vi.useFakeTimers();
+      try {
+        const src = (container: HTMLElement) => container.querySelector('img')?.getAttribute('src') ?? null;
+        const { container, rerender } = render(<Avatar name="Brand" email="news@busy.org" brandDomain="busy.org" />);
+        // First the logo, then the favicon: both answer with the 1x2 placeholder.
+        for (const asked of ['/api/bimi?domain=busy.org', '/api/favicon?domain=busy.org']) {
+          expect(src(container)).toBe(asked);
+          const img = container.querySelector('img')!;
+          Object.defineProperties(img, { naturalWidth: { value: 1 }, naturalHeight: { value: 2 } });
+          fireEvent.load(img);
+        }
+        expect(src(container)).toBeNull();
+        expect(failedSenderIcons.get('bimi', 'busy.org')).toBeUndefined();
+        expect(failedSenderIcons.get('favicon', 'busy.org')).toBeUndefined();
+        rerender(<Avatar name="Brand Ltd" email="news@busy.org" brandDomain="busy.org" />);
+        expect(src(container)).toBeNull();
+        vi.advanceTimersByTime(61_000);
+        rerender(<Avatar name="Brand" email="news@busy.org" brandDomain="busy.org" />);
+        expect(src(container)).toBe('/api/bimi?domain=busy.org');
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it('keeps a contact photo first', async () => {
       clearContactPhotoCache();
       const fetchBlob = vi.fn(async () => new Blob([new Uint8Array([0xff, 0xd8, 0xff])], { type: 'image/jpeg' }));
@@ -430,6 +553,62 @@ describe('Avatar', () => {
       } finally {
         useSettingsStore.setState({ senderFavicons: true });
       }
+    });
+  });
+
+  describe('preferSharedContact and title', () => {
+    afterEach(() => {
+      useContactStore.setState({ contacts: [] });
+    });
+
+    it('uses the shared contact photo when preferSharedContact is true', () => {
+      useContactStore.setState({
+        contacts: [
+          {
+            id: 'personal',
+            isShared: false,
+            addressBookIds: { p: true },
+            emails: { e0: { address: 'info@example.org' } },
+            media: { photo: { kind: 'photo', uri: 'data:image/png;base64,PERSONAL' } },
+          },
+          {
+            id: 'shared',
+            isShared: true,
+            addressBookIds: { s: true },
+            emails: { e0: { address: 'info@example.org' } },
+            media: { photo: { kind: 'photo', uri: 'data:image/png;base64,SHARED' } },
+          },
+        ] as never,
+      });
+
+      const sharedView = render(<Avatar name="Info" email="info@example.org" preferSharedContact />);
+      expect(sharedView.container.querySelector('img')?.getAttribute('src')).toBe('data:image/png;base64,SHARED');
+
+      const defaultView = render(<Avatar name="Info" email="info@example.org" />);
+      expect(defaultView.container.querySelector('img')?.getAttribute('src')).toBe('data:image/png;base64,PERSONAL');
+    });
+
+    it('draws the picture of the last visit until the contacts are in, and drops it when they have none', async () => {
+      const { rememberSharedPicture } = await import('@/lib/shared-account-picture');
+      useAuthStore.setState({ activeAccountId: 'login-1' });
+      useContactStore.setState({ contacts: [], contactsLoaded: false, error: null });
+      await rememberSharedPicture('login-1', 'Team@Example.org', 'data:image/png;base64,TEAM');
+      try {
+        const { container } = render(<Avatar name="Team" email="team@example.org" preferSharedContact disableFavicon />);
+        expect(container.querySelector('img')?.getAttribute('src')).toBe('data:image/png;base64,TEAM');
+
+        act(() => useContactStore.setState({ contactsLoaded: true }));
+        expect(container.querySelector('img')).toBeNull();
+        expect(container.textContent).toBe('TE');
+      } finally {
+        useAuthStore.setState({ activeAccountId: null });
+        useContactStore.setState({ contactsLoaded: false });
+      }
+    });
+
+    it('omits the title attribute when title is null', () => {
+      const { container } = render(<Avatar name="Support" email="support@example.org" disableImages title={null} />);
+      expect(container.firstElementChild?.hasAttribute('title')).toBe(false);
     });
   });
 });

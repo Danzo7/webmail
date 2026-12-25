@@ -8,6 +8,7 @@
 // signed out already writes nothing, so it can't rotate real entries out of
 // the log.
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { cookieJar } from './helpers/mail-admin-rig';
 
 vi.mock('next/server', () => ({
   NextResponse: {
@@ -15,13 +16,7 @@ vi.mock('next/server', () => ({
   },
 }));
 const jar = new Map<string, string>();
-vi.mock('next/headers', () => ({
-  cookies: async () => ({
-    get: (name: string) => (jar.has(name) ? { name, value: jar.get(name)! } : undefined),
-    set: (name: string, value: string) => { jar.set(name, value); },
-    delete: (name: string) => { jar.delete(name); },
-  }),
-}));
+vi.mock('next/headers', () => ({ cookies: async () => cookieJar(jar) }));
 vi.mock('@/lib/logger', () => ({ logger: { warn: vi.fn(), error: vi.fn(), debug: vi.fn(), info: vi.fn() } }));
 const auditLog = vi.hoisted(() => vi.fn(async () => {}));
 vi.mock('@/lib/admin/audit', () => ({ auditLog }));
@@ -105,6 +100,6 @@ describe('sign-out requests and the audit log', () => {
     await signIn('203.0.113.9');
     expect(await signOut('203.0.113.9')).toBe(200);
     expect(logouts()).toBe(1);
-    expect(auditLog).toHaveBeenLastCalledWith('admin.logout', {}, '203.0.113.9');
+    expect(auditLog).toHaveBeenLastCalledWith('admin.logout', {}, '203.0.113.9', { via: 'password' });
   });
 });

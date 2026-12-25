@@ -7,29 +7,15 @@ import { createConfig } from '@/lib/__tests__/fixtures/config';
 // for the account it was replacing, which reset the flags to "not
 // supported" and dropped the fetches it had just started. The switch away
 // snapshotted that cleared state, and every later switch back restored it.
-vi.mock('@/lib/jmap/client', () => {
-  class JMAPClient {
-    constructor(public serverUrl: string, public username: string, public password: string) {}
-    // The test's token is the account's address.
-    static withBearer(serverUrl: string, token: string) { return new JMAPClient(serverUrl, token, ''); }
-    async connect() {}
-    getSessionUsername() { return this.username; }
-    getUsername() { return this.username; }
-    async getIdentities() { return [{ id: 'i', email: this.username, name: this.username, mayDelete: false }]; }
-    getAuthHeader() { return 'Basic eA=='; }
-    onConnectionChange() {}
-    onRateLimit() {}
-    getRateLimitRemainingMs() { return 0; }
+vi.mock('@/lib/jmap/client', async () => {
+  const { TokenLoginClient } = await import('./helpers/login-client');
+  class Client extends TokenLoginClient {
     supportsContacts() { return true; }
-    supportsPrincipals() { return false; }
     supportsVacationResponse() { return true; }
     supportsCalendars() { return true; }
     supportsSieve() { return true; }
-    disconnect() {}
-    getAccountId() { return `acct-${this.username}`; }
   }
-  class RateLimitError extends Error {}
-  return { JMAPClient, RateLimitError };
+  return { JMAPClient: Client };
 });
 vi.mock('@/lib/stalwart/principal', () => ({ fetchPrincipalDisplayName: async () => null }));
 
@@ -101,5 +87,31 @@ it.each(Object.entries(ADD_ACCOUNT))('gives an account added second over %s its 
 
   await useAuthStore.getState().switchAccount(accountB);
   expect(useAuthStore.getState().activeAccountId).toBe(accountB);
+  expect(featureFlags()).toEqual(ALL_ON);
+});
+
+it.each(Object.entries(ADD_ACCOUNT))('keeps the retained login name and feature flags when signing in again over %s', async (kind, signIn) => {
+  expect(await useAuthStore.getState().login(SERVER, 'active@example.com', 'pw', undefined, true)).toBe(true);
+  const activeId = useAuthStore.getState().activeAccountId!;
+  const accountStore = useAccountStore.getState();
+  // The login name differs from the server's primary identity address.
+  const username = kind === 'OAuth' ? 'alias-oauth@example.com' : 'alias-sso@example.com';
+  const targetId = accountStore.addAccount({
+    label: 'Retained account', serverUrl: SERVER, username, authMode: 'oauth',
+    rememberMe: true, displayName: 'B', email: 'b@example.com', lastLoginAt: 1,
+    isConnected: false, hasError: false, isDefault: false,
+  });
+  accountStore.updateAccount(targetId, { awaitingSignIn: true });
+  const slot = accountStore.getAccountById(targetId)!.cookieSlot;
+  sessionStorage.setItem('oauth_reauthenticate_account', targetId);
+
+  expect(await signIn()).toBe(true);
+  expect(useAuthStore.getState().activeAccountId).toBe(targetId);
+  expect(accountStore.getAccountById(targetId)).toMatchObject({ username, cookieSlot: slot });
+  expect(accountStore.getAccountById(targetId)?.awaitingSignIn).not.toBe(true);
+  expect(useAccountStore.getState().accounts).toHaveLength(2);
+  expect(featureFlags()).toEqual(ALL_ON);
+  await useAuthStore.getState().switchAccount(activeId);
+  await useAuthStore.getState().switchAccount(targetId);
   expect(featureFlags()).toEqual(ALL_ON);
 });

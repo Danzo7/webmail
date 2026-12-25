@@ -7,13 +7,14 @@
  * the global one with every matching scope applied on top: domain scopes
  * first, then group scopes, each in list order, the later value winning per
  * key. Features, restrictions and defaults merge per key; the organisation
- * settings per leaf (see mergeOrganisation).
+ * settings per leaf (see mergeOrganisation). A scope's own list of default
+ * sidebar apps replaces Everyone's, as its tag list does.
  *
  * Pure functions: the policy store resolves for the active account, the
  * admin panel's effective-policy view and the tests use the same code.
  */
 
-import type { FeatureGates, SettingRestriction, SettingsPolicy } from './types';
+import type { AdminSidebarApp, FeatureGates, SettingRestriction, SettingsPolicy } from './types';
 import { DEFAULT_FEATURE_GATES } from './types';
 import {
   DEFAULT_ORGANISATION_POLICY,
@@ -24,12 +25,21 @@ import {
   type OrganisationPolicy,
 } from './organisation-policy';
 import { sanitizePolicyDefaults } from './policy-defaults';
+import { sanitizeDefaultSidebarApps } from '@/lib/sidebar-apps';
+import { sameJson } from '@/lib/same-json';
+import { isRecord } from '@/lib/is-record';
+import { getByPath } from '@/lib/get-by-path';
 
 export interface PolicyScopeOverrides {
   features?: Partial<FeatureGates>;
   restrictions?: Record<string, SettingRestriction>;
   defaults?: Record<string, unknown>;
   organisation?: DeepPartial<OrganisationPolicy>;
+  /**
+   * The scope's default sidebar apps (#1806), in place of Everyone's; an
+   * empty list means none. Without it the scope gets Everyone's.
+   */
+  defaultSidebarApps?: AdminSidebarApp[];
 }
 
 export interface PolicyScope {
@@ -71,8 +81,8 @@ export interface ResolvedPolicy {
 
 export const MAX_SCOPES = 200;
 const SCOPE_ID_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
-const DOMAIN_PATTERN_RE = /^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/;
-const GROUP_RE = /^[^\s@]+@[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/;
+export const DOMAIN_PATTERN_RE = /^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/;
+export const GROUP_RE = /^[^\s@]+@[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/;
 /**
  * Gates the server checks itself, for requests it can't tie to a scope
  * (plugin bundles, plugin secrets and approvals, the account list backup).
@@ -85,12 +95,9 @@ export const GLOBAL_ONLY_FEATURES: ReadonlySet<string> = new Set([
   'requirePluginApproval',
   'accountArchiveEnabled',
   'accountArchivePasswordsEnabled',
+  'remoteContentProxyEnabled',
 ]);
 const FEATURE_KEYS = new Set(Object.keys(DEFAULT_FEATURE_GATES).filter((key) => !GLOBAL_ONLY_FEATURES.has(key)));
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === 'object' && !Array.isArray(value);
-}
 
 function isSafeKey(key: string): boolean {
   return key !== '__proto__' && key !== 'constructor' && key !== 'prototype';
@@ -162,6 +169,9 @@ export function sanitizeScopes(raw: unknown): PolicyScope[] {
         restrictions: sanitizeRestrictions(policy.restrictions),
         defaults: sanitizePolicyDefaults(policy.defaults),
         organisation: sanitizeOrganisationPartial(policy.organisation),
+        ...(Array.isArray(policy.defaultSidebarApps)
+          ? { defaultSidebarApps: sanitizeDefaultSidebarApps(policy.defaultSidebarApps) }
+          : {}),
       },
     });
     if (out.length >= MAX_SCOPES) break;
@@ -224,9 +234,8 @@ function organisationLeaves(value: DeepPartial<OrganisationPolicy>): Record<stri
   return out;
 }
 
-function organisationDefaultLeaf(path: string): unknown {
-  const [section, key] = path.split('.');
-  return (DEFAULT_ORGANISATION_POLICY as unknown as Record<string, Record<string, unknown>>)[section]?.[key];
+export function organisationDefaultLeaf(path: string): unknown {
+  return getByPath(DEFAULT_ORGANISATION_POLICY, path);
 }
 
 /**
@@ -237,7 +246,6 @@ export function resolvePolicy(policy: SettingsPolicy, subject: PolicySubject | n
   const scopes = sanitizeScopes(policy.scopes);
   const organisation = sanitizeOrganisationPolicy(policy.organisation);
   const sources: Record<string, PolicySource> = {};
-  const sameJson = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
   recordSources(sources, 'features', { ...(policy.features ?? {}) }, 'global',
     (key, value) => (DEFAULT_FEATURE_GATES as unknown as Record<string, unknown>)[key] === value);
@@ -251,6 +259,8 @@ export function resolvePolicy(policy: SettingsPolicy, subject: PolicySubject | n
   let restrictions = { ...(policy.restrictions ?? {}) };
   let defaults = { ...(policy.defaults ?? {}) };
   let org = organisation;
+  let sidebarApps = policy.defaultSidebarApps;
+  if (sidebarApps?.length) sources.defaultSidebarApps = 'global';
   for (const scope of matched) {
     const o = scope.policy;
     features = { ...features, ...(o.features ?? {}) };
@@ -261,11 +271,31 @@ export function resolvePolicy(policy: SettingsPolicy, subject: PolicySubject | n
     recordSources(sources, 'restrictions', o.restrictions ?? {}, scope.id, () => false);
     recordSources(sources, 'defaults', o.defaults ?? {}, scope.id, () => false);
     recordSources(sources, 'organisation', organisationLeaves(o.organisation ?? {}), scope.id, () => false);
+    if (o.defaultSidebarApps) {
+      sidebarApps = o.defaultSidebarApps;
+      sources.defaultSidebarApps = scope.id;
+    }
   }
 
-  const effective: SettingsPolicy = { ...policy, features, restrictions, defaults, organisation: org };
+  const effective: SettingsPolicy = {
+    ...policy, features, restrictions, defaults, organisation: org,
+    ...(sidebarApps !== undefined ? { defaultSidebarApps: sidebarApps } : {}),
+  };
   delete effective.scopes;
   return { policy: effective, matched: matched.map((scope) => scope.id), sources };
+}
+
+/**
+ * Everyone's default sidebar apps and each scope's own list. The server
+ * can't tell whose page it is answering, so the CSP and Permissions-Policy
+ * allow the inline apps of all of them.
+ */
+export function defaultSidebarAppLists(policy: Pick<SettingsPolicy, 'defaultSidebarApps' | 'scopes'>): AdminSidebarApp[][] {
+  const lists = [policy.defaultSidebarApps ?? []];
+  for (const scope of policy.scopes ?? []) {
+    if (Array.isArray(scope?.policy?.defaultSidebarApps)) lists.push(scope.policy.defaultSidebarApps);
+  }
+  return lists;
 }
 
 /**

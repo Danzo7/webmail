@@ -1,6 +1,9 @@
 import type { Email, Mailbox } from '@/lib/jmap/types';
 import type { FilterAction, FilterCondition, FilterRule } from '@/lib/jmap/sieve-types';
 import { hasPeriod } from '@/lib/sieve/period';
+import { singleLine, valueList } from '@/lib/sieve/strings';
+import { subjectPrefixStripper } from '@/lib/subject-prefix';
+import { comparableAddress } from '@/lib/rfc5322-mailbox';
 
 /**
  * Rules made from a message: "Always move messages from Anna to…", "Block
@@ -36,13 +39,11 @@ export interface QuickRuleSubject {
   domain: string | null;
   /** The one List-Id every message carries. */
   listId: string | null;
+  /** True when a source message was kept out of Junk only via address-book / trusted-reply override (#2076). */
+  includeSpam?: boolean;
 }
 
 export type Translate = (key: string, values?: Record<string, string | number>) => string;
-
-export function normalizeAddress(address: string | null | undefined): string {
-  return (address ?? '').trim().toLowerCase();
-}
 
 export function addressDomain(address: string): string | null {
   const at = address.lastIndexOf('@');
@@ -51,16 +52,26 @@ export function addressDomain(address: string): string | null {
 }
 
 /**
+ * An address a rule can compare: its local part a run of plain characters or
+ * one quoted string without escapes, its domain a name or an address in
+ * brackets. What a header claims to be an address can hold anything.
+ */
+const RULE_ADDRESS =
+  // eslint-disable-next-line no-control-regex
+  /^(?:[^\s"\\<>()[\]:;,@\x00-\x1f\x7f]+|"[^"\\\x00-\x1f\x7f]*")@(?:[^\s"\\<>()[\]:;,@\x00-\x1f\x7f]+|\[[a-z0-9.:]+\])$/i;
+
+/**
  * Every distinct sender of `emails`, compared case-insensitively, with the
  * first display name seen for each. The user's own addresses are dropped: a
- * rule against yourself would file your own replies away.
+ * rule against yourself would file your own replies away. So is a sender
+ * that isn't an address.
  */
 export function collectSenders(emails: Array<Pick<Email, 'from'>>, ownAddresses: ReadonlySet<string>): RuleSender[] {
   const byAddress = new Map<string, RuleSender>();
   for (const email of emails) {
     for (const from of email.from ?? []) {
-      const address = normalizeAddress(from.email);
-      if (!address || !address.includes('@') || ownAddresses.has(address)) continue;
+      const address = comparableAddress(from.email);
+      if (!RULE_ADDRESS.test(address) || ownAddresses.has(address)) continue;
       const existing = byAddress.get(address);
       const name = from.name?.trim() || undefined;
       if (!existing) byAddress.set(address, { email: address, ...(name ? { name } : {}) });
@@ -92,7 +103,7 @@ export function extractListId(raw: unknown): string | null {
   if (typeof value !== 'string') return null;
   const bracketed = value.match(/<([^<>]+)>\s*$/);
   const id = (bracketed ? bracketed[1] : value).trim();
-  if (!id || /\s/.test(id)) return null;
+  if (!id || /[\s\\]/.test(id)) return null;
   return id;
 }
 
@@ -126,17 +137,27 @@ export function headerValue(headers: Email['headers'], name: string): string | s
   return undefined;
 }
 
-const SUBJECT_PREFIX = /^\s*(?:re|fwd?|aw|wg)\s*(?:\[\d+\])?\s*:\s*/i;
+const SPAM_BYPASS_REASON = /\breason\s*=\s*(?:card-exists|trusted-reply)\b/i;
+
+/**
+ * True when an `X-Spam-Status` header indicates Stalwart kept a spam-scoring
+ * message out of Junk because the sender is in the address book (`card-exists`)
+ * or answers the user's own mail (`trusted-reply`). Sieve runs before that
+ * override, so move/copy rules must set `includeSpam` to file such mail (#2076).
+ */
+export function isSpamBypassedStatus(raw: unknown): boolean {
+  const values = Array.isArray(raw) ? raw : [raw];
+  return values.some((value) => {
+    const line = unfoldHeader(value);
+    return !!line && SPAM_BYPASS_REASON.test(line);
+  });
+}
+
+const withoutPrefixes = subjectPrefixStripper('re|fwd?|aw|wg');
 
 /** The subject without its reply/forward prefixes (Re:, Fwd:, AW:, WG:). */
 export function stripSubjectPrefixes(subject: string | null | undefined): string {
-  let s = (subject ?? '').trim();
-  let previous;
-  do {
-    previous = s;
-    s = s.replace(SUBJECT_PREFIX, '');
-  } while (s !== previous);
-  return s.trim();
+  return withoutPrefixes((subject ?? '').trim()).trim();
 }
 
 /**
@@ -216,10 +237,12 @@ export function buildPresetRule(
 ): FilterRule {
   const sender = senderNameFor(subject.senders, t);
   const base = { id, enabled: true, matchType: 'all' as const, stopProcessing: true };
+  const spamOpt = subject.includeSpam ? { includeSpam: true as const } : {};
   switch (preset.kind) {
     case 'move_sender':
       return {
         ...base,
+        ...spamOpt,
         name: t('quick_rule_names.move_sender', { sender, folder: preset.mailbox.name }),
         conditions: [senderCondition(subject.senders)],
         actions: [moveAction(preset.mailbox)],
@@ -227,6 +250,7 @@ export function buildPresetRule(
     case 'move_domain':
       return {
         ...base,
+        ...spamOpt,
         name: t('quick_rule_names.move_domain', { domain: subject.domain ?? '', folder: preset.mailbox.name }),
         conditions: [domainCondition(subject.domain ?? '')],
         actions: [moveAction(preset.mailbox)],
@@ -234,6 +258,7 @@ export function buildPresetRule(
     case 'move_list':
       return {
         ...base,
+        ...spamOpt,
         name: t('quick_rule_names.move_list', { list: subject.listId ?? '', folder: preset.mailbox.name }),
         conditions: [listIdCondition(subject.listId ?? '')],
         actions: [moveAction(preset.mailbox)],
@@ -268,7 +293,12 @@ export function buildPresetRule(
  * The rule "Create rule…" opens with: From = the senders, one Move with no
  * folder chosen yet, stop after it.
  */
-export function buildPrefillRule(subject: QuickRuleSubject, t: Translate, id: string): FilterRule {
+export function buildPrefillRule(
+  subject: QuickRuleSubject,
+  t: Translate,
+  id: string,
+  options: { fromSpam?: boolean } = {},
+): FilterRule {
   const hasSenders = subject.senders.length > 0;
   return {
     id,
@@ -280,6 +310,7 @@ export function buildPrefillRule(subject: QuickRuleSubject, t: Translate, id: st
     conditions: hasSenders ? [senderCondition(subject.senders)] : [],
     actions: [{ type: 'move', value: '' }],
     stopProcessing: true,
+    ...(options.fromSpam || subject.includeSpam ? { includeSpam: true } : {}),
   };
 }
 
@@ -311,7 +342,7 @@ export function addSendersToRule(
   senders: RuleSender[],
 ): { rule: FilterRule; added: string[] } {
   const addresses = [...new Set(senders
-    .map(sender => normalizeAddress(sender.email))
+    .map(sender => comparableAddress(sender.email))
     .filter(address => address.includes('@')))];
   if (addresses.length === 0 || !takesSenders(rule)) return { rule, added: [] };
 
@@ -348,10 +379,6 @@ export function replaceOrInsertRule(rules: FilterRule[], rule: FilterRule): Filt
   return rules.some(r => r.id === rule.id)
     ? rules.map(r => (r.id === rule.id ? rule : r))
     : insertRuleAtTop(rules, rule);
-}
-
-function valueList(value: string | string[]): string[] {
-  return (Array.isArray(value) ? value : [value]).filter(v => typeof v === 'string' && v.length > 0);
 }
 
 function sameConditionKind(a: FilterCondition, b: FilterCondition): boolean {
@@ -429,11 +456,15 @@ export function applyQuickRule(rules: FilterRule[], candidate: FilterRule): Quic
     known.add(key);
     added.push(value);
   }
-  if (added.length === 0) return { kind: 'covered', rule: target };
+  const enableSpam = !!candidate.includeSpam && !target.includeSpam;
+  if (added.length === 0 && !enableSpam) return { kind: 'covered', rule: target };
 
   const merged: FilterRule = {
     ...target,
-    conditions: [{ ...target.conditions[0], value: [...existing, ...added] }],
+    conditions: added.length > 0
+      ? [{ ...target.conditions[0], value: [...existing, ...added] }]
+      : target.conditions,
+    ...(enableSpam ? { includeSpam: true } : {}),
   };
   return {
     kind: 'merged',
@@ -441,7 +472,9 @@ export function applyQuickRule(rules: FilterRule[], candidate: FilterRule): Quic
     rule: merged,
     added: {
       ...merged,
-      conditions: [{ ...merged.conditions[0], value: added.length === 1 ? added[0] : added }],
+      conditions: added.length > 0
+        ? [{ ...merged.conditions[0], value: added.length === 1 ? added[0] : added }]
+        : [{ ...merged.conditions[0], value: condition.value }],
     },
   };
 }
@@ -450,8 +483,6 @@ export function applyQuickRule(rules: FilterRule[], candidate: FilterRule): Quic
 export interface RuleAccountInfo {
   /** Identifies the login + JMAP account, so a selection can be compared. */
   key: string;
-  /** A shared or group account: its filters are not the user's to set. */
-  shared: boolean;
   supportsSieve: boolean;
 }
 
@@ -467,7 +498,7 @@ export function rulesMenuAvailability(accounts: Array<RuleAccountInfo | null>): 
   const known = accounts as RuleAccountInfo[];
   if (new Set(known.map(a => a.key)).size > 1) return 'cross_account';
   const [account] = known;
-  if (account.shared || !account.supportsSieve) return 'hidden';
+  if (!account.supportsSieve) return 'hidden';
   return 'available';
 }
 
@@ -528,7 +559,9 @@ export function buildSuggestions(
     }
   }
 
-  const topic = stripSubjectPrefixes(anchor.subject);
+  // A subject can carry line breaks (an encoded word may hold any byte); the
+  // header the rule compares with has none.
+  const topic = stripSubjectPrefixes(singleLine(anchor.subject ?? ''));
   if (topic) {
     suggestions.push({
       id: 'subject',
@@ -542,14 +575,14 @@ export function buildSuggestions(
     suggestions.push({ id: 'list', label: t('suggest_list'), condition: listIdCondition(subject.listId) });
   }
 
-  const isOwn = (a: { email?: string | null }) => ownAddresses.has(normalizeAddress(a.email));
+  const isOwn = (a: { email?: string | null }) => ownAddresses.has(comparableAddress(a.email));
   const inTo = (anchor.to ?? []).find(isOwn);
   const inCc = inTo ? undefined : (anchor.cc ?? []).find(isOwn);
   const delivered = inTo ?? inCc;
   const recipient = delivered
-    ? (mainAddresses.has(normalizeAddress(delivered.email)) ? null : { field: inTo ? 'to' as const : 'cc' as const, address: normalizeAddress(delivered.email) })
+    ? (mainAddresses.has(comparableAddress(delivered.email)) ? null : { field: inTo ? 'to' as const : 'cc' as const, address: comparableAddress(delivered.email) })
     : (() => {
-        const first = (anchor.to ?? []).map(a => normalizeAddress(a.email)).find(a => a.includes('@'));
+        const first = (anchor.to ?? []).map(a => comparableAddress(a.email)).find(a => a.includes('@'));
         return first ? { field: 'to' as const, address: first } : null;
       })();
   if (recipient) {

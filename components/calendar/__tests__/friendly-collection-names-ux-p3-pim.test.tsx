@@ -6,23 +6,18 @@ import { EventModal } from '../event-modal';
 import { CalendarSearchResults } from '../calendar-search';
 import { ContactDuplicatesView } from '@/components/contacts/contact-duplicates-view';
 import type { AddressBook, Calendar, CalendarEvent, ContactCard } from '@/lib/jmap/types';
+import { SilentIntersectionObserver } from './helpers/intersection-observer';
 
 // pim-p2-3, pim-p3-5: Stalwart names a new account's calendar and address book
 // "Stalwart Calendar (<address>)" and "Stalwart Address Book (<address>)". Every
 // view says "Calendar" and "Contacts" instead (one helper, useCollectionNames),
 // in visible text and in screen-reader names alike.
 
-vi.mock('../participant-availability', () => ({ ParticipantAvailability: () => null }));
 vi.mock('@/hooks/use-display-date-formatter', () => ({
   useDisplayDateFormatter: () => ({ dateTime: (d: Date) => d.toISOString().slice(0, 10) }),
 }));
 
-class FakeIntersectionObserver {
-  observe() {}
-  disconnect() {}
-  unobserve() {}
-}
-globalThis.IntersectionObserver = FakeIntersectionObserver as unknown as typeof IntersectionObserver;
+globalThis.IntersectionObserver = SilentIntersectionObserver as unknown as typeof IntersectionObserver;
 
 const calendar = {
   id: 'cal', name: 'Stalwart Calendar (sam@example.org)', color: '#123456', isDefault: true,

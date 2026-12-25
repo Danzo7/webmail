@@ -18,7 +18,6 @@ import { dayLabelsByDate, resetDayLabels } from '../plugin-sandbox/day-labels';
 import { allPages, resetPages } from '../plugin-sandbox/pages';
 import { onPanelRequest, resetPanelRequests } from '../plugin-sandbox/panel-requests';
 import { onPageNavigation, resetPageNavigation } from '../plugin-sandbox/page-navigation';
-import { onOpenTask, resetOpenTask } from '../plugin-sandbox/open-task';
 import { useCalendarStore } from '@/stores/calendar-store';
 import { useSettingsStore } from '@/stores/settings-store';
 import type { StreamSink } from '../plugin-sandbox/proxy-client';
@@ -111,6 +110,14 @@ describe('ui.setActions', () => {
     }
   });
 
+  it('takes primary as true or false and keeps it', () => {
+    expect(checkActions([{ id: 'x', label: 'X', primary: true }])[0].primary).toBe(true);
+    expect(checkActions([{ id: 'x', label: 'X' }])[0]).not.toHaveProperty('primary');
+    for (const primary of [1, 'yes', null]) {
+      expect(() => checkActions([{ id: 'x', label: 'X', primary }])).toThrow(/primary must be true or false/);
+    }
+  });
+
   it('takes pressed as true or false', () => {
     expect(checkActions([{ id: 'x', label: 'X', pressed: true }])[0].pressed).toBe(true);
     // false is kept: the button is a toggle that is off.
@@ -154,6 +161,45 @@ describe('day labels and pages', () => {
     await expect(dispatchApiCall(plugin({ permissions: ['ui:app-page'] }), 'ui.setPages', [[{ id: 'A B', title: 'x' }]])).rejects.toThrow(/id/);
   });
 
+  describe('page counts', () => {
+    const paged = plugin({ permissions: ['ui:app-page'] });
+    const badgeOf = (id: string) => allPages().find((p) => p.id === id)?.badge;
+
+    it('takes a count with the pages, 0 as none', async () => {
+      await dispatchApiCall(paged, 'ui.setPages', [[{ id: 'calls', title: 'Calls', badge: 2 }, { id: 'files', title: 'Files', badge: 0 }]]);
+      expect(badgeOf('calls')).toBe(2);
+      expect(allPages().find((p) => p.id === 'files')).not.toHaveProperty('badge');
+      for (const bad of [-1, 1.5, '2', Number.NaN, Infinity]) {
+        await expect(dispatchApiCall(paged, 'ui.setPages', [[{ id: 'calls', title: 'Calls', badge: bad }]])).rejects.toThrow(/badge/);
+      }
+    });
+
+    it('changes one page\'s count without declaring the pages again', async () => {
+      await dispatchApiCall(paged, 'ui.setPages', [[{ id: 'calls', title: 'Calls', icon: 'phone' }, { id: 'files', title: 'Files', badge: 4 }]]);
+      const before = allPages();
+
+      await dispatchApiCall(paged, 'ui.setPageBadge', ['calls', 3]);
+      expect(badgeOf('calls')).toBe(3);
+      expect(badgeOf('files')).toBe(4);
+      expect(allPages().find((p) => p.id === 'calls')).toMatchObject({ title: 'Calls', icon: 'phone' });
+      expect(allPages()).not.toBe(before);
+
+      await dispatchApiCall(paged, 'ui.setPageBadge', ['calls', null]);
+      expect(allPages().find((p) => p.id === 'calls')).not.toHaveProperty('badge');
+      await dispatchApiCall(paged, 'ui.setPageBadge', ['files', 0]);
+      expect(badgeOf('files')).toBeUndefined();
+    });
+
+    it('needs ui:app-page and one of the plugin\'s own pages', async () => {
+      await dispatchApiCall(paged, 'ui.setPages', [[{ id: 'calls', title: 'Calls' }]]);
+      await expect(dispatchApiCall(plugin(), 'ui.setPageBadge', ['calls', 1])).rejects.toThrow(/lacks permission/);
+      await expect(dispatchApiCall(plugin({ id: 'p2', permissions: ['ui:app-page'] }), 'ui.setPageBadge', ['calls', 1])).rejects.toThrow(/not a page of this plugin/);
+      await expect(dispatchApiCall(paged, 'ui.setPageBadge', ['other', 1])).rejects.toThrow(/not a page of this plugin/);
+      await expect(dispatchApiCall(paged, 'ui.setPageBadge', ['calls', -2])).rejects.toThrow(/badge/);
+      expect(badgeOf('calls')).toBeUndefined();
+    });
+  });
+
   describe('ui.openPage', () => {
     const paged = plugin({ permissions: ['ui:app-page'] });
     const seen: string[] = [];
@@ -188,31 +234,6 @@ describe('day labels and pages', () => {
 
     it('answers false while nothing can move the tab', async () => {
       await expect(dispatchApiCall(paged, 'ui.openPage', ['files'])).resolves.toBe(false);
-    });
-  });
-
-  describe('ui.openTask', () => {
-    beforeEach(() => { resetOpenTask(); });
-
-    it('opens the task in the calendar\'s editor and says whether it did', async () => {
-      const seen: string[] = [];
-      onOpenTask((id) => { seen.push(id); return id === 't1'; });
-      const tasky = plugin({ id: 'ot1', permissions: ['ui:tasks'] });
-      await expect(dispatchApiCall(tasky, 'ui.openTask', ['t1'])).resolves.toBe(true);
-      await expect(dispatchApiCall(plugin({ id: 'ot1', permissions: ['tasks:read'] }), 'ui.openTask', ['gone'])).resolves.toBe(false);
-      expect(seen).toEqual(['t1', 'gone']);
-    });
-
-    it('answers false while no calendar is on screen', async () => {
-      await expect(dispatchApiCall(plugin({ id: 'ot2', permissions: ['ui:tasks'] }), 'ui.openTask', ['t1'])).resolves.toBe(false);
-    });
-
-    it('needs ui:tasks or tasks:read and a task id', async () => {
-      const seen: string[] = [];
-      onOpenTask((id) => { seen.push(id); return true; });
-      await expect(dispatchApiCall(plugin({ id: 'ot3', permissions: ['calendar:read'] }), 'ui.openTask', ['t1'])).rejects.toThrow(/lacks permission/);
-      await expect(dispatchApiCall(plugin({ id: 'ot3', permissions: ['ui:tasks'] }), 'ui.openTask', [42])).rejects.toThrow(/taskId/);
-      expect(seen).toEqual([]);
     });
   });
 

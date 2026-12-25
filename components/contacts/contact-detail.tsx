@@ -3,17 +3,17 @@
 import { useEffect, useRef, useMemo } from "react";
 import { useLocale, useTranslations } from "next-intl";
 import { contactDateParts, formatContactDate } from "@/lib/contact-dates";
-import { Mail, Phone, Building, MapPin, StickyNote, Pencil, BookUser, Copy, Send, Globe, Cake, KeyRound, Users, Briefcase, Heart, Languages, Calendar, UserCircle, MoreVertical, Printer, X } from "@/components/icons";
+import { Mail, Phone, Building, MapPin, StickyNote, Pencil, Users, UsersGroup, Copy, Globe, Cake, KeyRound, Briefcase, Heart, Languages, Calendar, UserCircle, MoreVertical, Printer, X } from "@/components/icons";
+import { copyWithToast } from "@/lib/clipboard";
 import { Avatar } from "@/components/ui/avatar";
 import { MailtoLink } from "@/components/ui/mailto-link";
 import { Button } from "@/components/ui/button";
-import { cn } from "@/lib/utils";
+import { cn } from "@/lib/cn";
 import { formatAddressLines } from "@/lib/address-format";
 import type { ContactCard, AnniversaryDate } from "@/lib/jmap/types";
 import { getContactDisplayName, getContactPrimaryEmail, getContactPhotoRef, useContactStore } from "@/stores/contact-store";
 import { findRelatedContact, looksLikeCardUid } from "@/lib/contact-related";
 import { ContactActivity } from "./contact-activity";
-import { toast } from "@/stores/toast-store";
 import { useSettingsStore } from "@/stores/settings-store";
 import { ContactContextMenu } from "./contact-context-menu";
 import { useContextMenu } from "@/hooks/use-context-menu";
@@ -23,6 +23,9 @@ import { PluginSlot } from "@/components/plugins/plugin-slot";
 import { contactHooks } from "@/lib/plugin-hooks";
 import { contactToView } from "@/lib/plugin-projection";
 import { gateLinkClick } from "@/lib/plugin-hook-result";
+import { contactKeywordNames } from "@/lib/contacts/keywords";
+import { genderText } from "@/lib/contacts/gender";
+import { groupsOfContact } from "@/lib/contacts/merge";
 
 interface ContactDetailProps {
   contact: ContactCard | null;
@@ -31,6 +34,8 @@ interface ContactDetailProps {
   onAddToGroup?: () => void;
   /** "Merge with…" in the ⋮. */
   onMergeWith?: () => void;
+  /** "Copy to new contact" in the ⋮. */
+  onCopyToNew?: () => void;
   /** Move to another address book; undefined where there is none to move to. */
   onMoveTo?: () => void;
   /** Compose an email to this contact in the app (no OS mailto handoff). */
@@ -39,10 +44,11 @@ interface ContactDetailProps {
   onPrint?: () => void;
   /** Show another contact: a related contact's name leads to its card. */
   onOpenContact?: (contactId: string) => void;
+  /** Show a group the contact is in, as its name in the sidebar does. */
+  onOpenGroup?: (groupId: string) => void;
   /** Take an entry out of Related Contacts; offered for one that names no card. */
   onRemoveRelated?: (key: string) => void;
   isMobile?: boolean;
-  className?: string;
   /** In an address book shared read-only: no Edit, Move or Delete. */
   readOnly?: boolean;
 }
@@ -65,9 +71,11 @@ const PHONE_FEATURE_LABEL_KEYS: Record<string, string> = {
   text: "form.phone_text",
 };
 
+// "voice" is left out: the row's phone icon already says it ("Work", not
+// "Work · Phone"). A phone with nothing else falls back to "Phone".
 function formatPhoneFeatures(features: Record<string, boolean> | undefined, label: (key: string) => string): string {
   if (!features) return "";
-  return Object.keys(features).filter(k => features[k]).map(label).join(", ");
+  return Object.keys(features).filter(k => features[k] && k !== "voice").map(label).join(", ");
 }
 
 function getCompletedYears(dateInput: AnniversaryDate): number | null {
@@ -85,7 +93,7 @@ function getCompletedYears(dateInput: AnniversaryDate): number | null {
 }
 
 
-export function ContactDetail({ contact, onEdit, onDelete, onAddToGroup, onMergeWith, onMoveTo, onCompose, onPrint, onOpenContact, onRemoveRelated, isMobile, className, readOnly = false }: ContactDetailProps) {
+export function ContactDetail({ contact, onEdit, onDelete, onAddToGroup, onMergeWith, onCopyToNew, onMoveTo, onCompose, onPrint, onOpenContact, onOpenGroup, onRemoveRelated, isMobile, readOnly = false }: ContactDetailProps) {
   // Related contacts are stored by uid and shown by name (#1578).
   const loadedContacts = useContactStore((s) => s.contacts);
   // Until the list is in, a uid no loaded card has may still be a contact.
@@ -117,10 +125,10 @@ export function ContactDetail({ contact, onEdit, onDelete, onAddToGroup, onMerge
 
   if (!contact) {
     return (
-      <div className={cn("relative flex flex-col items-center justify-center h-full text-muted-foreground", className)}>
+      <div className={"relative flex flex-col items-center justify-center h-full text-muted-foreground"}>
         {/* The window's controls lie over this end, and its empty top is something to drag by. */}
         <div aria-hidden="true" data-window-top-row="" className="absolute inset-x-0 top-0 h-14" />
-        <BookUser className="w-16 h-16 mb-4 opacity-20" />
+        <Users className="w-12 h-12 mb-4 opacity-20" stroke={1.5} />
         <p className="text-sm">{t("detail.no_contact_selected")}</p>
       </div>
     );
@@ -140,7 +148,9 @@ export function ContactDetail({ contact, onEdit, onDelete, onAddToGroup, onMerge
   const jobTitles = titles.filter(t => t.kind !== "role");
   const onlineServices = contact.onlineServices ? Object.values(contact.onlineServices) : [];
   const anniversaries = contact.anniversaries ? Object.values(contact.anniversaries) : [];
-  const keywords = contact.keywords ? Object.keys(contact.keywords).filter(k => contact.keywords![k]) : [];
+  const keywords = contactKeywordNames(contact.keywords);
+  const memberOf = contact.kind === "group" ? [] : groupsOfContact(loadedContacts.filter((c) => c.kind === "group"), contact)
+    .sort((a, b) => getContactDisplayName(a).localeCompare(getContactDisplayName(b), locale));
 
   const relatedTo = contact.relatedTo ? Object.entries(contact.relatedTo) : [];
   const preferredLanguages = contact.preferredLanguages ? Object.values(contact.preferredLanguages) : [];
@@ -158,7 +168,7 @@ export function ContactDetail({ contact, onEdit, onDelete, onAddToGroup, onMerge
   const hasPersonal = anniversaries.length > 0 || personalInfo.length > 0 || hasGender || preferredLanguages.length > 0;
 
   return (
-    <div className={cn("flex flex-col h-full overflow-y-auto", className)}>
+    <div className={"flex flex-col h-full overflow-y-auto"}>
       <div data-window-top-row="" className={cn("border-b border-border", isMobile ? "px-4 py-4" : "px-6 py-6")}>
         <div className={cn("flex gap-4", isMobile ? "flex-col" : "flex-wrap items-start justify-between")}>
           <div className={cn("flex items-center gap-4 min-w-0 flex-1", !isMobile && "basis-60")}>
@@ -167,10 +177,10 @@ export function ContactDetail({ contact, onEdit, onDelete, onAddToGroup, onMerge
               {/* A long name takes two lines, then ends in "…" with the whole name on hover. */}
               <h2 title={name || undefined} className={cn("font-semibold line-clamp-2 break-words", isMobile ? "text-lg" : "text-xl")}>{name || "-"}</h2>
               {hasNickname && (
-                <p className="text-sm text-muted-foreground truncate">&ldquo;{nicknames.map(n => n.name).join(", ")}&rdquo;</p>
+                <p className="text-sm text-muted-foreground truncate" title={nicknames.map(n => n.name).join(", ")}>&ldquo;{nicknames.map(n => n.name).join(", ")}&rdquo;</p>
               )}
               {subtitleParts.length > 0 && (
-                <p className="text-sm text-muted-foreground truncate">{subtitleParts.join(" · ")}</p>
+                <p className="text-sm text-muted-foreground truncate" title={subtitleParts.join(" · ")}>{subtitleParts.join(" · ")}</p>
               )}
             </div>
           </div>
@@ -178,13 +188,15 @@ export function ContactDetail({ contact, onEdit, onDelete, onAddToGroup, onMerge
           <div className="flex items-center gap-1.5 max-w-full flex-wrap">
             {email && onCompose && (
               <Button variant="outline" size="xs" onClick={onCompose} className="gap-1.5 touch-manipulation">
-                <Send />
+                <Mail />
                 {t("detail.compose_email")}
               </Button>
             )}
             {phone && (
               <a
                 href={`tel:${phone}`}
+                data-button="outline"
+                data-button-size="xs"
                 className="inline-flex items-center justify-center gap-1.5 rounded-md font-medium h-8 px-2.5 text-sm border border-input bg-background hover:bg-accent hover:text-accent-foreground transition-colors touch-manipulation"
               >
                 <Phone className="w-4 h-4" />
@@ -231,6 +243,7 @@ export function ContactDetail({ contact, onEdit, onDelete, onAddToGroup, onMerge
                 onDelete={onDelete}
                 onAddToGroup={onAddToGroup}
                 onMergeWith={onMergeWith}
+                onCopyToNew={onCopyToNew}
                 onMoveTo={onMoveTo}
               />
             )}
@@ -255,7 +268,7 @@ export function ContactDetail({ contact, onEdit, onDelete, onAddToGroup, onMerge
                         title={t("detail.compose_email")}
                         aria-label={t("detail.compose_email")}
                       >
-                        <Send className="w-3.5 h-3.5 text-muted-foreground" />
+                        <Mail className="w-3.5 h-3.5 text-muted-foreground" />
                       </MailtoLink>
                       <CopyButton value={e.address} label={t("detail.copy_email")} successMsg={t("detail.copied")} failMsg={t("detail.copy_failed")} />
                     </RowActions>
@@ -330,7 +343,7 @@ export function ContactDetail({ contact, onEdit, onDelete, onAddToGroup, onMerge
                   <div className="text-sm">
                     {o.name}
                     {o.units && o.units.length > 0 && (
-                      <span className="text-muted-foreground"> · {o.units.map(u => u.name).join(", ")}</span>
+                      <span className="text-muted-foreground">{o.name ? " · " : ""}{o.units.map(u => u.name).join(", ")}</span>
                     )}
                   </div>
                 </FieldRow>
@@ -369,7 +382,7 @@ export function ContactDetail({ contact, onEdit, onDelete, onAddToGroup, onMerge
                 <FieldRow icon={UserCircle} label={t("detail.gender")}>
                   <div className="text-sm">
                     {contact.speakToAs?.grammaticalGender && (
-                      <span>{t(`detail.gender_${contact.speakToAs.grammaticalGender}`, { defaultValue: contact.speakToAs.grammaticalGender })}</span>
+                      <span>{genderText(contact.speakToAs.grammaticalGender, t)}</span>
                     )}
                     {contact.speakToAs?.pronouns && (() => {
                       const firstPronoun = Object.values(contact.speakToAs!.pronouns!)[0]?.pronouns;
@@ -410,6 +423,33 @@ export function ContactDetail({ contact, onEdit, onDelete, onAddToGroup, onMerge
                   {kw}
                 </span>
               ))}
+            </div>
+          </Section>
+        )}
+
+        {/* The groups the contact is in; each opens the group (#1881). */}
+        {memberOf.length > 0 && (
+          <Section title={t("detail.groups")}>
+            <div className="flex flex-wrap gap-1.5">
+              {memberOf.map((group) => {
+                const groupName = getContactDisplayName(group);
+                return onOpenGroup ? (
+                  <button
+                    key={group.id}
+                    type="button"
+                    onClick={() => onOpenGroup(group.id)}
+                    className="inline-flex items-center gap-1 text-xs px-2 py-1 rounded-full bg-muted text-foreground hover:bg-muted/70 transition-colors touch-manipulation"
+                  >
+                    <UsersGroup className="w-3 h-3" />
+                    {groupName}
+                  </button>
+                ) : (
+                  <span key={group.id} className="inline-flex items-center gap-1 text-xs px-2 py-1 rounded-full bg-muted text-foreground">
+                    <UsersGroup className="w-3 h-3" />
+                    {groupName}
+                  </span>
+                );
+              })}
             </div>
           </Section>
         )}
@@ -533,7 +573,7 @@ export function ContactDetail({ contact, onEdit, onDelete, onAddToGroup, onMerge
           <PluginSlot name="contact-detail-section" className="w-full py-6" extraProps={pluginContactProps} />
         )}
 
-        <ContactActivity contact={contact} />
+        <div className="@container"><ContactActivity contact={contact} /></div>
 
         {(contact.created || contact.updated) && (
           <div className="py-4 text-xs text-muted-foreground space-y-1">
@@ -551,9 +591,9 @@ function formatContexts(contexts: Record<string, boolean> | undefined, label: (k
   return Object.keys(contexts).filter(k => contexts[k]).map(label).join(", ");
 }
 
-export function Section({ title, children, className }: { title: string; children: React.ReactNode; className?: string }) {
+export function Section({ title, children }: { title: string; children: React.ReactNode }) {
   return (
-    <section className={cn("py-6", className)}>
+    <section className={"py-6"}>
       <h3 className="text-xs font-semibold text-muted-foreground mb-3">{title}</h3>
       {children}
     </section>
@@ -582,18 +622,11 @@ function RowActions({ children }: { children: React.ReactNode }) {
   );
 }
 
-function CopyButton({ value, label, successMsg, failMsg, className }: { value: string; label: string; successMsg: string; failMsg: string; className?: string }) {
+function CopyButton({ value, label, successMsg, failMsg }: { value: string; label: string; successMsg: string; failMsg: string }) {
   return (
     <button
-      onClick={async () => {
-        try {
-          await navigator.clipboard.writeText(value);
-          toast.success(successMsg);
-        } catch {
-          toast.error(failMsg);
-        }
-      }}
-      className={cn("p-1.5 rounded hover:bg-muted transition-colors touch-manipulation", className)}
+      onClick={() => void copyWithToast(value, { copied: successMsg, failed: failMsg })}
+      className={"p-1.5 rounded hover:bg-muted transition-colors touch-manipulation"}
       title={label}
       aria-label={label}
     >

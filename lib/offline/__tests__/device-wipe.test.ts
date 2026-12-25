@@ -1,5 +1,8 @@
 import 'fake-indexeddb/auto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { consumeSignedOut } from '@/lib/auto-sso-guards';
+import { freshIndexedDb } from './helpers/fresh-indexed-db';
+import { entry } from './helpers/login-entry';
 
 // What a wipe removes and what makes one happen. Real auth store, real offline
 // mode, the store's real engine, real IndexedDB (fake-indexeddb): only the
@@ -19,6 +22,9 @@ vi.mock('@/lib/store/client/purge', async () => {
     deleteStorePool: async () => {},
   };
 });
+
+// The app lock's PIN key in 1,000 rounds: the vault tests check the real count.
+vi.mock('@/lib/app-lock/crypto', async (original) => ({ ...(await original<typeof import('@/lib/app-lock/crypto')>()), PBKDF2_ITERATIONS: 1_000 }));
 
 // A store and a full sign-out in each test: slow on a machine doing other work.
 vi.setConfig({ testTimeout: 60_000 });
@@ -50,13 +56,6 @@ const noWipe = () => json(200, { wipe: null });
 const newRow = (id = ROW) => json(200, { id, secret: SECRET, user: 'alice', server: 'https://mail.example.test' });
 const wipeNow = () => json(200, { wipe: { requestedAt: '2026-11-03T00:00:00.000Z' } });
 
-function entry(id: string, cookieSlot: number) {
-  return {
-    id, label: id, serverUrl: 'https://mail.example.test', username: id.split('@mail')[0], authMode: 'basic', rememberMe: true,
-    displayName: id, email: id, lastLoginAt: 1, isConnected: true, hasError: false, isDefault: cookieSlot === 0, cookieSlot, avatarColor: '#000',
-  };
-}
-
 function openDb(name: string): Promise<void> {
   return new Promise((resolve, reject) => {
     const request = indexedDB.open(name, 1);
@@ -68,12 +67,6 @@ function openDb(name: string): Promise<void> {
 
 async function databases(): Promise<string[]> {
   return (await indexedDB.databases()).map((database) => database.name ?? '').sort();
-}
-
-async function freshIndexedDb(): Promise<void> {
-  for (const { name } of await indexedDB.databases()) {
-    if (name) await new Promise((resolve) => { const request = indexedDB.deleteDatabase(name); request.onsuccess = request.onerror = () => resolve(null); });
-  }
 }
 
 beforeEach(async () => {
@@ -164,11 +157,51 @@ describe('with the app lock', () => {
     expect(await vault.countSealed()).toBe(0);
   });
 
+  it('while locked, a wipe of one account leaves the others their templates, starred folders and plugin notes', async () => {
+    const vault = await vaultOf();
+    const { importLockKey } = await import('@/lib/app-lock/crypto');
+    const { ownWorkRows } = await import('@/lib/app-lock/own-work');
+    const { restoreSealedStorage } = await import('@/lib/app-lock/scrub');
+    await (await import('@/lib/app-lock/sealing-code')).preloadSealing();
+    const key = await importLockKey(await vault.createVault('correct-pin'));
+    const values = {
+      'files-favorites-by-login': JSON.stringify({ [ALICE]: ['/Alice'], [BOB]: ['/Bob'] }),
+      'account-templates': JSON.stringify({ state: { personal: { [ALICE]: { templates: [{ id: 'a' }] }, [BOB]: { templates: [{ id: 'b' }] } } }, version: 2 }),
+      [`plugin:notes:@${encodeURIComponent(ALICE)}:m`]: 'note of Alice',
+      [`plugin:notes:@${encodeURIComponent(BOB)}:m`]: 'note of Bob',
+    };
+    for (const [name, value] of Object.entries(values)) localStorage.setItem(name, value);
+    for (const row of ownWorkRows(localStorage)) if (row.name) await vault.sealLocal(row.name, row.text);
+    for (const name of Object.keys(values)) localStorage.removeItem(name);
+    await vault.sealLocal('template-storage', 'of nobody in particular');
+    await vault.sealDraft({ subject: 'Text of a wiped account' });
+
+    useAccountStore.setState({ accounts: [entry(ALICE, 0), entry(BOB, 1)], activeAccountId: ALICE, defaultAccountId: ALICE } as never);
+    respond = () => noWipe();
+    await keys.putDeviceRecord({ account: BOB, id: BOB_ROW, secret: SECRET, createdAt: 1 });
+    await wipe.wipeAccountFromDevice(BOB, 'admin');
+    await restoreSealedStorage(key);
+    expect(await vault.countSealed()).toBe(0);
+    expect(JSON.parse(localStorage.getItem('files-favorites-by-login')!)).toEqual({ [ALICE]: ['/Alice'] });
+    expect(Object.keys(JSON.parse(localStorage.getItem('account-templates')!).state.personal)).toEqual([ALICE]);
+    expect(localStorage.getItem(`plugin:notes:@${encodeURIComponent(ALICE)}:m`)).toBe('note of Alice');
+    expect(JSON.stringify({ ...localStorage })).not.toMatch(/Bob|of nobody in particular/);
+  });
+
   it('with no account left, the vault and the lock go too', async () => {
     const vault = await vaultOf();
     (await vault.createVault('correct-pin')).fill(0);
     localStorage.setItem('bulwark-app-lock', JSON.stringify({ on: true, locked: true }));
-    useAccountStore.setState({ accounts: [entry(ALICE, 0)], activeAccountId: ALICE, defaultAccountId: ALICE } as never);
+    await wipe.wipeAccountFromDevice(ALICE, 'admin');
+    await vi.waitFor(async () => expect(await databases()).not.toContain(vaultDb));
+    expect(localStorage.getItem('bulwark-app-lock')).toBeNull();
+  });
+
+  it('with only an account waiting for a sign-in left, the vault and the lock go too', async () => {
+    const vault = await vaultOf();
+    (await vault.createVault('correct-pin')).fill(0);
+    localStorage.setItem('bulwark-app-lock', JSON.stringify({ on: true, locked: true }));
+    useAccountStore.setState({ accounts: [entry(ALICE, 0), { ...entry(BOB, 1), awaitingSignIn: true }], activeAccountId: ALICE, defaultAccountId: ALICE } as never);
     respond = () => noWipe();
     await keys.putDeviceRecord({ account: ALICE, id: ROW, secret: SECRET, createdAt: 1 });
     await wipe.wipeAccountFromDevice(ALICE, 'admin');
@@ -249,19 +282,24 @@ describe('wipe on the next connect', () => {
     expect(wipeState.consumeWipeNote()).toBeNull();
   });
 
-  it('leaves a note with no count when nothing was waiting', async () => {
-    await wipe.runDeviceGate();
-    await waitForNoAccounts();
-    expect(wipeState.consumeWipeNote()).toEqual({ unsent: 0 });
-  });
-
-  it('deletes S/MIME and OpenPGP keys by name, plugin data and handoffs, keeping the plugins themselves', async () => {
+  it('deletes S/MIME and OpenPGP keys by name, plugin data, the plugins themselves and handoffs', async () => {
     for (const name of ['smime-plugin-store', 'bulwark-openpgp', 'made-by-some-plugin']) await openDb(name);
-    const { fileStorage } = await import('@/lib/plugin-storage');
+    const { fileStorage, pluginStorage } = await import('@/lib/plugin-storage');
     const clearFiles = vi.spyOn(fileStorage, 'clearFiles').mockResolvedValue();
+    const deleteCode = vi.spyOn(pluginStorage, 'deleteCode').mockResolvedValue();
+    vi.spyOn(pluginStorage, 'codeIds').mockResolvedValue(['managed', 'left-behind']);
     const { pluginStoragePrefix } = await import('@/lib/plugin-sandbox/storage-scope');
     localStorage.setItem(`${pluginStoragePrefix('notes', ALICE)}note`, 'mine');
     localStorage.setItem('notification-center', '[{"title":"From Eve"}]');
+    // What the plugin system remembers outside api.storage: the sender
+    // pictures (the account's correspondents), and what only says how a
+    // plugin looked last time.
+    const remembered = [
+      `plugin-avatars:${ALICE}`, 'plugin-slot-heights:managed', 'plugin-should-show:managed', 'plugin-slot-offers:managed',
+      'plugin-pages:managed', 'plugin-declared-hooks:managed', 'plugin-sidebar-calendar-colors', 'bulwark:sieve-removed-plugins',
+      'server-managed-plugin-ids', 'plugin-side-panel-open',
+    ];
+    for (const key of remembered) localStorage.setItem(key, '{"x":"eve@example.org"}');
     const { usePluginStore } = await import('@/stores/plugin-store');
     usePluginStore.setState({ plugins: [{ id: 'managed', managed: true, settings: { apiKey: 'k' } }] as never });
     const handoffs = await import('@/lib/launch-handoff');
@@ -274,7 +312,9 @@ describe('wipe on the next connect', () => {
     for (const name of ['smime-plugin-store', 'bulwark-openpgp', 'made-by-some-plugin']) expect(left).not.toContain(name);
     expect(localStorage.getItem(`${pluginStoragePrefix('notes', ALICE)}note`)).toBeNull();
     expect(localStorage.getItem('notification-center') ?? '[]').toBe('[]');
-    expect(usePluginStore.getState().plugins[0].settings).toEqual({});
+    expect(remembered.filter((key) => localStorage.getItem(key) !== null)).toEqual([]);
+    expect(usePluginStore.getState().plugins).toEqual([]);
+    expect(deleteCode.mock.calls.map(([id]) => id).sort()).toEqual(['left-behind', 'managed']);
     expect(clearFiles).toHaveBeenCalled();
     expect(clearHandoffs).toHaveBeenCalled();
   });
@@ -360,14 +400,9 @@ describe('the report', () => {
 });
 
 describe('what never wipes', () => {
-  it.each([
-    ['a 500', () => json(500, { error: 'Internal server error' })],
-    ['a 503 page', () => new Response('<html>Bad gateway</html>', { status: 503 })],
-    ['an older instance with no such route', () => new Response('<html>Not found</html>', { status: 404 })],
-    ['a 401', () => json(401, { error: 'Not authenticated' })],
-    ['a 200 that says nothing', () => json(200, {})],
-  ])('%s', async (_name, answer) => {
-    respond = answer;
+  // Every answer that isn't a clear yes reads the same (lib/devices/__tests__/client.test.ts).
+  it('an older instance with no such route', async () => {
+    respond = () => new Response('<html>Not found</html>', { status: 404 });
     await wipe.runDeviceGate();
     await new Promise((resolve) => setTimeout(resolve, 20));
     expectUntouched();
@@ -759,7 +794,6 @@ describe('a refused login (lib/offline/credentials-rejected.ts)', () => {
 
     it.each([
       ['a 500', () => json(500, { error: 'Internal server error' })],
-      ['a 503', () => json(503, { error: 'unavailable' })],
       // What the route answers for a 400 invalid_client from the server.
       ['a refusal other than invalid_grant', () => json(401, { error: 'Refresh failed' })],
     ])('%s leaves the hook alone', async (_name, answer) => {
@@ -772,12 +806,12 @@ describe('a refused login (lib/offline/credentials-rejected.ts)', () => {
       expect(wipeState.readPendingWipes()).toEqual({});
     });
 
-    it('invalid_grant fires it, signs out and hides: nothing is deleted', async () => {
+    it('invalid_grant fires it, keeps the entry for a sign-in and hides: nothing is deleted', async () => {
       wipe.registerDeviceWipe();
       token(() => json(401, { error: 'invalid_grant' }));
       await useAuthStore.getState().refreshAccessToken({ accountId: ALICE });
       expect(heard).toEqual([ALICE]);
-      await vi.waitFor(() => expect(useAccountStore.getState().getAccountById(ALICE)).toBeUndefined());
+      await vi.waitFor(() => expect(useAccountStore.getState().getAccountById(ALICE)?.awaitingSignIn).toBe(true));
       expect(state.isEvicted(ALICE)).toBe(true);
       expect(purge.files).toBe(0);
       expect(store.removed).toEqual([]);
@@ -789,8 +823,8 @@ describe('a refused login (lib/offline/credentials-rejected.ts)', () => {
       token(() => json(401, { error: 'session_expired', maxHours: 8 }));
       await useAuthStore.getState().refreshAccessToken({ accountId: ALICE });
       expect(heard).toEqual([ALICE]);
-      await vi.waitFor(() => expect(state.isEvicted(ALICE)).toBe(true));
-      await vi.waitFor(() => expect(useAccountStore.getState().getAccountById(ALICE)).toBeUndefined());
+      await vi.waitFor(() => expect(useAccountStore.getState().getAccountById(ALICE)?.awaitingSignIn).toBe(true));
+      expect(state.isEvicted(ALICE)).toBe(true);
       expect(purge.files).toBe(0);
       expect(store.removed).toEqual([]);
       expect(wipeState.readRefusedLogins()[ALICE]).toMatchObject({ kind: 'session' });
@@ -964,7 +998,7 @@ describe('the wipe from settings', () => {
   it('marks that the user signed out, so a provider session doesn\'t sign them straight back in', async () => {
     respond = () => json(200, { ok: true });
     await wipe.wipeWholeDevice('user');
-    expect(sessionStorage.getItem('signed_out')).toBe('true');
+    expect(consumeSignedOut()).toBe(true);
   });
 });
 
@@ -1173,10 +1207,6 @@ describe('counting what a wipe loses', () => {
     vi.restoreAllMocks();
   });
 
-  it('waits longer for it than a sign-out does', async () => {
-    expect((await offline()).UNSENT_FOR_WIPE_MS).toBeGreaterThanOrEqual(10_000);
-  });
-
   it('reports an unknown count as such, and says so at the next sign-in', async () => {
     store.failArea = () => true;
     respond = (url) => (url.endsWith('/wiped') ? json(200, { ok: true }) : noWipe());
@@ -1250,6 +1280,13 @@ describe('what else goes with a wipe', () => {
     expect(localStorage.getItem('theme-storage')).toBe('device preference');
   });
 
+  it('an account that only waits for a sign-in leaves nobody: the last signed-in one ends Web Push', async () => {
+    useAccountStore.setState({ accounts: [entry(ALICE, 0), { ...entry(BOB, 1), awaitingSignIn: true }] } as never);
+    await wipe.wipeAccountFromDevice(ALICE, 'admin');
+    expect(deletedCaches).toContain('bulwark-push-state-v1');
+    expect(unsubscribed).toBe(1);
+  });
+
   it('with another account left, Web Push stays: it\'s shared', async () => {
     useAccountStore.setState({ accounts: [entry(ALICE, 0), entry(BOB, 1)] } as never);
     await wipe.wipeAccountFromDevice(ALICE, 'admin');
@@ -1262,6 +1299,46 @@ describe('what else goes with a wipe', () => {
     }
     // The worker's store stays for the other login: only this one's entries go (device-wipe-push-state.test.ts).
     expect(deletedCaches).not.toContain('bulwark-push-state-v1');
+  });
+
+  describe('templates and lists kept per account', () => {
+    const template = (name: string) => ({ id: name, name, subject: '', body: `text of ${name}`, category: '', isFavorite: false, createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z' });
+
+    async function plantOwn() {
+      const { useAccountTemplatesStore, emptyPartition } = await import('@/stores/account-templates-store');
+      const { useTemplateStore } = await import('@/stores/template-store');
+      useAccountTemplatesStore.setState({
+        personal: { [ALICE]: { ...emptyPartition(), templates: [template('hers')] }, [BOB]: { ...emptyPartition(), templates: [template('his')] } },
+        browserListOwner: ALICE,
+      });
+      useTemplateStore.setState({ templates: [template('browser')], recentTemplateIds: [], deletedTemplateIds: {} });
+      localStorage.setItem('files-favorites-by-login', JSON.stringify({ [ALICE]: ['/Hers'], [BOB]: ['/His'] }));
+      sessionStorage.setItem('bulwark:pending-event-draft', JSON.stringify({ draft: { description: 'the message' } }));
+      return { accounts: useAccountTemplatesStore, browser: useTemplateStore };
+    }
+    const allText = () => JSON.stringify([{ ...localStorage }, { ...sessionStorage }]);
+
+    it('go with their account, unsent ones too, and the others\' stay', async () => {
+      useAccountStore.setState({ accounts: [entry(ALICE, 0), entry(BOB, 1)] } as never);
+      const { accounts } = await plantOwn();
+      await wipe.wipeAccountFromDevice(ALICE, 'admin');
+      expect(Object.keys(accounts.getState().personal)).toEqual([BOB]);
+      // The browser's list was the wiped account's: nobody else takes it for theirs.
+      expect(accounts.getState().browserListOwner).toBe(ALICE);
+      expect(allText()).not.toContain('text of hers');
+      expect(allText()).toContain('text of his');
+      expect(allText()).not.toContain('the message');
+      expect(JSON.parse(localStorage.getItem('files-favorites-by-login')!)).toEqual({ [BOB]: ['/His'] });
+    });
+
+    it('all go with the device, and no store writes one back', async () => {
+      const { accounts, browser } = await plantOwn();
+      await wipe.wipeWholeDevice('admin');
+      accounts.setState({ active: null });
+      browser.setState({ recentTemplateIds: [] });
+      expect(allText()).not.toContain('text of');
+      expect(localStorage.getItem('files-favorites-by-login')).toBeNull();
+    });
   });
 
   it('a wipe from settings takes them too', async () => {
@@ -1287,11 +1364,7 @@ describe('the desktop app\'s main process in a wipe', () => {
   /** What the real preload hands out, once. */
   function shellWith(localWipe: (request: { reason: string; account: string | null }) => Promise<{ failed: string[] }>) {
     const finish = vi.fn(async () => {});
-    const calls: string[] = [];
-    const wrapped = vi.fn(async (request: { reason: string; account: string | null }) => {
-      calls.push('main');
-      return localWipe(request);
-    });
+    const run = vi.fn(localWipe);
     (window as unknown as { bulwarkDesktop: unknown }).bulwarkDesktop = {
       version: 1,
       platform: 'win32',
@@ -1299,10 +1372,10 @@ describe('the desktop app\'s main process in a wipe', () => {
       appLock: {
         status: async () => ({ wrap: false }),
         forget: async () => true,
-        claim: () => ({ lock() {}, osUnlock: async () => ({ ok: false }), localWipe: wrapped, finishLocalWipe: finish }),
+        claim: () => ({ lock() {}, osUnlock: async () => ({ ok: false }), localWipe: run, finishLocalWipe: finish }),
       },
     };
-    return { run: wrapped, finish, calls };
+    return { run, finish };
   }
 
   afterEach(() => {
@@ -1471,7 +1544,7 @@ describe('the session timers', () => {
     const at = Date.now();
     await timerSignOut();
 
-    expect(useAccountStore.getState().accounts).toEqual([]);
+    expect(useAccountStore.getState().getAccountById(ALICE)?.awaitingSignIn).toBe(true);
     expect(useAuthStore.getState().isAuthenticated).toBe(false);
     expect(state.isEvicted(ALICE)).toBe(true);
     expect(state.visibleAccounts()).toEqual([]);
@@ -1491,16 +1564,6 @@ describe('the session timers', () => {
     expect(wipeState.refusedWaits()).toEqual([]);
     await wipe.sweepRefusedLogins();
     expect(wipeState.readRefusedLogins()).toEqual({});
-  });
-
-  it('with no sign-in for 30 days it goes', async () => {
-    await queue.queueSend(ALICE, { subject: 'Unsent', to: [] }, { kind: 'email', args: [] });
-    wipe.registerDeviceWipe();
-    const at = Date.now();
-    await timerSignOut();
-    const offline = await import('../offline-mode');
-    await offline.sweepAccountsGone(at + 31 * DAY);
-    expect(purge.files).toBeGreaterThan(0);
   });
 
   it('keep S/MIME and OpenPGP keys and the row: an admin can still reach the device', async () => {

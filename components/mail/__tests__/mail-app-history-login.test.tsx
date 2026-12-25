@@ -1,7 +1,7 @@
 import React, { Suspense, lazy } from 'react';
 import { act, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { Mailbox } from '@/lib/jmap/types';
+import { customViewId, UNIFIED_MAILBOX_IDS, type Mailbox } from '@/lib/jmap/types';
 import { useAccountStore } from '@/stores/account-store';
 import { useAuthStore } from '@/stores/auth-store';
 import { useEmailStore } from '@/stores/email-store';
@@ -170,6 +170,35 @@ describe('Back to a history entry in the standard layout', () => {
   });
 });
 
+describe('Back to an entry of another folder', () => {
+  it('leaves the message picked while the folder loaded in the reader', async () => {
+    // The folder of the entry loads until let go; the restore holds the store's action of the first render.
+    let releaseFolder: () => void = () => {};
+    useEmailStore.setState({
+      fetchEmails: vi.fn((_client: unknown, mailboxId?: string) => (mailboxId === 'b'
+        ? new Promise<void>((resolve) => { releaseFolder = resolve; })
+        : Promise.resolve())),
+    } as never);
+    await mount();
+    const picked = { ...own, id: 'epicked', subject: 'Picked meanwhile' };
+    getEmail.mockImplementation(async (id: string) => (id === picked.id ? { ...picked, bodyValues: {} } : own));
+    await act(async () => {
+      window.dispatchEvent(new PopStateEvent('popstate', {
+        state: { __mailNav: { mailboxId: 'b', emailId: ID, emailKey: ID, login: 'login-a', threadId: null, composerOpen: false, sidebarOpen: false, navId: 98 } },
+      }));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    act(() => { useEmailStore.getState().selectEmail(picked as never); });
+    const asked = getEmail.mock.calls.length;
+    await act(async () => {
+      releaseFolder();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    expect(getEmail.mock.calls.slice(asked).map((call) => call[0])).not.toContain(ID);
+    expect(useEmailStore.getState().selectedEmail?.id).toBe('epicked');
+  });
+});
+
 describe('the address of an open message in the standard layout', () => {
   const open = async () => {
     useEmailStore.setState({ emails: [own], selectedEmail: own } as never);
@@ -193,4 +222,23 @@ describe('the address of an open message in the standard layout', () => {
     await open();
     expect((window.history.state as { __mailNav?: { login?: string; emailKey?: string } }).__mailNav).toMatchObject({ emailId: ID, emailKey: ID, login: 'login-a' });
   });
+});
+
+it('restores the virtual scope before fetching and drops rows from the previous folder', async () => {
+  const view = customViewId('Invoices');
+  const seen: unknown[] = [];
+  act(() => {
+    useEmailStore.setState({
+      emails: [own] as never,
+      fetchEmails: async () => {
+        const { crossView, unifiedRole, emails } = useEmailStore.getState();
+        seen.push([crossView, unifiedRole, emails.length]);
+      },
+    });
+  });
+  await mount();
+  await goTo({ mailboxId: view, login: 'login-a' });
+  await goTo({ mailboxId: UNIFIED_MAILBOX_IDS.inbox, login: 'login-a' });
+  expect(seen).toContainEqual([view, null, 0]);
+  expect(seen).toContainEqual([null, 'inbox', 0]);
 });

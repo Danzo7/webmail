@@ -5,29 +5,12 @@ import { createConfig } from '@/lib/__tests__/fixtures/config';
 // settings page only fetches while isStalwart is null. After switching from
 // A to B the page kept showing A's 2FA state and app passwords, and
 // "Remove" sent A's credential id to B.
-vi.mock('@/lib/jmap/client', () => {
-  class JMAPClient {
-    constructor(public serverUrl: string, public username: string, public password: string) {}
-    static withBearer() { throw new Error('not used'); }
-    async connect() {}
-    getSessionUsername() { return this.username; }
-    getUsername() { return this.username; }
-    async getIdentities() { return [{ id: 'a', email: this.username, name: this.username, mayDelete: false }]; }
-    getAuthHeader() { return 'Basic eA=='; }
-    onConnectionChange() {}
-    onRateLimit() {}
-    getRateLimitRemainingMs() { return 0; }
-    supportsContacts() { return false; }
-    supportsPrincipals() { return false; }
-    supportsVacationResponse() { return false; }
-    supportsCalendars() { return false; }
-    supportsSieve() { return false; }
+vi.mock('@/lib/jmap/client', async () => {
+  const { JMAPClient } = await import('./helpers/login-client');
+  class Client extends JMAPClient {
     hasAccountCapability() { return true; }
-    disconnect() {}
-    getAccountId() { return this.username.startsWith('a') ? 'jmapA' : 'jmapB'; }
   }
-  class RateLimitError extends Error {}
-  return { JMAPClient, RateLimitError };
+  return { JMAPClient: Client };
 });
 vi.mock('@/lib/stalwart/principal', () => ({ fetchPrincipalDisplayName: async () => null, isStalwartJmapPassthroughEnabled: async () => true }));
 
@@ -42,7 +25,6 @@ const acct = (username: string, host: string, slot: number) => ({
 });
 const A = acct('a@x.test', 'mail.x.test', 0);
 const B = acct('b@x.test', 'mail.x.test', 1);
-const passthrough: Array<{ slot: string | null; body: unknown }> = [];
 
 beforeAll(() => {
   vi.stubGlobal('fetch', vi.fn(async (input: unknown, init?: RequestInit) => {
@@ -53,8 +35,6 @@ beforeAll(() => {
       return new Response(JSON.stringify({ serverUrl: a.serverUrl, username: a.username, password: 'pw' }), { status: 200 });
     }
     if (url.includes('/api/account/stalwart/jmap')) {
-      const h = new Headers(init?.headers);
-      passthrough.push({ slot: h.get('X-JMAP-Cookie-Slot'), body: JSON.parse(String(init?.body)) });
       return new Response(JSON.stringify({ methodResponses: [['x:AppPassword/set', { destroyed: ['a'] }, '0'], ['x:AccountPassword/get', { list: [{}] }, '0'], ['x:AppPassword/query', { ids: [] }, '1'], ['x:ApiKey/query', { ids: [] }, '2']] }), { status: 200 });
     }
     if (url.includes('/api/config')) return new Response(JSON.stringify(createConfig()), { status: 200 });

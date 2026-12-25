@@ -1,8 +1,9 @@
 "use client";
 
-import { useState, useRef, useCallback, useMemo } from 'react';
+import { useCallback, useMemo } from 'react';
 import { useTranslations } from 'next-intl';
-import { Check, GripVertical, Plus, Star, AlertCircle, ChevronRight, ChevronUp, ChevronDown, X, ExternalLink } from '@/components/icons';
+import { Check, GripVertical, Plus, Star, ChevronRight, ChevronUp, ChevronDown, X, ExternalLink, AlertTriangle } from '@/components/icons';
+import { useListReorder, type ListRowDragProps } from '@/hooks/use-list-reorder';
 import { useAuthStore } from '@/stores/auth-store';
 import { useEmailStore } from '@/stores/email-store';
 import { useAccountStore, type AccountEntry } from '@/stores/account-store';
@@ -13,7 +14,8 @@ import { Avatar } from '@/components/ui/avatar';
 import { Button } from '@/components/ui/button';
 import { useRouter } from '@/i18n/navigation';
 import { getMaxAccounts, accountRowText, accountSharesAddress } from '@/lib/account-utils';
-import { formatFileSize, cn } from '@/lib/utils';
+import { formatFileSize } from '@/lib/file-size';
+import { cn } from '@/lib/cn';
 import { toUnicodeDomain, toUnicodeEmail } from '@/lib/idn';
 import { IS_LITE } from '@/lib/lite';
 import { liteSignInMethod } from '@/lib/auth/lite-tokens';
@@ -26,6 +28,9 @@ import { MultipleAccountsSection } from './layout-settings';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { useConfirmDialog } from '@/hooks/use-confirm-dialog';
 import { useConfig } from '@/hooks/use-config';
+import { passSignOutGates } from '@/lib/sign-out-cleanup';
+import { goToSettings } from './settings-link-row';
+import { moveItem } from '@/lib/move-item';
 
 function hostnameOf(serverUrl: string): string {
   try { return toUnicodeDomain(new URL(serverUrl).hostname); } catch { return serverUrl; }
@@ -67,8 +72,6 @@ export function AccountSettings() {
   const reorderAccounts = useAccountStore((s) => s.reorderAccounts);
   const account = useAccountStore((s) => activeAccountId ? s.getAccountById(activeAccountId) : undefined);
 
-  const [dragOverIndex, setDragOverIndex] = useState<number | null>(null);
-  const draggedIndexRef = useRef<number | null>(null);
 
   const quotaPercentage = quota && quota.total > 0 ? Math.min(Math.round((quota.used / quota.total) * 100), 100) : 0;
   // Every Lite sign-in ends as a token session (authMode 'oauth'): a password
@@ -79,72 +82,40 @@ export function AccountSettings() {
   const email = primaryIdentity?.email || account?.email || username;
   const max = getMaxAccounts();
 
-  const handleDragStart = useCallback((e: React.DragEvent, index: number) => {
-    draggedIndexRef.current = index;
-    e.dataTransfer.effectAllowed = 'move';
-    e.dataTransfer.setData('text/plain', String(index));
-  }, []);
+  const reorder = useListReorder(accounts.length, useCallback((from: number, to: number) => {
+    reorderAccounts(moveItem(accounts.map((a) => a.id), from, to));
+  }, [accounts, reorderAccounts]));
 
-  const handleDragOver = useCallback((e: React.DragEvent, index: number) => {
-    e.preventDefault();
-    e.dataTransfer.dropEffect = 'move';
-    setDragOverIndex(index);
-  }, []);
-
-  const handleDrop = useCallback((e: React.DragEvent, dropIndex: number) => {
-    e.preventDefault();
-    setDragOverIndex(null);
-    const fromIndex = draggedIndexRef.current;
-    if (fromIndex === null || fromIndex === dropIndex) return;
-    const next = accounts.map((a) => a.id);
-    const [moved] = next.splice(fromIndex, 1);
-    next.splice(dropIndex, 0, moved);
-    reorderAccounts(next);
-  }, [accounts, reorderAccounts]);
-
-  const handleDragEnd = useCallback(() => {
-    draggedIndexRef.current = null;
-    setDragOverIndex(null);
-  }, []);
-
-  const moveAccount = useCallback((from: number, to: number) => {
-    if (to < 0 || to >= accounts.length || from === to) return;
-    const next = accounts.map((a) => a.id);
-    const [moved] = next.splice(from, 1);
-    next.splice(to, 0, moved);
-    reorderAccounts(next);
-  }, [accounts, reorderAccounts]);
-
-  const handleSwitch = useCallback((id: string) => {
+  const handleSwitch = (id: string) => {
     if (id === activeAccountId) return;
     void switchAccount(id);
-  }, [activeAccountId, switchAccount]);
+  };
 
   // The switcher has no remove button on its rows; an account you're not in
   // is removed here ("Manage accounts…" leads to this list).
-  const handleRemove = useCallback(async (target: AccountEntry) => {
+  const handleRemove = async (target: AccountEntry) => {
     const ok = await confirm({
       title: tSidebar('remove_account_title'),
       message: tSidebar('remove_account_confirm', { account: toUnicodeEmail(target.email || target.username) }),
       confirmText: tSidebar('remove_account'),
       variant: 'destructive',
     });
-    if (ok) removeAccount(target.id);
-  }, [confirm, removeAccount, tSidebar]);
+    // Its open drafts are saved first, as before a sign-out: its tabs close with it.
+    if (ok && await passSignOutGates(target.id)) removeAccount(target.id);
+  };
 
-  const handleAddAccount = useCallback(() => {
+  const handleAddAccount = () => {
     router.push(`/login?mode=add-account` as never);
-  }, [router]);
+  };
 
   // Enter scoped settings mode for a shared/group account: set the managed
-  // account, then steer the settings panel to its first editable tab via the
-  // existing 'settings-tab-change' event the page already listens for.
-  const handleManageShared = useCallback((account: SharedAccount) => {
+  // account, then go to its first editable page.
+  const handleManageShared = (account: SharedAccount) => {
     const tab = firstScopedTab(account.capabilities);
     if (!tab) return;
     setManagedAccount(account);
-    window.dispatchEvent(new CustomEvent('settings-tab-change', { detail: tab }));
-  }, [setManagedAccount]);
+    goToSettings(tab);
+  };
 
   return (
     <div className="space-y-8">
@@ -249,30 +220,16 @@ export function AccountSettings() {
                 text={accountRowText(a, accounts)}
                 showServer={a.hasError || accountSharesAddress(a, accounts)}
                 canReorder={accounts.length > 1}
-                index={index}
                 isActive={a.id === activeAccountId}
                 isFirst={index === 0}
                 isLast={index === accounts.length - 1}
-                isDragOver={dragOverIndex === index}
-                onDragStart={handleDragStart}
-                onDragOver={handleDragOver}
-                onDrop={handleDrop}
-                onDragEnd={handleDragEnd}
-                onMoveUp={() => moveAccount(index, index - 1)}
-                onMoveDown={() => moveAccount(index, index + 1)}
+                isDragOver={reorder.dragOverIndex === index}
+                dragProps={reorder.rowProps(index)}
+                onMoveUp={() => reorder.move(index, index - 1)}
+                onMoveDown={() => reorder.move(index, index + 1)}
                 onSwitch={() => handleSwitch(a.id)}
                 onSetDefault={() => setDefaultAccount(a.id)}
                 onRemove={() => void handleRemove(a)}
-                labels={{
-                  active: t('accounts.active'),
-                  default: t('accounts.default_badge'),
-                  setDefault: t('accounts.set_default'),
-                  switchTo: t('accounts.switch_to'),
-                  moveUp: t('accounts.move_up'),
-                  moveDown: t('accounts.move_down'),
-                  dragHandle: t('accounts.drag_handle'),
-                  remove: tSidebar('remove_account'),
-                }}
               />
             ))}
 
@@ -345,30 +302,16 @@ interface AccountRowProps {
   showServer: boolean;
   /** Dragging and the arrows: only with two accounts or more. */
   canReorder: boolean;
-  index: number;
   isActive: boolean;
   isFirst: boolean;
   isLast: boolean;
   isDragOver: boolean;
-  onDragStart: (e: React.DragEvent, index: number) => void;
-  onDragOver: (e: React.DragEvent, index: number) => void;
-  onDrop: (e: React.DragEvent, index: number) => void;
-  onDragEnd: () => void;
+  dragProps: ListRowDragProps;
   onMoveUp: () => void;
   onMoveDown: () => void;
   onSwitch: () => void;
   onSetDefault: () => void;
   onRemove: () => void;
-  labels: {
-    active: string;
-    default: string;
-    setDefault: string;
-    switchTo: string;
-    moveUp: string;
-    moveDown: string;
-    dragHandle: string;
-    remove: string;
-  };
 }
 
 function AccountRow({
@@ -376,29 +319,23 @@ function AccountRow({
   text,
   showServer,
   canReorder,
-  index,
   isActive,
   isFirst,
   isLast,
   isDragOver,
-  onDragStart,
-  onDragOver,
-  onDrop,
-  onDragEnd,
+  dragProps,
   onMoveUp,
   onMoveDown,
   onSwitch,
   onSetDefault,
   onRemove,
-  labels,
 }: AccountRowProps) {
+  const t = useTranslations('settings.account');
+  const tSidebar = useTranslations('sidebar');
   return (
     <div
+      {...dragProps}
       draggable={canReorder}
-      onDragStart={(e) => onDragStart(e, index)}
-      onDragOver={(e) => onDragOver(e, index)}
-      onDrop={(e) => onDrop(e, index)}
-      onDragEnd={onDragEnd}
       className={cn(
         'flex items-center gap-3 p-3 border rounded-lg transition-colors',
         isDragOver
@@ -411,7 +348,7 @@ function AccountRow({
       {canReorder && (
         <div
           className="cursor-grab active:cursor-grabbing text-muted-foreground/50 hover:text-muted-foreground flex-shrink-0"
-          title={labels.dragHandle}
+          title={t('accounts.drag_handle')}
         >
           <GripVertical className="w-4 h-4" />
         </div>
@@ -428,7 +365,7 @@ function AccountRow({
         />
         {isActive && (
           <div className="absolute -bottom-0.5 -right-0.5 w-4 h-4 rounded-full bg-primary flex items-center justify-center">
-            <Check className="w-2.5 h-2.5 text-primary-foreground" />
+            <Check className="w-3 h-3 text-primary-foreground" />
           </div>
         )}
       </div>
@@ -441,14 +378,14 @@ function AccountRow({
           'min-w-0 flex-1 text-start',
           !isActive && 'cursor-pointer'
         )}
-        title={isActive ? labels.active : labels.switchTo}
+        title={isActive ? t('accounts.active') : t('accounts.switch_to')}
       >
         <div className="flex items-center gap-1.5">
           <span className="text-sm font-medium wrap-anywhere" title={toUnicodeEmail(text.title)}>
             {toUnicodeEmail(text.title)}
           </span>
           {account.isDefault && (
-            <Star className="w-3 h-3 text-amber-500 flex-shrink-0 fill-amber-500" aria-label={labels.default} />
+            <Star className="w-3 h-3 flex-shrink-0 fill-current text-muted-foreground" aria-label={t('accounts.default_badge')} />
           )}
         </div>
         {text.subtitle && (
@@ -458,7 +395,7 @@ function AccountRow({
         )}
         {showServer && (
           <div className="flex items-center gap-1 mt-0.5" data-testid="account-server">
-            {account.hasError && <AlertCircle className="w-3 h-3 text-destructive" />}
+            {account.hasError && <AlertTriangle className="w-3 h-3 text-destructive" />}
             <span className="text-xs text-muted-foreground truncate">
               {hostnameOf(account.serverUrl)}
             </span>
@@ -472,8 +409,8 @@ function AccountRow({
             type="button"
             onClick={onSetDefault}
             className="p-1.5 rounded-md hover:bg-muted text-muted-foreground hover:text-amber-500 transition-colors"
-            title={labels.setDefault}
-            aria-label={labels.setDefault}
+            title={t('accounts.set_default')}
+            aria-label={t('accounts.set_default')}
           >
             <Star className="w-3.5 h-3.5" />
           </button>
@@ -484,8 +421,8 @@ function AccountRow({
           onClick={onMoveUp}
           disabled={isFirst}
           className="p-1.5 rounded-md hover:bg-muted text-muted-foreground hover:text-foreground transition-colors disabled:opacity-30 disabled:hover:bg-transparent disabled:cursor-not-allowed"
-          title={labels.moveUp}
-          aria-label={labels.moveUp}
+          title={t('accounts.move_up')}
+          aria-label={t('accounts.move_up')}
         >
           <ChevronUp className="w-3.5 h-3.5" aria-hidden="true" />
         </button>
@@ -494,8 +431,8 @@ function AccountRow({
           onClick={onMoveDown}
           disabled={isLast}
           className="p-1.5 rounded-md hover:bg-muted text-muted-foreground hover:text-foreground transition-colors disabled:opacity-30 disabled:hover:bg-transparent disabled:cursor-not-allowed"
-          title={labels.moveDown}
-          aria-label={labels.moveDown}
+          title={t('accounts.move_down')}
+          aria-label={t('accounts.move_down')}
         >
           <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
         </button>
@@ -505,8 +442,8 @@ function AccountRow({
             type="button"
             onClick={onRemove}
             className="p-1.5 rounded-md hover:bg-destructive/10 text-muted-foreground hover:text-destructive transition-colors"
-            title={labels.remove}
-            aria-label={labels.remove}
+            title={tSidebar('remove_account')}
+            aria-label={tSidebar('remove_account')}
           >
             <X className="w-3.5 h-3.5" aria-hidden="true" />
           </button>

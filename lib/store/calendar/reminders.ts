@@ -9,9 +9,11 @@
  */
 
 import { format, parseISO } from 'date-fns';
-import { buildAlertKey, computeFireTime, computeTaskFireTime, getEffectiveAlerts, parseAlertOffset } from '@/lib/calendar-alerts';
+import { buildAlertKey, computeFireTime, computeTaskFireTime, getEffectiveAlerts, parseAlertOffset, taskDateInstant } from '@/lib/calendar-alerts';
 import { isTaskLikeObject } from '@/lib/calendar-component-detection';
-import { normalizeCalendarEventLike, parseDurationSeconds } from '@/lib/calendar-event-normalization';
+import { normalizeCalendarEventLike } from '@/lib/calendar-event-normalization';
+import { parseDurationSeconds } from '@/lib/calendar-duration';
+import { dateMs } from '@/lib/date-ms';
 import { findJoinLink, type EventPlaces } from '@/lib/event-links';
 import type { Calendar, CalendarEvent, CalendarEventAlert, CalendarTask } from '@/lib/jmap/types';
 import { expandRecurringEvents } from '@/lib/recurrence-expansion';
@@ -148,12 +150,6 @@ function acknowledgedAlready(alert: CalendarEventAlert, fireTimeMs: number, seri
   return Number.isNaN(at) || fireTimeMs <= at;
 }
 
-function instant(value: string | null | undefined): number | null {
-  if (!value) return null;
-  const ms = new Date(value).getTime();
-  return Number.isNaN(ms) ? null : ms;
-}
-
 function firstCalendar(calendarIds: unknown, calendars: Calendar[]): { id: string | null; name: string | null } {
   const id = Object.keys((calendarIds ?? {}) as Record<string, boolean>)[0] ?? null;
   return { id, name: calendars.find((calendar) => calendar.id === id)?.name ?? null };
@@ -208,7 +204,7 @@ function addAlertsOf(row: { jmap: string; json: string }, calendars: Calendar[],
     if (task.progress === 'completed' || task.progress === 'cancelled') return;
     for (const [alertId, alert] of usableAlerts(task.alerts)) {
       if (alert.acknowledged) continue;
-      const fireTimeMs = computeTaskFireTime(task, alert.trigger);
+      const fireTimeMs = computeTaskFireTime(task, alert.trigger, options.timeZone);
       if (fireTimeMs === null) continue;
       const join = findJoinLink(task as unknown as EventPlaces);
       add({
@@ -222,7 +218,11 @@ function addAlertsOf(row: { jmap: string; json: string }, calendars: Calendar[],
         fireTimeMs,
         title: task.title ?? '',
         start: task.start ?? task.due ?? null,
-        startMs: instant(task.start ?? task.due),
+        startMs: taskDateInstant(
+          task.start ?? task.due,
+          task.timeZone,
+          options.timeZone,
+        ),
         joinUrl: join?.url ?? null,
         joinHost: join?.host ?? null,
         timeZone: task.timeZone ?? null,
@@ -262,7 +262,7 @@ function addAlertsOf(row: { jmap: string; json: string }, calendars: Calendar[],
         fireTimeMs,
         title: occurrence.title ?? '',
         start: occurrence.start,
-        startMs: instant(occurrence.utcStart) ?? instant(occurrence.start),
+        startMs: dateMs(occurrence.utcStart) ?? dateMs(occurrence.start),
         joinUrl: join?.url ?? null,
         joinHost: join?.host ?? null,
         timeZone: occurrence.timeZone ?? null,

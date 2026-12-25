@@ -1,16 +1,18 @@
 'use client';
 
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { useTranslations } from 'next-intl';
 import type { SlotName } from '@/lib/plugin-types';
+import { shallow } from 'zustand/shallow';
 import { PluginIframeSlot } from './plugin-iframe-slot';
 import { LIST_AVOID_ATTRIBUTE, READER_BANNER_SLOTS } from '@/lib/plugin-sandbox/list-avoid';
 import { isFillableSlot, isInlineSlot, MAX_TOP_BANNER_HEIGHT } from '@/lib/plugin-sandbox/slot-layout';
-import { get as getActivePlugin, type ResolvedSlotOffer } from '@/lib/plugin-sandbox/registry';
+import { type ResolvedSlotOffer } from '@/lib/plugin-sandbox/registry';
 import { usePluginSlotOffers } from '@/hooks/use-plugin-slot-offers';
 import { usePluginStore } from '@/stores/plugin-store';
 import { ChevronDown, ChevronUp, Puzzle } from '@/components/icons';
-import { cn } from '@/lib/utils';
+import { cn } from '@/lib/cn';
+import { displayNameById } from '@/lib/plugin-sandbox/plugin-display';
 
 interface PluginSlotProps {
   name: SlotName;
@@ -30,7 +32,7 @@ export const TOP_BANNERS_SHARE = 0.3;
 /** What a banner row takes at least: the row of its name chip. */
 const BANNER_ROW_MIN = 32;
 
-export function PluginSlot({ name, className, extraProps }: PluginSlotProps) {
+export const PluginSlot = React.memo(function PluginSlot({ name, className, extraProps }: PluginSlotProps) {
   // Without a retired plugin's offer while Bulwark does its job (host-features.ts).
   const allOffers = usePluginSlotOffers(name);
   // One frame per plugin, and a frame fills its panel only in a slot made
@@ -80,11 +82,16 @@ export function PluginSlot({ name, className, extraProps }: PluginSlotProps) {
           extraProps={extraProps}
           fill={offer.fill}
           minFillHeight={offer.fill ? minFillHeight : undefined}
+          failedStart={offer.failed}
         />
       ))}
     </div>
   );
-}
+}, (prev, next) => (
+  prev.name === next.name
+  && prev.className === next.className
+  && shallow(prev.extraProps, next.extraProps)
+));
 
 function useWindowHeight(): number {
   const read = () => (typeof window === 'undefined' ? 800 : window.innerHeight);
@@ -108,10 +115,11 @@ function TopBannerStack({ offers, extraProps }: { offers: readonly ResolvedSlotO
   const windowHeight = useWindowHeight();
   const [heights, setHeights] = useState<Record<string, number>>({});
   const [expanded, setExpanded] = useState(false);
-  const installed = usePluginStore((s) => s.plugins);
-  const onHeight = useCallback((pluginId: string, height: number) => {
+  // The names follow the plugin list.
+  usePluginStore((s) => s.plugins);
+  const onHeight = (pluginId: string, height: number) => {
     setHeights((prev) => (prev[pluginId] === height ? prev : { ...prev, [pluginId]: height }));
-  }, []);
+  };
 
   const budget = Math.max(MAX_TOP_BANNER_HEIGHT, Math.round(windowHeight * TOP_BANNERS_SHARE));
   const shown: ResolvedSlotOffer[] = [];
@@ -126,7 +134,7 @@ function TopBannerStack({ offers, extraProps }: { offers: readonly ResolvedSlotO
       waiting.push(offer);
     }
   }
-  const nameOf = (id: string) => installed.find((p) => p.id === id)?.name || getActivePlugin(id)?.plugin.name || id;
+  const nameOf = (id: string) => displayNameById(id) || id;
   const more = waiting.length > 0 || (expanded && offers.length > 1);
 
   return (
@@ -157,6 +165,7 @@ function TopBannerStack({ offers, extraProps }: { offers: readonly ResolvedSlotO
           slot="app-top-banner"
           extraProps={extraProps}
           onHeightChange={(height) => onHeight(offer.pluginId, height)}
+          failedStart={offer.failed}
         />
       ))}
     </>

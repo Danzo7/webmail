@@ -2,6 +2,7 @@ import { render, act, screen } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import type { Email, Mailbox } from '@/lib/jmap/types';
 import { clearAllHooks } from '@/lib/plugin-hooks';
+import './helpers/noop-resize-observer';
 
 // How a received message is shown: the body frame's name and language, and
 // the reading settings that reach the body.
@@ -28,12 +29,17 @@ vi.mock('@/components/tour/tour-provider', () => ({
 vi.mock('@/components/plugins/plugin-slot', () => ({ PluginSlot: () => null }));
 vi.mock('@/hooks/use-plugin-slot-offers', () => ({ usePluginSlotOffers: () => [] }));
 
-class NoopResizeObserver {
-  observe() {}
-  unobserve() {}
-  disconnect() {}
-}
-vi.stubGlobal('ResizeObserver', NoopResizeObserver);
+const darkPass = vi.hoisted(() => ({ calls: [] as Array<{ canvas?: unknown }> }));
+vi.mock('@/lib/email-dark-mode', async (importOriginal) => {
+  const real = await importOriginal<typeof import('@/lib/email-dark-mode')>();
+  return {
+    ...real,
+    applyEmailDarkMode: (doc: Document, options: { canvas?: unknown }) => {
+      darkPass.calls.push(options);
+      real.applyEmailDarkMode(doc, options as never);
+    },
+  };
+});
 
 const { EmailViewer } = await import('../email-viewer');
 const { ConversationEmailBody } = await import('../thread-conversation-view');
@@ -76,7 +82,7 @@ beforeEach(() => {
   media.matches.clear();
   media.phone = false;
   useSettingsStore.setState({ ...ACCESSIBILITY_DEFAULTS, fontSize: 'medium', emailAlwaysLightMode: false } as never);
-  useThemeStore.setState({ resolvedTheme: 'light' });
+  useThemeStore.setState({ resolvedTheme: 'light', activeThemeId: null });
 });
 
 describe('message body frame', () => {
@@ -140,7 +146,7 @@ describe('message text size', () => {
   it('rebuilds the HTML frame for a new size', async () => {
     useSettingsStore.setState({ fontSize: 'xx-large' } as never);
     const { container } = await show(message({ html: '<p>Some <b>formatted</b> text</p>' }));
-    expect(container.querySelector('iframe')!.getAttribute('srcdoc')).toContain('data-reading="1.5/0"');
+    expect(container.querySelector('iframe')!.getAttribute('srcdoc')).toContain('<!--reading 1.5/0-->');
   });
 });
 
@@ -158,6 +164,81 @@ describe('forced colours', () => {
     const srcdoc = container.querySelector('iframe')!.getAttribute('srcdoc')!;
     expect(srcdoc).not.toContain(DARK_PENDING_CLASS);
     expect(srcdoc).not.toContain('forced-color-adjust');
+  });
+});
+
+describe('mail on the theme surface', () => {
+  const frame = (container: HTMLElement) => container.querySelector('iframe')!.getAttribute('srcdoc')!;
+  const wrapper = (container: HTMLElement) => container.querySelector<HTMLElement>('[data-reader-body]')!;
+
+  it('paints no canvas of its own in dark mode, so the reader surface shows behind the mail', async () => {
+    useThemeStore.setState({ resolvedTheme: 'dark' });
+    const { container } = await show(message({ html: '<p>Some <b>formatted</b> text</p>' }));
+    expect(frame(container)).toContain('background: transparent');
+    expect(frame(container)).not.toContain('background: #ffffff');
+  });
+
+  it('keeps the white page of a mail in a light theme', async () => {
+    const { container } = await show(message({ html: '<p>Some <b>formatted</b> text</p>' }));
+    expect(frame(container)).toContain('background: #ffffff');
+    expect(frame(container)).not.toContain('background: transparent');
+  });
+
+  it('sits on the theme surface in dark mode, not on a fixed grey', async () => {
+    useThemeStore.setState({ resolvedTheme: 'dark' });
+    const { container } = await show(message({ html: '<p>Some <b>formatted</b> text</p>' }));
+    expect(wrapper(container).style.backgroundColor).toBe('');
+    expect(wrapper(container).className).toContain('bg-background');
+  });
+
+  it('gives a mail shown dark in a light theme the dark surface of that theme', async () => {
+    const { container } = await show(message({ html: '<p>Some <b>formatted</b> text</p>' }));
+    act(() => { screen.getByTitle('view_in_dark_mode').click(); });
+    expect(wrapper(container).classList).toContain('dark');
+    expect(wrapper(container).classList).toContain('bg-background');
+    expect(wrapper(container).style.backgroundColor).toBe('');
+  });
+
+  it('leaves the light surface alone when the mail is not shown dark', async () => {
+    const { container } = await show(message({ html: '<p>Some <b>formatted</b> text</p>' }));
+    expect(wrapper(container).classList).not.toContain('dark');
+  });
+
+  const loadFrame = async (container: HTMLElement) => {
+    const iframe = container.querySelector('iframe')!;
+    const host = document.createElement('iframe');
+    document.body.appendChild(host);
+    const doc = host.contentDocument!;
+    doc.body.innerHTML = '<p>Some <b>formatted</b> text</p>';
+    Object.defineProperty(doc, 'URL', { value: 'about:srcdoc' });
+    Object.defineProperty(iframe, 'contentDocument', { get: () => doc });
+    darkPass.calls.length = 0;
+    await act(async () => { iframe.dispatchEvent(new Event('load')); });
+    return darkPass.calls;
+  };
+
+  it('hands the dark pass the colour of the surface behind the frame', async () => {
+    useThemeStore.setState({ resolvedTheme: 'dark' });
+    const { container } = await show(message({ html: '<p>Some <b>formatted</b> text</p>' }));
+    wrapper(container).style.backgroundColor = 'rgb(46, 52, 64)';
+    const calls = await loadFrame(container);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].canvas).toEqual({ r: 46, g: 52, b: 64, a: 1 });
+  });
+
+  it('falls back to a dark canvas when nothing behind the frame is painted', async () => {
+    useThemeStore.setState({ resolvedTheme: 'dark' });
+    const { container } = await show(message({ html: '<p>Some <b>formatted</b> text</p>' }));
+    const calls = await loadFrame(container);
+    expect(calls[0].canvas).toEqual({ r: 20, g: 20, b: 20, a: 1 });
+  });
+
+  it('rebuilds the dark frame for another theme', async () => {
+    useThemeStore.setState({ resolvedTheme: 'dark', activeThemeId: null });
+    const { container } = await show(message({ html: '<p>Some <b>formatted</b> text</p>' }));
+    const before = frame(container);
+    await act(async () => { useThemeStore.setState({ activeThemeId: 'builtin-nord' }); });
+    expect(frame(container)).not.toBe(before);
   });
 });
 
@@ -216,18 +297,29 @@ describe('mail in the app font and colours', () => {
 });
 
 describe('reading width', () => {
-  it('keeps HTML mail to about 80 characters a line, centred, when comfortable', async () => {
+  it('keeps HTML mail to about 80 characters a line, centred, letting wider layouts past, when comfortable', async () => {
     useSettingsStore.setState({ readingWidth: 'comfortable' } as never);
     const { container } = await show(message({ html: '<p>Some <b>formatted</b> text</p>' }));
-    expect(container.querySelector('iframe')!.getAttribute('srcdoc')).toContain('body{max-width:80ch!important;margin-inline:auto!important}');
+    expect(container.querySelector('iframe')!.getAttribute('srcdoc')).toContain('body:not([data-bulwark-measure-released]){max-width:60ch!important;margin-inline:auto!important}');
   });
 
   it('keeps plain text to about 80 characters a line, centred, when comfortable', async () => {
     useSettingsStore.setState({ readingWidth: 'comfortable' } as never);
     await show(message({ text: 'Plain words here' }));
     const body = screen.getByText('Plain words here').closest('.email-content-text') as HTMLElement;
-    expect(body.style.maxWidth).toBe('80ch');
+    expect(body.style.maxWidth).toBe('60ch');
     expect(body.style.marginInline).toBe('auto');
+  });
+
+  it('gives monospace plain text a column of 80 of its characters', async () => {
+    useSettingsStore.setState({ readingWidth: 'comfortable', plainTextFont: 'mono' } as never);
+    try {
+      await show(message({ text: 'Plain words here' }));
+      const body = screen.getByText('Plain words here').closest('.email-content-text') as HTMLElement;
+      expect(body.style.maxWidth).toBe('80ch');
+    } finally {
+      useSettingsStore.setState({ plainTextFont: 'sans' } as never);
+    }
   });
 
   it('centres the reader view text at about 80 characters a line when comfortable', async () => {
@@ -237,13 +329,60 @@ describe('reading width', () => {
     const readerItem = screen.getAllByRole('menuitem').find((el) => el.textContent?.includes('reader_view'))!;
     await act(async () => { readerItem.click(); });
     const body = screen.getByTestId('reader-view-body');
-    expect(body.style.maxWidth).toBe('80ch');
+    expect(body.style.maxWidth).toBe('60ch');
     expect(body.style.marginInline).toBe('auto');
   });
 
   it('uses the full width by default', async () => {
     const { container } = await show(message({ html: '<p>Some <b>formatted</b> text</p>' }));
-    expect(container.querySelector('iframe')!.getAttribute('srcdoc')).not.toContain('80ch');
+    expect(container.querySelector('iframe')!.getAttribute('srcdoc')).not.toContain('60ch');
+  });
+});
+
+describe('centered reading width', () => {
+  const card = (container: HTMLElement) => container.querySelector<HTMLElement>('[data-reading-card]');
+
+  it('frames the message in a centered card that follows the pane up to 882px', async () => {
+    useSettingsStore.setState({ readingWidth: 'centered' } as never);
+    const { container } = await show(message({ html: '<p>Some text</p>' }));
+    const frame = card(container)!;
+    expect(frame).toHaveClass('mx-auto', 'my-4', 'max-w-(--reading-card-width)', 'bg-card', 'rounded-xl');
+    expect(frame.style.getPropertyValue('--reading-card-width')).toBe('882px');
+    expect(container.querySelector<HTMLElement>('[data-reader-scroll]')).toHaveClass('px-4');
+  });
+
+  it('lets HTML mail fill the card', async () => {
+    useSettingsStore.setState({ readingWidth: 'centered' } as never);
+    const { container } = await show(message({ html: '<p>Some <b>formatted</b> text</p>' }));
+    expect(container.querySelector('iframe')!.getAttribute('srcdoc')).not.toContain('60ch');
+  });
+
+  it('lets plain text fill the card', async () => {
+    useSettingsStore.setState({ readingWidth: 'centered' } as never);
+    await show(message({ text: 'Plain words here' }));
+    const body = screen.getByText('Plain words here').closest('.email-content-text') as HTMLElement;
+    expect(body.style.maxWidth).toBe('');
+  });
+
+  it('centres the reader view text at the card width', async () => {
+    useSettingsStore.setState({ readingWidth: 'centered' } as never);
+    await show(message({ html: '<p>Read this in peace.</p>' }));
+    await act(async () => { screen.getByRole('button', { name: 'more_actions' }).click(); });
+    const readerItem = screen.getAllByRole('menuitem').find((el) => el.textContent?.includes('reader_view'))!;
+    await act(async () => { readerItem.click(); });
+    const body = screen.getByTestId('reader-view-body');
+    expect(body.style.maxWidth).toBe('882px');
+    expect(body.style.marginInline).toBe('auto');
+  });
+
+  it('keeps the same card width in Mountain View', async () => {
+    useSettingsStore.setState({ readingWidth: 'centered', interfaceLayout: 'mountain-view' } as never);
+    try {
+      const { container } = await show(message({ html: '<p>Some text</p>' }));
+      expect(card(container)!.style.getPropertyValue('--reading-card-width')).toBe('882px');
+    } finally {
+      useSettingsStore.setState({ interfaceLayout: 'default' } as never);
+    }
   });
 });
 
@@ -260,8 +399,8 @@ describe('message card', () => {
     expect(frame).toHaveTextContent('Alice');
     // Its look comes from the theme: surface, border and corner tokens.
     expect(frame).toHaveClass('bg-card', 'border', 'border-border', 'rounded-xl');
-    // Centred, and no wider than the 80-character column it frames.
-    expect(frame).toHaveClass('mx-auto', 'max-w-(--reading-card-width)');
+    expect(frame).toHaveClass('mx-auto', 'my-4', 'max-w-(--reading-card-width)');
+    expect(container.querySelector<HTMLElement>('[data-reader-scroll]')).toHaveClass('px-4');
     expect(frame.style.getPropertyValue('--reading-card-width')).toBe('calc(0.875rem * 44 + 2.5rem)');
   });
 
@@ -298,12 +437,9 @@ describe('message card', () => {
     useThemeStore.setState({ resolvedTheme: 'dark' });
     const { container } = await show(message({ html: '<p>Some text</p>' }));
     expect(card(container)).toBeNull();
-    const pane = container.querySelector<HTMLElement>('[data-reader-scroll]')!;
-    expect(pane.className).toBe('flex-1 overflow-auto overscroll-contain bg-muted/30');
-    const wrapper = pane.firstElementChild as HTMLElement;
-    expect(wrapper.className).toBe('min-h-full flex flex-col');
-    expect(wrapper.getAttribute('style')).toBeNull();
-    expect(container.querySelector<HTMLElement>('[data-reader-body]')!.style.backgroundColor).toBe('rgb(18, 18, 18)');
+    const body = container.querySelector<HTMLElement>('[data-reader-body]')!;
+    expect(body.style.backgroundColor).toBe('');
+    expect(body).toHaveClass('bg-background');
   });
 
   it('draws no card on a phone, where the column already fills the screen', async () => {
@@ -369,16 +505,12 @@ describe('HTML mail as plain text', () => {
     expect(screen.queryByTestId('plain-view-note')).toBeNull();
   });
 
-  it('shows HTML mail formatted by default', async () => {
-    const { container } = await show(message({ html: '<p>Fancy <b>HTML</b> version</p>', text: 'The plain version' }));
-    expect(container.querySelector('iframe')).not.toBeNull();
-  });
 });
 
 describe('pausing animated images', () => {
   const frameKey = async () => {
     const { container } = await show(message({ html: '<p>Look <img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" alt="x"></p>' }));
-    return /data-reading="([^"]*)"/.exec(container.querySelector('iframe')!.getAttribute('srcdoc')!)?.[1];
+    return /<!--reading (\S*?)(?: surface \S*)?-->/.exec(container.querySelector('iframe')!.getAttribute('srcdoc')!)?.[1];
   };
 
   it('follows reduce motion by default', async () => {

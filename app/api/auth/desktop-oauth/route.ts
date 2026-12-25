@@ -6,13 +6,17 @@ import { DEFAULT_OAUTH_SCOPES, withProviderDataScopes } from '@/lib/oauth/scopes
 import { getDiscoveryValidator } from '@/lib/oauth/token-exchange';
 import { discoveryBase, signInIssuerRule } from '@/lib/oauth/sign-in-servers';
 import { loggableError } from '@/lib/oauth/answer-summary';
-import { resolveCustomUpstream } from '@/lib/oauth/custom-upstream';
+import { resolveCustomUpstream, type CustomUpstream } from '@/lib/oauth/custom-upstream';
+import { discoveryFetch, fetchProviderEndpoint } from '@/lib/oauth/provider-fetch';
+import { OAUTH_ANSWER_MAX_BYTES, readJsonCapped } from '@/lib/security/capped-body';
 import { rejectCrossOriginRequest } from '@/lib/security/same-origin';
+import { readJsonBody } from '@/lib/api/json-body';
+import { invalidJsonBody } from '@/lib/api/responses';
 
-/** The client id on a server that won't register one: 0.16 accepts any id. */
+/** The client id on a server that won't register one. */
 const FALLBACK_CLIENT_ID = 'bulwark-desktop';
 const REGISTERED_REDIRECT = 'http://127.0.0.1/bulwark-desktop/callback';
-/** Only tried when the server says no to loopback. Neither Stalwart line takes this one. */
+/** Only tried when the server says no to loopback. Stalwart doesn't take this one. */
 const SCHEME_REDIRECT = 'bulwark://sign-in/callback';
 const REGISTER_TIMEOUT_MS = 5000;
 
@@ -31,8 +35,8 @@ function isLoopbackRedirect(value: unknown): boolean {
  * ids are stateless, so the same metadata gives the same id and nothing is
  * stored. It accepts a loopback redirect and ignores the port when matching.
  */
-async function postRegistration(endpoint: string, redirectUri: string, scope: string): Promise<Response> {
-  return fetch(endpoint, {
+async function postRegistration(upstream: CustomUpstream, endpoint: string, redirectUri: string, scope: string): Promise<Response> {
+  return fetchProviderEndpoint(endpoint, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -45,21 +49,21 @@ async function postRegistration(endpoint: string, redirectUri: string, scope: st
     }),
     redirect: 'error',
     signal: AbortSignal.timeout(REGISTER_TIMEOUT_MS),
-  });
+  }, { discoveryUrl: upstream.serverUrl, upstream });
 }
 
 async function clientIdOf(response: Response): Promise<string | null> {
-  const body = (await response.json().catch(() => null)) as { client_id?: unknown } | null;
+  const body = await readJsonCapped<{ client_id?: unknown } | null>(response, OAUTH_ANSWER_MAX_BYTES).catch(() => null);
   return typeof body?.client_id === 'string' && body.client_id ? body.client_id : null;
 }
 
-async function registerClient(endpoint: string, scope: string): Promise<{ clientId: string; useScheme: boolean }> {
+async function registerClient(upstream: CustomUpstream, endpoint: string, scope: string): Promise<{ clientId: string; useScheme: boolean }> {
   try {
-    const response = await postRegistration(endpoint, REGISTERED_REDIRECT, scope);
+    const response = await postRegistration(upstream, endpoint, REGISTERED_REDIRECT, scope);
     if (response.ok) return { clientId: (await clientIdOf(response)) ?? FALLBACK_CLIENT_ID, useScheme: false };
-    const refusal = (await response.json().catch(() => null)) as { error?: unknown } | null;
+    const refusal = await readJsonCapped<{ error?: unknown } | null>(response, OAUTH_ANSWER_MAX_BYTES).catch(() => null);
     if (refusal?.error === 'invalid_redirect_uri') {
-      const second = await postRegistration(endpoint, SCHEME_REDIRECT, scope);
+      const second = await postRegistration(upstream, endpoint, SCHEME_REDIRECT, scope);
       const clientId = second.ok ? await clientIdOf(second) : null;
       if (clientId) return { clientId, useScheme: true };
     }
@@ -80,7 +84,9 @@ export async function POST(request: NextRequest) {
   const crossOrigin = rejectCrossOriginRequest(request);
   if (crossOrigin) return crossOrigin;
   try {
-    const { serverUrl, redirectUri } = await request.json();
+    const json = await readJsonBody(request);
+    if (json == null) return invalidJsonBody();
+    const { serverUrl, redirectUri } = json;
     if (!isLoopbackRedirect(redirectUri)) {
       return NextResponse.json({ error: 'invalid_redirect' }, { status: 400 });
     }
@@ -93,16 +99,17 @@ export async function POST(request: NextRequest) {
     // the same base as the code exchange for this server (getRequiredConfig).
     const metadata = await discoverOAuth(discoveryBase(upstream.serverUrl), {
       validateEndpoint: getDiscoveryValidator(upstream.serverUrl),
+      request: discoveryFetch(upstream),
       issuerRule: signInIssuerRule(),
     });
     if (!metadata) return NextResponse.json({ error: 'no_oauth' }, { status: 404 });
 
     const scope = withProviderDataScopes(DEFAULT_OAUTH_SCOPES, metadata.scopes_supported);
-    // RFC 8414 says where. Without it, Stalwart's path: 0.16's documents don't always name it.
+    // RFC 8414 says where. Without it, Stalwart's path.
     const validate = getDiscoveryValidator(upstream.serverUrl);
     const named = metadata.registration_endpoint;
     const endpoint = named && (!validate || (await validate(named))) ? named : `${upstream.serverUrl}/auth/register`;
-    const { clientId, useScheme } = await registerClient(endpoint, scope);
+    const { clientId, useScheme } = await registerClient(upstream, endpoint, scope);
     return NextResponse.json({
       authorization_endpoint: metadata.authorization_endpoint,
       client_id: clientId,

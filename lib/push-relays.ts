@@ -3,6 +3,7 @@
 // registration (which carries their address label) at an arbitrary host.
 
 import type { PushRelayOption, SettingsPolicy } from '@/lib/admin/types';
+import { trimUrl } from '@/lib/http-url';
 import { relayAllowed } from '@/lib/outgoing-hosts';
 
 // Hosted relay so self-hosters don't need their own VAPID + Firebase setup.
@@ -14,8 +15,9 @@ export type PushRelayPolicy = Partial<
   Pick<SettingsPolicy, 'pushRelays' | 'pushRelayUrl' | 'pushRelayUrlLocked'>
 >;
 
+/** A relay URL of the admin's policy or the user's stored choice, '' when missing. */
 export function normalizeRelayUrl(url: string | null | undefined): string {
-  return (url ?? '').trim().replace(/\/+$/, '');
+  return trimUrl(url ?? '');
 }
 
 export function isValidRelayUrl(url: string | null | undefined): boolean {

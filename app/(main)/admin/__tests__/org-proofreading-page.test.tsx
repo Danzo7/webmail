@@ -1,6 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 
+// Admin texts come from the catalog (admin.*): render them in English.
+vi.mock('next-intl', async () => (await import('@/lib/__tests__/helpers/next-intl')).english());
+
 // Organisation > Proofreading: the four states for everyone or a group, the
 // per-plugin lock, and the warning (with a shortcut) when proofreading is
 // required but no checker plugin is forced on.
@@ -37,7 +40,7 @@ import { EVERYONE, useOrgScopeStore } from '@/components/admin/org/use-org-polic
 
 const POLICY = {
   restrictions: {}, features: {}, defaults: {}, themePolicy: {},
-  forceEnabledPlugins: [], approvedPlugins: [], forceEnabledThemes: [], organisation: {},
+  forceEnabledPlugins: [], forceEnabledThemes: [], organisation: {},
   scopes: [{ id: 'sales', label: 'Sales', match: { groups: ['sales@example.org'] }, policy: {} }],
 };
 

@@ -1,6 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 
+// Admin texts come from the catalog (admin.*): render them in English.
+vi.mock('next-intl', async () => (await import('@/lib/__tests__/helpers/next-intl')).english());
+
 // Organisation > Templates: the admin library per scope (a scope adds to
 // Everyone's by id) and the restrictions on users' own and team templates,
 // saved in one PUT.
@@ -29,7 +32,7 @@ const WELCOME = { id: 'welcome', name: 'Welcome', subject: 'Hello', body: '<p>Hi
 const POLICY = {
   restrictions: {},
   features: {}, defaults: {}, themePolicy: {},
-  forceEnabledPlugins: [], approvedPlugins: [], forceEnabledThemes: [],
+  forceEnabledPlugins: [], forceEnabledThemes: [],
   organisation: { templates: { library: [WELCOME] } },
   scopes: [{ id: 'two', label: 'Org two', match: { domains: ['org-two.test'] }, policy: {} }],
 };

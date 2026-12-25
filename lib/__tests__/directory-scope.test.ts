@@ -66,6 +66,14 @@ describe('the directory rules of the admin policy', () => {
     expect(client.getIdentities).toHaveBeenCalledTimes(1);
   });
 
+  it("ask for the account's identities again after a request that failed", async () => {
+    setRules({ directorySameDomainOnly: true });
+    const client = makeClient('me@example.org', ['me@example.com']);
+    client.getIdentities.mockRejectedValueOnce(new Error('offline'));
+    expect(await shown(client)).toEqual(['me@example.org', 'ana@example.org', 'NoReply@example.org']);
+    expect(await shown(client)).toEqual(['me@example.org', 'ana@example.org', 'cy@example.com', 'NoReply@example.org']);
+  });
+
   // Server routes import the contact store, which imports this module; the
   // auth store pulls modules that only run in the browser (next build fails).
   it('import no store that only runs in the browser', () => {
@@ -80,11 +88,6 @@ describe('the directory rules of the admin policy', () => {
   it('hide the listed account names in every domain', async () => {
     setRules({ directoryHiddenLocalparts: ['noreply', 'cy'] });
     expect(await shown(makeClient('me@example.org'))).toEqual(['me@example.org', 'ana@example.org', 'bob@example.net', null]);
-  });
-
-  it('drop an entry without an address under the domain rule', async () => {
-    setRules({ directorySameDomainOnly: true });
-    expect(await shown(makeClient('me@example.org'))).not.toContain(null);
   });
 
   it('match an entry without an email by the address in its name, as the plugin lookup does', async () => {
@@ -142,9 +145,8 @@ describe('every list of the server accounts', () => {
   // policy's rules (loadScopedPrincipalDirectory or directoryScopeFor) or
   // shows no one; a new one has to be added here with its reason.
   const ALLOWED: Record<string, string> = {
-    'lib/jmap/client.ts': 'defines the calls',
-    'lib/jmap/client-interface.ts': 'declares the calls',
-    'lib/demo/demo-client.ts': 'the demo server',
+    'lib/jmap/principal-calls.ts': 'defines the calls',
+    'lib/demo/demo-shares.ts': 'the demo server',
     'lib/jmap/principal-directory.ts': 'the shared listing the rules narrow',
     'lib/directory-scope.ts': 'applies the rules',
     'lib/jmap/principal-cache.ts': 'keeps the listing for the names of sharees already granted',

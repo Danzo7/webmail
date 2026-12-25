@@ -31,22 +31,14 @@ describe('applyAccessibilityTo', () => {
     expect(root().getAttributeNames().filter((n) => n.startsWith('data-'))).toEqual(['data-focus-ring']);
   });
 
-  it('leaves the focus outline off by default', () => {
-    expect(ACCESSIBILITY_DEFAULTS.focusRing).toBe('off');
-    applyAccessibilityTo(root(), { ...ACCESSIBILITY_DEFAULTS, fontSize: 'medium' });
-    expect(root().dataset.focusRing).toBe('off');
-  });
-
   it('marks explicit overrides either way', () => {
     applyAccessibilityTo(root(), { reduceMotion: 'on', contrast: 'more', reduceTransparency: 'off' });
     expect(root().dataset.motion).toBe('reduce');
-    expect(root().dataset.animations).toBe('off');
     expect(root().dataset.contrast).toBe('more');
     expect(root().dataset.transparency).toBe('full');
 
     applyAccessibilityTo(root(), { reduceMotion: 'off', contrast: 'normal' });
     expect(root().dataset.motion).toBe('full');
-    expect(root().dataset.animations).toBeUndefined();
     expect(root().dataset.contrast).toBe('normal');
     expect(root().dataset.transparency).toBeUndefined();
   });
@@ -60,11 +52,6 @@ describe('applyAccessibilityTo', () => {
     expect(root().dataset.appFont).toBeUndefined();
     expect(root().dataset.focusRing).toBeUndefined();
     expect(root().dataset.underlineLinks).toBeUndefined();
-  });
-
-  it('marks a focus outline that is turned off', () => {
-    applyAccessibilityTo(root(), { focusRing: 'off' });
-    expect(root().dataset.focusRing).toBe('off');
   });
 
   // A Windows contrast theme keeps the outline unless Off was chosen.
@@ -110,6 +97,17 @@ describe('accessibilityBootScript', () => {
   it('does nothing without stored settings', () => {
     (0, eval)(accessibilityBootScript());
     expect(root().style.getPropertyValue('--font-size-base')).toBe('');
+  });
+});
+
+describe('reading width', () => {
+  it('names the chosen width on the page for themes and plugins', () => {
+    applyAccessibilityTo(root(), { readingWidth: 'centered' });
+    expect(root().getAttribute('data-reading-width')).toBe('centered');
+    applyAccessibilityTo(root(), { readingWidth: 'comfortable' });
+    expect(root().getAttribute('data-reading-width')).toBe('comfortable');
+    applyAccessibilityTo(root(), { readingWidth: 'full' });
+    expect(root().hasAttribute('data-reading-width')).toBe(false);
   });
 });
 

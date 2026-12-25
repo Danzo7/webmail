@@ -7,17 +7,21 @@ import { Input } from '@/components/ui/input';
 import { Star, Plus, Square, CheckSquare, Braces } from '@/components/icons';
 import { ContextMenu, ContextMenuItem } from '@/components/ui/context-menu';
 import { useContextMenu } from '@/hooks/use-context-menu';
-import { cn } from '@/lib/utils';
+import { cn } from '@/lib/cn';
 import { validateTemplateName } from '@/lib/template-utils';
 import { BUILT_IN_PLACEHOLDERS } from '@/lib/template-types';
-import type { EmailTemplate } from '@/lib/template-types';
+import type { EmailTemplate, TemplateSender } from '@/lib/template-types';
+import { isValidEmail } from '@/lib/validation';
 import { useTemplateStore } from '@/stores/template-store';
 import { useAuthStore } from '@/stores/auth-store';
 import { RichTextEditor } from '@/components/email/rich-text-editor';
-import { plainTextToComposerBody } from '@/lib/email-composer-utils';
+import { splitRecipients } from '@/lib/email-composer-utils';
+import { isHtmlSource, plainTextToComposerBody } from '@/lib/text-to-paragraph-html';
 import { htmlToPlainText } from '@/lib/html-to-text';
 import type { Editor } from '@tiptap/react';
 
+
+type SenderMode = 'member' | 'mailbox' | 'static';
 
 interface TemplateFormProps {
   template?: EmailTemplate;
@@ -39,6 +43,8 @@ interface TemplateFormProps {
    * identity ids are each member's own, and no favourite.
    */
   shared?: boolean;
+  /** The group mailbox's address, offered as "this mailbox" on a shared template. */
+  sharedMailboxEmail?: string;
   /** A save is under way: the save button waits. */
   busy?: boolean;
   /** The templates whose categories the category field suggests; the browser's list when left out. */
@@ -47,7 +53,7 @@ interface TemplateFormProps {
   onDirtyChange?: (dirty: boolean) => void;
 }
 
-export function TemplateForm({ template, initialData, onSave, onCancel, shared = false, busy = false, categorySource, onDirtyChange }: TemplateFormProps) {
+export function TemplateForm({ template, initialData, onSave, onCancel, shared = false, sharedMailboxEmail, busy = false, categorySource, onDirtyChange }: TemplateFormProps) {
   const t = useTranslations('templates');
   const tSettings = useTranslations('settings.templates');
   const tComposer = useTranslations('email_composer');
@@ -76,12 +82,19 @@ export function TemplateForm({ template, initialData, onSave, onCancel, shared =
     template?.defaultRecipients?.bcc?.join(', ') || initialData?.bcc?.join(', ') || ''
   );
   const [identityId, setIdentityId] = useState(template?.identityId || '');
+  const mailboxSender = shared && sharedMailboxEmail && isValidEmail(sharedMailboxEmail) ? sharedMailboxEmail : undefined;
+  const [senderMode, setSenderMode] = useState<SenderMode>(() => {
+    if (!template?.sender) return 'member';
+    return template.sender.mode === 'mailbox' && template.sender.email === mailboxSender ? 'mailbox' : 'static';
+  });
+  const [senderEmail, setSenderEmail] = useState(template?.sender?.email || '');
+  const [senderError, setSenderError] = useState<string | null>(null);
   const [isFavorite, setIsFavorite] = useState(template?.isFavorite || false);
   const [nameError, setNameError] = useState<string | null>(null);
   const placeholderMenu = useContextMenu<'subject' | 'body'>();
 
   // Changed from what the form opened with.
-  const snapshot = JSON.stringify([name, category, subject, body, isHTML, toRecipients, ccRecipients, bccRecipients, identityId, isFavorite]);
+  const snapshot = JSON.stringify([name, category, subject, body, isHTML, toRecipients, ccRecipients, bccRecipients, identityId, senderMode, senderEmail, isFavorite]);
   const [initialSnapshot] = useState(snapshot);
   const dirty = snapshot !== initialSnapshot;
   const onDirtyChangeRef = useRef(onDirtyChange);
@@ -105,12 +118,19 @@ export function TemplateForm({ template, initialData, onSave, onCancel, shared =
       return;
     }
 
-    const parseRecipients = (val: string) =>
-      val.split(',').map((s) => s.trim()).filter(Boolean);
+    const to = splitRecipients(toRecipients);
+    const cc = splitRecipients(ccRecipients);
+    const bcc = splitRecipients(bccRecipients);
 
-    const to = parseRecipients(toRecipients);
-    const cc = parseRecipients(ccRecipients);
-    const bcc = parseRecipients(bccRecipients);
+    let sender: TemplateSender | undefined;
+    if (shared && senderMode !== 'member') {
+      const email = senderMode === 'mailbox' ? mailboxSender : senderEmail.trim();
+      if (!email || !isValidEmail(email)) {
+        setSenderError('invalid_sender');
+        return;
+      }
+      sender = { mode: senderMode, email };
+    }
 
     onSave({
       name: name.trim(),
@@ -122,6 +142,7 @@ export function TemplateForm({ template, initialData, onSave, onCancel, shared =
         ? { to: to.length ? to : undefined, cc: cc.length ? cc : undefined, bcc: bcc.length ? bcc : undefined }
         : undefined,
       identityId: shared ? undefined : identityId || undefined,
+      sender: shared ? sender : undefined,
       isFavorite: shared ? false : isFavorite,
     });
   };
@@ -141,15 +162,26 @@ export function TemplateForm({ template, initialData, onSave, onCancel, shared =
   };
 
   // Switching the body between plain text and HTML converts what is there,
-  // so neither editor ever shows the other format's source (#1506).
+  // so neither editor ever shows the other format's source (#1506). HTML
+  // written or pasted as source is taken as it is (#2318).
   const toggleHTML = () => {
     if (isHTML) {
       editorRef.current = null;
       setBody((prev) => htmlToPlainText(prev, { paragraphSpacing: true }));
     } else {
-      setBody((prev) => plainTextToComposerBody(prev));
+      setBody((prev) => (isHtmlSource(prev) ? prev : plainTextToComposerBody(prev)));
     }
     setIsHTML(!isHTML);
+  };
+
+  // Source pasted into the rich editor is inserted as what it describes, too.
+  const pasteHtmlSource = (e: React.ClipboardEvent) => {
+    const editor = editorRef.current;
+    const text = e.clipboardData.getData('text/plain');
+    if (!editor || editor.isDestroyed || !isHtmlSource(text)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    editor.chain().focus().insertContent(text).run();
   };
 
   const placeholderButton = (field: 'subject' | 'body') => (
@@ -226,7 +258,7 @@ export function TemplateForm({ template, initialData, onSave, onCancel, shared =
           {placeholderButton('body')}
         </div>
         {isHTML ? (
-          <div className="mt-1 rounded-md border border-border overflow-hidden" data-testid="template-body-editor">
+          <div className="mt-1 rounded-md border border-border overflow-hidden" data-testid="template-body-editor" onPasteCapture={pasteHtmlSource}>
             <RichTextEditor
               content={body}
               onChange={setBody}
@@ -289,7 +321,41 @@ export function TemplateForm({ template, initialData, onSave, onCancel, shared =
         </div>
       </div>
 
-      {!shared && identities.length > 1 && (
+      {shared ? (
+        <div>
+          <label htmlFor={labelFor("sender")} className="text-sm font-medium text-foreground">{tSettings('identity')}</label>
+          <select
+            id={labelFor("sender")}
+            value={senderMode}
+            onChange={(e) => { setSenderMode(e.target.value as SenderMode); setSenderError(null); }}
+            className="mt-1 w-full px-3 py-2 text-sm rounded-md bg-background border border-border text-foreground focus:outline-hidden"
+          >
+            <option value="member">{tSettings('sender_member')}</option>
+            {mailboxSender && (
+              <option value="mailbox" dir="ltr">{tSettings('sender_mailbox', { email: mailboxSender })}</option>
+            )}
+            <option value="static">{tSettings('sender_static')}</option>
+          </select>
+          {senderMode === 'static' && (
+            <Input
+              id={labelFor("sender-email")}
+              value={senderEmail}
+              onChange={(e) => { setSenderEmail(e.target.value); setSenderError(null); }}
+              placeholder={tSettings('recipients_placeholder')}
+              aria-label={tSettings('sender_address')}
+              aria-invalid={senderError ? true : undefined}
+              aria-describedby={senderError ? labelFor("sender-error") : undefined}
+              className={cn('mt-2', senderError && 'border-destructive')}
+              dir="ltr"
+            />
+          )}
+          {senderError && (
+            <p id={labelFor("sender-error")} className="text-xs text-red-600 dark:text-red-400 mt-1">
+              {tSettings(`validation.${senderError}`)}
+            </p>
+          )}
+        </div>
+      ) : identities.length > 1 && (
         <div>
           <label htmlFor={labelFor("identity")} className="text-sm font-medium text-foreground">{tSettings('identity')}</label>
           <select

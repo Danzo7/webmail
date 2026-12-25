@@ -12,9 +12,16 @@
 
 import type { EmailTemplate } from '@/lib/template-types';
 import { toAsciiDomain } from '@/lib/idn';
+import { parseHttpUrl } from '@/lib/http-url';
+import { parseRules, type ProtectionRule } from '@/lib/org/data-protection';
+import { isRecord } from '@/lib/is-record';
 
-/** Details a user fills in once for the organisation signature. */
-export const SIGNATURE_FIELDS = ['title', 'department', 'phone', 'mobile'] as const;
+/**
+ * Details a user fills in once for the organisation signature.
+ * `name_prefix` and `name_suffix` are the titles before and after the name
+ * ("Dr.", "PhD"); `title` is the job title.
+ */
+export const SIGNATURE_FIELDS = ['name_prefix', 'name_suffix', 'title', 'department', 'phone', 'mobile'] as const;
 export type SignatureField = (typeof SIGNATURE_FIELDS)[number];
 
 /** A template of the admin library: read-only for users. */
@@ -38,6 +45,7 @@ export interface ClassificationLabel {
   subjectPrefix: string;
   /** Value of the admin's extra header for this label; '' writes none. */
   extraHeaderValue: string;
+  requireEncryption?: boolean;
 }
 
 /** An out-of-office reply text of the admin library. */
@@ -50,6 +58,19 @@ export interface VacationTemplate {
   text: string;
   /** Optional HTML version; '' for none. */
   html: string;
+}
+
+/** An invitation destination. Acceptance is controlled by its calendar server. */
+export interface CalendarResource {
+  id: string;
+  name: string;
+  email: string;
+  kind: 'resource' | 'location';
+  category: string;
+  location: string;
+  capacity: number;
+  equipment: string;
+  accessibility: string;
 }
 
 /** An ICS feed every user in scope sees read-only. */
@@ -79,6 +100,8 @@ export type PhishingReportFormat = (typeof PHISHING_REPORT_FORMATS)[number];
 export const MIN_FEED_REFRESH_MINUTES = 60;
 
 export interface OrganisationPolicy {
+  resources: { list: CalendarResource[] };
+  dataProtection: { rules: ProtectionRule[] };
   externalMail: {
     /** "External" chip on mail from senders outside the organisation domains. */
     senderLabel: boolean;
@@ -165,6 +188,8 @@ export interface OrganisationPolicy {
     noExport: boolean;
     noPrint: boolean;
     noInstallPrompt: boolean;
+    /** No card offering to turn on browser notifications; Settings still can. */
+    noNotificationPrompt: boolean;
     pushWithoutContent: boolean;
     watermark: boolean;
     noOffline: boolean;
@@ -188,9 +213,26 @@ export interface OrganisationPolicy {
     /** A group address that gets free/busy access to every user's default calendar; '' is off. */
     freeBusyGroup: string;
   };
+  teamMailboxes: {
+    /**
+     * Notes and assignment in team mailboxes (Stalwart group accounts). Read
+     * per group: lib/team-mailboxes/policy.ts resolves it for one group only.
+     */
+    enabled: boolean;
+  };
+  proofreading: {
+    /**
+     * Locale (en, de, pt-BR) to the plain text of the notice above the
+     * composer when proofreading is on. A language without text gets the
+     * built-in notice; {} is the built-in notice everywhere (#1836).
+     */
+    notice: Record<string, string>;
+  };
 }
 
 export const DEFAULT_ORGANISATION_POLICY: OrganisationPolicy = {
+  resources: { list: [] },
+  dataProtection: { rules: [] },
   externalMail: { senderLabel: false, recipientWarning: false, domains: [], trustContacts: true },
   signature: { html: '', text: '', fields: [] },
   disclaimer: { html: '', text: '' },
@@ -203,12 +245,14 @@ export const DEFAULT_ORGANISATION_POLICY: OrganisationPolicy = {
   vacationTemplates: { library: [] },
   retention: { trashDays: 0, junkDays: 0 },
   devices: {
-    noDownloads: false, noExport: false, noPrint: false, noInstallPrompt: false,
+    noDownloads: false, noExport: false, noPrint: false, noInstallPrompt: false, noNotificationPrompt: false,
     pushWithoutContent: false, watermark: false, noOffline: false,
     offlineMaxDays: 0, noOfflineAttachments: false, offlineMaxAttachmentMb: 0, offlineMaxTotalMb: 0,
     wipeOnForcedSignOut: false,
   },
   calendars: { feeds: [], freeBusyGroup: '' },
+  teamMailboxes: { enabled: false },
+  proofreading: { notice: {} },
 };
 
 /** Sections a scope replaces as a whole instead of per leaf. */
@@ -221,16 +265,12 @@ export type DeepPartial<T> = {
 };
 
 const MAX_TEXT = 64 * 1024;
-const MAX_LIBRARY = 200;
-const MAX_DOMAINS = 500;
+export const MAX_LIBRARY = 200;
+export const MAX_DOMAINS = 500;
 const MAX_OFFLINE_DAYS = 3650;
 const MAX_OFFLINE_MB = 1024 * 1024;
 // Same shape as the branding host rule, without the wildcard: a bare domain.
 const DOMAIN_RE = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/;
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === 'object' && !Array.isArray(value);
-}
 
 function text(value: unknown): string | undefined {
   return typeof value === 'string' ? value.slice(0, MAX_TEXT) : undefined;
@@ -248,15 +288,17 @@ function count(value: unknown, max: number): number | undefined {
 /**
  * A domain list taken apart: the usable domains, lowercased, deduplicated
  * and in ASCII form (an IDN like bücher.de becomes xn--bcher-kva.de, the
- * form mail servers use), and the entries that aren't domains.
+ * form mail servers use), the entries that aren't domains, and the domains
+ * past MAX_DOMAINS, which are left out.
  * "@example.com" and "*.example.com" are taken as example.com. Undefined for
  * anything that isn't a string or an array.
  */
-export function parseDomainList(value: unknown): { domains: string[]; rejected: string[] } | undefined {
+export function parseDomainList(value: unknown): { domains: string[]; rejected: string[]; overLimit: string[] } | undefined {
   const raw = typeof value === 'string' ? value.split(/[\s,;]+/) : Array.isArray(value) ? value : undefined;
   if (!raw) return undefined;
   const out = new Set<string>();
   const rejected: string[] = [];
+  const overLimit = new Set<string>();
   for (const item of raw) {
     if (typeof item !== 'string') continue;
     const entry = item.trim();
@@ -264,12 +306,13 @@ export function parseDomainList(value: unknown): { domains: string[]; rejected: 
     const bare = entry.toLowerCase().replace(/^\*\./, '').replace(/^@/, '').replace(/\.+$/, '');
     const domain = bare ? toAsciiDomain(bare) : null;
     if (domain && DOMAIN_RE.test(domain)) {
-      if (out.size < MAX_DOMAINS) out.add(domain);
+      if (out.size < MAX_DOMAINS || out.has(domain)) out.add(domain);
+      else overLimit.add(domain);
     } else {
       rejected.push(entry);
     }
   }
-  return { domains: [...out], rejected };
+  return { domains: [...out], rejected, overLimit: [...overLimit] };
 }
 
 /** The usable domains of a list (see parseDomainList). */
@@ -389,6 +432,7 @@ function sanitizeLabels(value: unknown): ClassificationLabel[] | undefined {
       marking: (line(item.marking, 200) ?? '').replace(/["\\]/g, ''),
       sensitivity: oneOf(item.sensitivity, LABEL_SENSITIVITIES) ?? '',
       subjectPrefix: line(item.subjectPrefix, 60) ?? '',
+      ...(item.requireEncryption === true ? { requireEncryption: true } : {}),
       extraHeaderValue: line(item.extraHeaderValue, 500) ?? '',
     };
   });
@@ -439,13 +483,24 @@ function sanitizeVacationLibrary(value: unknown): VacationTemplate[] | undefined
 
 function feedUrl(value: unknown): string | null {
   if (typeof value !== 'string') return null;
-  const v = value.trim().replace(/^webcals?:\/\//i, 'https://');
-  try {
-    const u = new URL(v);
-    return (u.protocol === 'https:' || u.protocol === 'http:') && u.hostname ? u.toString() : null;
-  } catch {
-    return null;
-  }
+  const u = parseHttpUrl(value.trim().replace(/^webcals?:\/\//i, 'https://'));
+  return u && u.hostname ? u.toString() : null;
+}
+
+export function sanitizeResources(value: unknown): CalendarResource[] | undefined {
+  const addresses = new Set<string>();
+  return byIdList<CalendarResource>(value, 500, (item, id) => {
+    const name = line(item.name, 120);
+    const address = email(item.email);
+    if (!name || !address || addresses.has(address)) return null;
+    addresses.add(address);
+    return {
+      id, name, email: address, kind: item.kind === 'location' ? 'location' : 'resource',
+      category: line(item.category, 60) ?? '', location: line(item.location, 200) ?? '',
+      capacity: count(item.capacity, 100000) ?? 0, equipment: line(item.equipment, 300) ?? '',
+      accessibility: line(item.accessibility, 300) ?? '',
+    };
+  });
 }
 
 function sanitizeFeeds(value: unknown): CompanyFeed[] | undefined {
@@ -475,6 +530,16 @@ export function sanitizeOrganisationPartial(raw: unknown): DeepPartial<Organisat
   };
 
   const ext = section('externalMail');
+  const protection = section('dataProtection');
+  // API writes reject malformed lists. A file edited outside the dashboard
+  // must not silently disable checks for every sender in its scope.
+  if ('dataProtection' in raw) assign('dataProtection', {
+    rules: parseRules(protection?.rules) ?? [{
+      id: 'invalid-protection-policy', action: 'block', detector: 'any',
+      externalOnly: false, exceptDomains: [],
+      message: 'Your organisation’s data protection rules are invalid. Ask an administrator to correct the policy.',
+    }],
+  });
   if (ext) assign('externalMail', {
     senderLabel: bool(ext.senderLabel),
     recipientWarning: bool(ext.recipientWarning),
@@ -544,6 +609,7 @@ export function sanitizeOrganisationPartial(raw: unknown): DeepPartial<Organisat
     noExport: bool(dev.noExport),
     noPrint: bool(dev.noPrint),
     noInstallPrompt: bool(dev.noInstallPrompt),
+    noNotificationPrompt: bool(dev.noNotificationPrompt),
     pushWithoutContent: bool(dev.pushWithoutContent),
     watermark: bool(dev.watermark),
     noOffline: bool(dev.noOffline),
@@ -554,8 +620,16 @@ export function sanitizeOrganisationPartial(raw: unknown): DeepPartial<Organisat
     wipeOnForcedSignOut: bool(dev.wipeOnForcedSignOut),
   });
 
+  const resources = section('resources');
+  if (resources) assign('resources', { list: sanitizeResources(resources.list) });
   const cal = section('calendars');
   if (cal) assign('calendars', { feeds: sanitizeFeeds(cal.feeds), freeBusyGroup: email(cal.freeBusyGroup) });
+
+  const team = section('teamMailboxes');
+  if (team) assign('teamMailboxes', { enabled: bool(team.enabled) });
+
+  const proof = section('proofreading');
+  if (proof) assign('proofreading', { notice: sanitizeLocaleText(proof.notice) });
 
   return out;
 }
@@ -595,6 +669,17 @@ export function strictestDevices(
   }
   return out as OrganisationPolicy['devices'];
 }
+
+/**
+ * Everything on, and each cap as low as it goes: when not even the policy can be
+ * read. Except deleting a device's mail: a policy that isn't there never asks for that.
+ */
+export const ALL_DEVICE_LIMITS: OrganisationPolicy['devices'] = {
+  ...Object.fromEntries(
+    Object.entries(DEFAULT_ORGANISATION_POLICY.devices).map(([key, off]) => [key, typeof off === 'number' ? 1 : true]),
+  ),
+  wipeOnForcedSignOut: false,
+} as OrganisationPolicy['devices'];
 
 /** Arrays that add up across scopes by id instead of replacing. */
 const ADDITIVE_LISTS: Record<string, string> = { templates: 'library', vacationTemplates: 'library', calendars: 'feeds' };

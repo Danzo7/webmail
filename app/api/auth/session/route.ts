@@ -1,10 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { cookies } from 'next/headers';
 import { logger } from '@/lib/logger';
-import { loggableError } from '@/lib/oauth/answer-summary';
 import { encryptSession, decryptSession, sessionAuthHeader, type SessionCredentials } from '@/lib/auth/crypto';
-import { SESSION_COOKIE_MAX_AGE, sessionCookieName } from '@/lib/auth/session-cookie';
-import { getCookieOptions, getSignInCookieOptions } from '@/lib/oauth/cookie-config';
+import { sessionCookieName } from '@/lib/auth/session-cookie';
+import { getSignInCookieOptions } from '@/lib/oauth/cookie-config';
 import { JmapAuthVerificationError, resolveJmapIdentity } from '@/lib/auth/verify-jmap-auth';
 import {
   clearStalwartAuthContextInStore,
@@ -13,10 +12,13 @@ import {
   wopiSignInOf,
 } from '@/lib/stalwart/auth-context';
 import { accountSlotFromBody } from '@/lib/stalwart/credentials';
+import { noteCredentialWorked } from '@/lib/stalwart/credential-liveness';
+import { recordStoredCredentialStatus } from '@/lib/stalwart/stored-credential-budget';
 import { configManager } from '@/lib/admin/config-manager';
-import { isPublicHttpUrl } from '@/lib/security/url-guard';
+import { passwordSignInDisabled } from '@/lib/auth/password-sign-in';
 import { recordLogin } from '@/lib/telemetry/login-tracker';
-import { parseJmapServers, resolveTrustedJmapUrl } from '@/lib/admin/jmap-servers';
+import { pinUpstreamJmapUrl, upstreamRefusalResponse } from '@/lib/stalwart/upstream';
+import { checkExtraAccountSignIn } from '@/lib/auth/extra-account';
 import { MAX_ACCOUNT_SLOTS } from '@/lib/account-utils';
 import { rejectCrossOriginRequest } from '@/lib/security/same-origin';
 import { rejectNonJsonBody } from '@/app/api/auth/json-request';
@@ -30,23 +32,13 @@ import { clearPairReauthInStore } from '@/lib/auth/pair-reauth';
 import { loginClientAddress } from '@/lib/auth/client-address';
 import { LOGIN_BUDGET_RETRY_AFTER_SECONDS, reserveLoginAttempt } from '@/lib/auth/verify-budget';
 import { isStoreUnavailable, storeUnavailableResponse } from '@/lib/auth/store-unavailable';
-import { isPastMaxAge, limitsEnforcedSince, maxSessionHoursFor, SESSION_TOO_OLD } from '@/lib/auth/session-age';
+import { isPastMaxAge, limitsEnforcedSince, SESSION_TOO_OLD } from '@/lib/auth/session-age';
+import { maxSessionHoursOf } from '@/lib/auth/policy-address';
 import { devicePolicyServerRefusal } from '@/lib/desktop/server-policy';
-import { endAdminSessionOfSlots, getClientIP } from '@/lib/admin/session';
-import { auditLog } from '@/lib/admin/audit';
-
-/**
- * A remembered session keeps its cookie for 30 days. One signed in with
- * "Remember me" unticked (BROWSER_SESSION_SIGN_IN) gets no expiry, so the
- * browser drops it when its session ends.
- */
-function sessionCookieOptions(remember = true) {
-  if (!remember) return getSignInCookieOptions(false);
-  return {
-    ...getCookieOptions(),
-    maxAge: SESSION_COOKIE_MAX_AGE,
-  };
-}
+import { endAdminSessionOfLogins } from '@/lib/admin/login-sign-out';
+import { internalServerError, invalidJsonBody } from '@/lib/api/responses';
+import { readJsonBody } from '@/lib/api/json-body';
+import { noStore } from '@/lib/api/no-store';
 
 /**
  * A session sealed around the impersonation master password. Handoffs made
@@ -95,10 +87,10 @@ async function checkSessionAge(
   cookieStore: Awaited<ReturnType<typeof cookies>>,
   slot: number,
   credentials: SessionCredentials,
+  request: NextRequest,
 ): Promise<{ signedInAt: number } | { maxHours: number }> {
   const signedInAt = credentials.signedInAt ?? await limitsEnforcedSince();
-  // An impersonation login is `target%master`; the policy is the target's.
-  const maxHours = await maxSessionHoursFor(credentials.username.split('%', 1)[0]);
+  const maxHours = await maxSessionHoursOf({ ...credentials, authHeader: sessionAuthHeader(credentials) }, request);
   if (isPastMaxAge(signedInAt, maxHours)) {
     await revokeWopiTokens(cookieStore, slot, [{ username: credentials.username, signedInAt }]);
     cookieStore.delete(sessionCookieName(slot));
@@ -132,10 +124,20 @@ function restoredAccount(
   return 'unknown';
 }
 
+/** The account's address as the slot's context of the same sign-in holds it. */
+function knownAddress(
+  cookieStore: Awaited<ReturnType<typeof cookies>>,
+  slot: number,
+  credentials: SessionCredentials,
+): string | undefined {
+  const context = readStalwartAuthContextFromStore(cookieStore, slot);
+  return context?.authHeader === sessionAuthHeader(credentials) && context.serverUrl === credentials.serverUrl ? context.address : undefined;
+}
+
 /**
  * Write the slot's context from its remembered session, with every field the
  * sign-in's context had: server, login, credential, the account where it
- * differs from the login (restoredAccount), and, through the writer, the
+ * differs from the login (restoredAccount), its address, and, through the writer, the
  * session's sign-in time. With the account unknown the slot is left without
  * a context: the page posts it to /api/auth/stalwart-context right after the
  * restore, which resolves the account at the mail server through the login
@@ -153,11 +155,14 @@ function restoreContext(
     return;
   }
   const { accountName } = account;
+  // Without one, the policy lookup asks the mail server (lib/auth/policy-address.ts).
+  const address = credentials.address ?? knownAddress(cookieStore, slot, credentials);
   setStalwartAuthContextInStore(cookieStore, slot, {
     serverUrl: credentials.serverUrl,
     username: credentials.username,
     authHeader: sessionAuthHeader(credentials),
     ...(accountName && accountName !== credentials.username ? { accountName } : {}),
+    ...(address !== undefined ? { address } : {}),
   });
 }
 
@@ -178,13 +183,10 @@ async function signInsIn(cookieStore: Awaited<ReturnType<typeof cookies>>, slots
 }
 
 function sessionTooOld(maxHours: number) {
-  return NextResponse.json(
-    { error: SESSION_TOO_OLD, maxHours },
-    { status: 401, headers: { 'Cache-Control': 'no-store, no-cache, must-revalidate' } },
-  );
+  return NextResponse.json({ error: SESSION_TOO_OLD, maxHours }, { status: 401 });
 }
 
-export async function POST(request: NextRequest) {
+export const POST = noStore(async function POST(request: NextRequest) {
   // CSRF gate (GHSA-qvr9-m8cq-7wvg): cookies written here are SameSite=Lax,
   // so a cross-site top-level POST would otherwise reach this handler.
   const crossOrigin = rejectCrossOriginRequest(request);
@@ -194,9 +196,8 @@ export async function POST(request: NextRequest) {
   let upstreamUrl = '';
   let upstreamTrusted = false;
   try {
-    const oauthEnabled = configManager.get<boolean>('oauthEnabled', false);
-    const oauthOnly = configManager.get<boolean>('oauthOnly', false);
-    if (oauthEnabled && oauthOnly && !configManager.get<boolean>('oauthPasswordFallbackEnabled', false)) {
+    await configManager.ensureLoaded();
+    if (passwordSignInDisabled()) {
       return NextResponse.json({ error: 'Basic authentication is disabled' }, { status: 403 });
     }
 
@@ -204,7 +205,9 @@ export async function POST(request: NextRequest) {
     // Bearer: exactly one of them.
     // `remember: false` asks for a cookie that ends with the browser session;
     // clients that send no flag get the 30-day cookie.
-    const { serverUrl, username, password, token: accessToken, slot: bodySlot, remember } = await request.json();
+    const json = await readJsonBody(request);
+    if (json == null) return invalidJsonBody();
+    const { serverUrl, username, password, token: accessToken, slot: bodySlot, remember } = json;
     if (!serverUrl || !username || typeof (password || accessToken) !== 'string' || !!password === !!accessToken) {
       return NextResponse.json({ error: 'Missing required fields' }, { status: 400 });
     }
@@ -217,28 +220,14 @@ export async function POST(request: NextRequest) {
     // `jmapServerUrl` and any entry from `jmapServers`. When neither matches,
     // we fall back to the request URL only if `allowCustomJmapEndpoint` is on
     // - and even then the URL must resolve to a public address.
-    await configManager.ensureLoaded();
-    const configuredServerUrl =
-      configManager.get<string>('jmapServerUrl', '') ||
-      process.env.JMAP_SERVER_URL ||
-      process.env.NEXT_PUBLIC_JMAP_SERVER_URL ||
-      '';
-    const allowCustomEndpoint = configManager.get<boolean>('allowCustomJmapEndpoint', false);
-    const serverList = parseJmapServers(configManager.get<unknown>('jmapServers', []));
-    const trustedUrl = resolveTrustedJmapUrl(serverUrl, configuredServerUrl, serverList);
+    const pinned = await pinUpstreamJmapUrl(serverUrl);
+    if ('refused' in pinned) return upstreamRefusalResponse(pinned.refused);
+    upstreamUrl = pinned.url;
+    upstreamTrusted = pinned.trusted;
 
-    if (trustedUrl) {
-      upstreamUrl = trustedUrl;
-      upstreamTrusted = true;
-    } else if (allowCustomEndpoint) {
-      if (!(await isPublicHttpUrl(serverUrl))) {
-        return NextResponse.json({ error: 'Server URL is not allowed' }, { status: 400 });
-      }
-      upstreamUrl = serverUrl;
-      upstreamTrusted = false;
-    } else {
-      return NextResponse.json({ error: 'JMAP server not configured' }, { status: 500 });
-    }
+    // Only as an extra account: needs a sign-in to another server here (#1687).
+    const extraAccount = await checkExtraAccountSignIn(request, upstreamUrl, username);
+    if (!extraAccount.ok) return extraAccount.response;
 
     const slot = accountSlotFromBody(bodySlot) ?? getSlot(request);
     const cookieName = sessionCookieName(slot);
@@ -268,8 +257,9 @@ export async function POST(request: NextRequest) {
     // synced settings must be keyed on the account, not on the claim.
     let normalizedServerUrl: string;
     let accountName: string;
+    let address: string;
     try {
-      ({ serverUrl: normalizedServerUrl, accountName } = await resolveJmapIdentity(upstreamUrl, authHeader, username, {
+      ({ serverUrl: normalizedServerUrl, accountName, address } = await resolveJmapIdentity(upstreamUrl, authHeader, username, {
         trusted: upstreamTrusted,
         clientIp,
       }));
@@ -280,6 +270,9 @@ export async function POST(request: NextRequest) {
       throw error;
     }
     await refund();
+    // Just signed in: an older refusal of this credential no longer applies.
+    await recordStoredCredentialStatus(authHeader, 200);
+    noteCredentialWorked(normalizedServerUrl, authHeader);
     // A sign-in kept here starts the maximum session length.
     const signedInAt = Date.now();
     // The resolved account goes into the remembered session too, also when it
@@ -287,14 +280,15 @@ export async function POST(request: NextRequest) {
     // does the lifetime asked for: a cookie put back later (returning from an
     // impersonation) keeps it.
     const remembered = remember !== false;
-    const token = encryptSession(normalizedServerUrl, username, accessToken ? { token: accessToken } : password, signedInAt, accountName, remembered);
+    const token = encryptSession(normalizedServerUrl, username, accessToken ? { token: accessToken } : password, signedInAt, accountName, remembered, address);
     const cookieStore = await cookies();
-    cookieStore.set(cookieName, token, sessionCookieOptions(remembered));
+    cookieStore.set(cookieName, token, getSignInCookieOptions(remembered));
     setStalwartAuthContextInStore(cookieStore, slot, {
       serverUrl: normalizedServerUrl,
       username,
       authHeader,
       ...(accountName !== username ? { accountName } : {}),
+      address,
     });
 
     void recordLogin(username, normalizedServerUrl);
@@ -313,30 +307,43 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    logger.error('Session store error', { error: loggableError(error) });
-    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
+    return internalServerError('Session store error', error);
   }
+});
+
+/**
+ * The slot's remembered session, or the 401 when there is none or it
+ * doesn't open (or holds the master password): that cookie is cleared, with
+ * its context.
+ */
+async function readRememberedSession(
+  request: NextRequest,
+): Promise<{ error: NextResponse } | { slot: number; cookieStore: Awaited<ReturnType<typeof cookies>>; credentials: SessionCredentials }> {
+  const slot = getSlot(request);
+  const cookieName = sessionCookieName(slot);
+  const cookieStore = await cookies();
+  const token = cookieStore.get(cookieName)?.value;
+
+  if (!token) {
+    return { error: NextResponse.json({ error: 'No session' }, { status: 401 }) };
+  }
+
+  const credentials = decryptSession(token);
+  if (!credentials || holdsMasterPassword(credentials)) {
+    cookieStore.delete(cookieName);
+    clearStalwartAuthContextInStore(cookieStore, slot);
+    return { error: NextResponse.json({ error: 'Invalid session' }, { status: 401 }) };
+  }
+  return { slot, cookieStore, credentials };
 }
 
-export async function GET(request: NextRequest) {
+export const GET = noStore(async function GET(request: NextRequest) {
   try {
-    const slot = getSlot(request);
-    const cookieName = sessionCookieName(slot);
-    const cookieStore = await cookies();
-    const token = cookieStore.get(cookieName)?.value;
+    const remembered = await readRememberedSession(request);
+    if ('error' in remembered) return remembered.error;
+    const { slot, cookieStore, credentials } = remembered;
 
-    if (!token) {
-      return NextResponse.json({ error: 'No session' }, { status: 401 });
-    }
-
-    const credentials = decryptSession(token);
-    if (!credentials || holdsMasterPassword(credentials)) {
-      cookieStore.delete(cookieName);
-      clearStalwartAuthContextInStore(cookieStore, slot);
-      return NextResponse.json({ error: 'Invalid session' }, { status: 401 });
-    }
-
-    const age = await checkSessionAge(cookieStore, slot, credentials);
+    const age = await checkSessionAge(cookieStore, slot, credentials, request);
     if ('maxHours' in age) return sessionTooOld(age.maxHours);
 
     restoreContext(cookieStore, slot, credentials);
@@ -344,22 +351,18 @@ export async function GET(request: NextRequest) {
     // Only return non-sensitive fields. Use PUT to retrieve full credentials.
     const { serverUrl, username } = credentials;
     const impersonated = isImpersonationSession(cookieStore, slot, credentials);
-    return NextResponse.json(
-      { serverUrl, username, signedInAt: age.signedInAt, ...(impersonated ? { impersonated } : {}) },
-      { headers: { 'Cache-Control': 'no-store, no-cache, must-revalidate' } },
-    );
+    return NextResponse.json({ serverUrl, username, signedInAt: age.signedInAt, ...(impersonated ? { impersonated } : {}) });
   } catch (error) {
-    logger.error('Session read error', { error: loggableError(error) });
-    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
+    return internalServerError('Session read error', error);
   }
-}
+});
 
 /**
  * PUT - retrieve full credentials (password or access token) for session restoration.
  * Protected by multiple Sec-Fetch-* headers to ensure only same-origin
  * browser fetch() requests succeed. Non-browser clients cannot forge these.
  */
-export async function PUT(request: NextRequest) {
+export const PUT = noStore(async function PUT(request: NextRequest) {
   try {
     // Require all Sec-Fetch-* headers to match a same-origin fetch() call.
     // Browsers set these automatically and they cannot be overridden by JS.
@@ -370,28 +373,16 @@ export async function PUT(request: NextRequest) {
       return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
     }
 
-    const slot = getSlot(request);
-    const cookieName = sessionCookieName(slot);
-    const cookieStore = await cookies();
-    const token = cookieStore.get(cookieName)?.value;
-
-    if (!token) {
-      return NextResponse.json({ error: 'No session' }, { status: 401 });
-    }
-
-    const credentials = decryptSession(token);
-    if (!credentials || holdsMasterPassword(credentials)) {
-      cookieStore.delete(cookieName);
-      clearStalwartAuthContextInStore(cookieStore, slot);
-      return NextResponse.json({ error: 'Invalid session' }, { status: 401 });
-    }
+    const remembered = await readRememberedSession(request);
+    if ('error' in remembered) return remembered.error;
+    const { slot, cookieStore, credentials } = remembered;
 
     // The device's OS policy refuses this server for now: nothing restores, and the
     // cookie stays, so the account comes back with no sign-in if the policy does.
     const refusedByDevice = devicePolicyServerRefusal(credentials.serverUrl);
     if (refusedByDevice) return refusedByDevice;
 
-    const age = await checkSessionAge(cookieStore, slot, credentials);
+    const age = await checkSessionAge(cookieStore, slot, credentials, request);
     if ('maxHours' in age) return sessionTooOld(age.maxHours);
 
     restoreContext(cookieStore, slot, credentials);
@@ -400,32 +391,14 @@ export async function PUT(request: NextRequest) {
     // The account name and the sealed lifetime stay on the server, as before
     // they were kept.
     const impersonated = isImpersonationSession(cookieStore, slot, credentials);
-    const { accountName: _accountName, remember: _remember, ...shared } = credentials;
-    return NextResponse.json({ ...shared, signedInAt: age.signedInAt, ...(impersonated ? { impersonated } : {}) }, {
-      headers: { 'Cache-Control': 'no-store, no-cache, must-revalidate' },
-    });
+    const { accountName: _accountName, address: _address, remember: _remember, ...shared } = credentials;
+    return NextResponse.json({ ...shared, signedInAt: age.signedInAt, ...(impersonated ? { impersonated } : {}) });
   } catch (error) {
-    logger.error('Session read error', { error: loggableError(error) });
-    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
+    return internalServerError('Session read error', error);
   }
-}
+});
 
-/**
- * End the admin dashboard session a Stalwart admin login in `slots` opened
- * (#1718). The webmail sign-out goes ahead when the sign-out can't be stored:
- * the cookie is gone from this browser either way.
- */
-async function endAdminSessionOf(request: NextRequest, slots: number[]): Promise<void> {
-  try {
-    if (await endAdminSessionOfSlots(slots)) {
-      await auditLog('admin.logout', { reason: 'webmail_sign_out' }, getClientIP(request));
-    }
-  } catch (error) {
-    logger.warn('Could not sign the admin session out with the webmail sign-out', { error: loggableError(error) });
-  }
-}
-
-export async function DELETE(request: NextRequest) {
+export const DELETE = noStore(async function DELETE(request: NextRequest) {
   // CSRF gate (GHSA-qvr9-m8cq-7wvg): cookies written here are SameSite=Lax,
   // so a cross-site top-level POST would otherwise reach this handler.
   const crossOrigin = rejectCrossOriginRequest(request);
@@ -437,7 +410,7 @@ export async function DELETE(request: NextRequest) {
     // do those of the sign-ins it holds, wherever they were opened.
     const slots = all ? Array.from({ length: MAX_ACCOUNT_SLOTS }, (_, i) => i) : [getSlot(request)];
     await revokeWopiTokens(cookieStore, all ? 'all' : slots[0], await signInsIn(cookieStore, slots));
-    await endAdminSessionOf(request, slots);
+    await endAdminSessionOfLogins(request, slots, 'webmail_sign_out');
 
     if (all) {
       // Delete all session cookies across every slot.
@@ -464,7 +437,6 @@ export async function DELETE(request: NextRequest) {
 
     return NextResponse.json({ ok: true });
   } catch (error) {
-    logger.error('Session clear error', { error: loggableError(error) });
-    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
+    return internalServerError('Session clear error', error);
   }
-}
+});

@@ -1,22 +1,27 @@
 "use client";
 
+import { durationMinutes as eventMinutes } from "@/lib/calendar-duration";
 import { useCallback, useRef, useState, type CSSProperties, type DragEvent } from "react";
 import { useTranslations } from "next-intl";
-import { cn } from "@/lib/utils";
+import { cn } from "@/lib/cn";
 import type { CalendarEvent, Calendar } from "@/lib/jmap/types";
-import { parseDuration } from "@/lib/calendar-event-normalization";
 import { format } from "date-fns";
-import { ChevronDown, ChevronUp, Users } from "@/components/icons";
+import { ChevronDown, ChevronUp, MapPin, Users } from "@/components/icons";
+import { primaryLocationName } from "@/lib/event-links";
 import { getParticipantCount, isDeclinedByUser } from "@/lib/calendar-participants";
 import { gridReplyState, type GridReplyState } from "@/lib/calendar-reply-state";
-import { useEventUserEmails } from "@/hooks/use-event-user-emails";
+import { useReplyEmailsFor } from "@/hooks/use-reply-emails";
 import { getEventEndDate, getEventStartDate } from "@/lib/calendar-utils";
-import { useSettingsStore, type MonthTimedEventStyle } from "@/stores/settings-store";
+import { useSettingsStore } from "@/stores/settings-store";
+import type { MonthTimedEventStyle } from "@/stores/settings-state";
 import { readableTextOn } from "@/lib/color-transform";
+import { getEventColor } from "@/lib/calendar-event-color";
 import { useLongPress } from "@/hooks/use-long-press";
 import { useCvdColor } from "@/hooks/use-cvd-color";
 import { endEventDragGrab, startEventDragGrab } from "@/lib/calendar/event-drag-grab";
 import { useCollectionNames } from "@/hooks/use-collection-names";
+import { EventPrivacyIcon, eventPrivacyLabel } from "./event-privacy-icon";
+import { setTextDragImage } from "@/lib/drag-image";
 
 interface EventCardProps {
   event: CalendarEvent;
@@ -58,22 +63,6 @@ interface EventCardProps {
   timedStyle?: MonthTimedEventStyle;
 }
 
-function sanitizeColor(color: string | null | undefined, fallback = "#3b82f6"): string {
-  if (!color) return fallback;
-  if (/^#[0-9a-fA-F]{3,8}$/.test(color)) return color;
-  if (/^(rgb|hsl)a?\([\d\s,.%/]+\)$/.test(color)) return color;
-  return fallback;
-}
-
-function getEventColor(event: CalendarEvent, calendar?: Calendar): string {
-  // A local color override on a shared calendar wins over per-event colors,
-  // so the whole shared calendar paints uniformly in the viewer's chosen hue.
-  if (calendar?.colorIsLocalOverride && calendar.color) {
-    return sanitizeColor(calendar.color);
-  }
-  return sanitizeColor(event.color, sanitizeColor(calendar?.color));
-}
-
 // Events are solid blocks of their calendar colour; declined and cancelled
 // ones drop the fill and keep a 1px border in it (repos/branding/APP.md).
 // With light event colours on (the Outlook look, as on the printout) an
@@ -86,7 +75,7 @@ function getEventColor(event: CalendarEvent, calendar?: Calendar): string {
  * colour so a light calendar colour stays readable in the light theme and a
  * dark one in the dark theme.
  */
-export function eventTextColor(color: string): string {
+function eventTextColor(color: string): string {
   return `color-mix(in srgb, ${color} 55%, var(--color-foreground))`;
 }
 
@@ -115,7 +104,7 @@ export function eventFillStyle(
  * over a light hatch. One they answered "maybe": a dashed outline over a
  * light tint (pim-9).
  */
-export function replyFillStyle(
+function replyFillStyle(
   color: string,
   state: Exclude<GridReplyState, null>,
   { separated, selected }: { separated?: boolean; selected?: boolean },
@@ -143,113 +132,10 @@ export function eventFillClass(tinted: boolean, inactive: boolean): string | und
   return tinted && !inactive ? "start-bar" : undefined;
 }
 
-function createEventDragPreview(title: string, timeRange: string, color: string): HTMLElement {
-  const el = document.createElement("div");
-  el.style.cssText = `
-    position: fixed; top: -9999px; left: 0;
-    padding: 6px 12px; border-radius: 2px;
-    background: ${color}; color: ${readableTextOn(color)};
-    font-size: 12px; font-weight: 500;
-    max-width: 240px; white-space: nowrap; overflow: hidden;
-    text-overflow: ellipsis; pointer-events: none; z-index: 9999;
-  `;
-  el.textContent = `${title} \u2022 ${timeRange}`;
-  document.body.appendChild(el);
-  return el;
-}
-
-export function EventCard({ event, calendar, variant, onClick, onMouseEnter, onMouseLeave, onContextMenu, onReply, isSelected, draggable: isDraggable, continuesBefore = false, continuesAfter = false, className, style, currentUserEmails, tabbable = true, timedStyle = "bar" }: EventCardProps) {
-  const t = useTranslations("calendar");
-  const tEvent = useTranslations("ux_pim_event");
-  const tGrid = useTranslations("ux_pim_grid");
-  const shownName = useCollectionNames();
-  // The addresses of the login the event is in (pim-12, pim-9).
-  const userEmails = useEventUserEmails(currentUserEmails ?? [])(event);
+function useEventButton({ event, onClick, onContextMenu, onMouseEnter, onMouseLeave, draggable: isDraggable }: EventCardProps,
+  color: string, timeString: string, durationMinutes: number, title: string, dragLabel: string,
+) {
   const [isBeingDragged, setIsBeingDragged] = useState(false);
-  const paint = useCvdColor();
-  const color = paint(getEventColor(event, calendar));
-  const startDate = getEventStartDate(event);
-  const timeFormat = useSettingsStore((state) => state.timeFormat);
-  const showTimeInMonthView = useSettingsStore((state) => state.showTimeInMonthView);
-  const tinted = useSettingsStore((state) => state.calendarTintedEvents);
-  // "Show names next to colours": the calendar's name on the event, so the
-  // colour is not the only way to tell Work from Personal (WCAG 1.4.1).
-  const showColorNames = useSettingsStore((state) => state.showColorNames);
-  const timeFmt = timeFormat === "12h" ? "h:mm a" : "HH:mm";
-
-  const calendarName = calendar ? shownName.calendar(calendar) : "";
-  const visibleCalendarName = showColorNames && calendarName ? calendarName : null;
-  const durationMinutes = parseDuration(event.duration);
-  const endTime = getEventEndDate(event);
-  const safeFormat = (d: Date, fmt: string) => {
-    if (isNaN(d.getTime())) return "--:--";
-    try { return format(d, fmt); } catch { return "--:--"; }
-  };
-  const timeString = `${safeFormat(startDate, timeFmt)} – ${safeFormat(endTime, timeFmt)}`;
-  // An all-day event is read out as such, not as "00:00 – 23:00".
-  const spokenTime = event.showWithoutTime ? t("events.all_day") : timeString;
-  // iTIP CANCEL marks the attendee's copy with status "cancelled" instead of
-  // deleting it (#572), and a declined invitation stays on the calendar too
-  // (#1110) - render both struck through and dimmed.
-  const isCancelled = event.status === "cancelled";
-  const isDeclined = !isCancelled && isDeclinedByUser(event, userEmails);
-  const isInactive = isCancelled || isDeclined;
-  // An invitation not answered yet, or answered "maybe" (pim-9).
-  const replyState = isInactive ? null : gridReplyState(event, userEmails);
-  const statusLabel = isCancelled
-    ? t("detail.cancelled")
-    : isDeclined
-      ? t("participants.declined")
-      : replyState === "needs-action"
-        ? tEvent("status_needs_action")
-        : replyState === "tentative" ? tEvent("status_tentative") : null;
-  const fillStyle = (opts: { separated?: boolean }) => replyState
-    ? replyFillStyle(color, replyState, { ...opts, selected: isSelected })
-    : eventFillStyle(color, { inactive: isInactive, selected: isSelected, tinted, ...opts });
-  // No light-style bar over the outline of an open answer.
-  const fillClass = eventFillClass(tinted, isInactive || replyState !== null);
-  const showMarker = replyState === "needs-action";
-  // "?" in a narrow event, "Reply" where there is room.
-  const markerLabel = (
-    <>
-      <span aria-hidden="true" className="@min-[11rem]/reply:hidden">?</span>
-      <span className="hidden @min-[11rem]/reply:inline">{tGrid("reply")}</span>
-    </>
-  );
-  const markerClass = cn(
-    "absolute z-[1] inline-flex items-center justify-center h-5 min-w-5 max-w-20 px-1 rounded-xs",
-    "text-[0.625rem] font-semibold leading-none truncate",
-    // A block's title runs along its top: the marker sits at the bottom.
-    variant === "block" ? (continuesAfter ? "bottom-0.5 end-4" : "bottom-0.5 end-0.5") : "top-1/2 -translate-y-1/2 end-0.5",
-  );
-  const markerStyle: CSSProperties = { backgroundColor: color, color: readableTextOn(color) };
-  const marker = !showMarker ? null : onReply ? (
-    <button
-      type="button"
-      data-reply-marker
-      aria-label={tGrid("reply_to_invitation")}
-      title={tGrid("reply_to_invitation")}
-      tabIndex={tabbable ? undefined : -1}
-      onClick={(e) => { e.stopPropagation(); onReply(e.currentTarget, event); }}
-      onDoubleClick={(e) => e.stopPropagation()}
-      className={cn(markerClass, "cursor-pointer hover:opacity-90")}
-      style={markerStyle}
-    >
-      {markerLabel}
-    </button>
-  ) : (
-    <span data-reply-marker aria-hidden="true" className={markerClass} style={markerStyle}>{markerLabel}</span>
-  );
-  // Room for the marker at the end of a one-line card.
-  const markerRoom = showMarker && variant !== "block" ? "pe-6 @min-[11rem]/reply:pe-[5.5rem]" : undefined;
-  const withMarker = (card: React.ReactElement) => marker ? (
-    <div className={cn("relative @container/reply w-full", variant !== "chip" && "h-full")} data-reply-state={replyState ?? undefined}>
-      {card}
-      {marker}
-    </div>
-  ) : card;
-  const ariaLabel = `${event.title || t("events.no_title")}, ${spokenTime}${calendarName ? `, ${calendarName}` : ""}${statusLabel ? `, ${statusLabel}` : ""}`;
-
   // A click that ends a drag isn't one: no popover under the moved event (pim-p3-2).
   const dragEndedAt = useRef(0);
   const openFromClick = (e: React.MouseEvent<HTMLElement>) => {
@@ -270,13 +156,14 @@ export function EventCard({ event, calendar, variant, onClick, onMouseEnter, onM
       duration: event.duration,
       durationMinutes,
     }));
-    const displayTitle = event.title || t("events.no_title");
-    e.dataTransfer.setData("text/plain", displayTitle);
-    const preview = createEventDragPreview(displayTitle, timeString, color);
-    e.dataTransfer.setDragImage(preview, 0, 0);
-    requestAnimationFrame(() => preview.remove());
+    e.dataTransfer.setData("text/plain", title);
+    setTextDragImage(e.dataTransfer, `${title} \u2022 ${timeString}`, `
+      padding: 6px 12px; border-radius: 2px; box-shadow: none;
+      background: ${color}; color: ${readableTextOn(color)};
+      font-size: 12px; max-width: 240px; overflow: hidden; text-overflow: ellipsis;
+    `);
     setIsBeingDragged(true);
-  }, [event, color, t, durationMinutes, timeString]);
+  }, [event, color, title, durationMinutes, timeString]);
 
   const handleDragEnd = useCallback(() => {
     endEventDragGrab();
@@ -288,7 +175,7 @@ export function EventCard({ event, calendar, variant, onClick, onMouseEnter, onM
     draggable: true as const,
     onDragStart: handleDragStart,
     onDragEnd: handleDragEnd,
-    "aria-roledescription": t("events.draggable_role"),
+    "aria-roledescription": dragLabel,
   } : {};
 
   const handleContextMenu = onContextMenu ? (e: React.MouseEvent) => onContextMenu(e, event) : undefined;
@@ -325,20 +212,226 @@ export function EventCard({ event, calendar, variant, onClick, onMouseEnter, onM
     onTouchEnd: longPress.onTouchEnd,
     onTouchCancel: longPress.onTouchCancel,
   } : {};
+  const button = {
+    onClick: openFromClick,
+    onMouseEnter: (e: React.MouseEvent<HTMLElement>) => onMouseEnter?.(e.currentTarget.getBoundingClientRect()),
+    onMouseLeave: () => onMouseLeave?.(),
+    onContextMenu: handleContextMenu,
+    onKeyDown: handleKeyDown,
+    ...touchProps,
+    ...dragProps,
+    "data-event-id": event.id,
+  };
+  return { button, isBeingDragged };
+}
+
+function replyMarker(
+  { event, variant, onReply, continuesAfter, tabbable = true }: EventCardProps,
+  color: string, replyState: GridReplyState | null, tGrid: (key: "reply" | "reply_to_invitation") => string,
+) {
+  const showMarker = replyState === "needs-action";
+  // "?" in a narrow event, "Reply" where there is room.
+  const markerLabel = (
+    <>
+      <span aria-hidden="true" className="@min-[11rem]/reply:hidden">?</span>
+      <span className="hidden @min-[11rem]/reply:inline">{tGrid("reply")}</span>
+    </>
+  );
+  const markerClass = cn(
+    "absolute z-[1] inline-flex items-center justify-center h-5 min-w-5 max-w-20 px-1 rounded-xs",
+    "text-3xs font-semibold leading-none truncate",
+    // A block's title runs along its top: the marker sits at the bottom.
+    variant === "block" ? (continuesAfter ? "bottom-0.5 end-4" : "bottom-0.5 end-0.5") : "top-1/2 -translate-y-1/2 end-0.5",
+  );
+  const markerStyle: CSSProperties = { backgroundColor: color, color: readableTextOn(color) };
+  const marker = !showMarker ? null : onReply ? (
+    <button
+      type="button"
+      data-reply-marker
+      aria-label={tGrid("reply_to_invitation")}
+      title={tGrid("reply_to_invitation")}
+      tabIndex={tabbable ? undefined : -1}
+      onClick={(e) => { e.stopPropagation(); onReply(e.currentTarget, event); }}
+      onDoubleClick={(e) => e.stopPropagation()}
+      className={cn(markerClass, "cursor-pointer hover:opacity-90")}
+      style={markerStyle}
+    >
+      {markerLabel}
+    </button>
+  ) : (
+    <span data-reply-marker aria-hidden="true" className={markerClass} style={markerStyle}>{markerLabel}</span>
+  );
+  // Room for the marker at the end of a one-line card.
+  const markerRoom = showMarker && variant !== "block" ? "pe-6 @min-[11rem]/reply:pe-[5.5rem]" : undefined;
+  const withMarker = (card: React.ReactElement) => marker ? (
+    <div className={cn("relative @container/reply w-full", variant !== "chip" && "h-full")} data-reply-state={replyState ?? undefined}>
+      {card}
+      {marker}
+    </div>
+  ) : card;
+  return { markerRoom, withMarker };
+}
+
+function MonthCard({ view }: { view: EventCardView }) {
+  const { event, continuesBefore, continuesAfter, timedStyle, className, style, isSelected } = view.props;
+  const { isInactive, replyState, startLabel, showTimeInMonthView, isBeingDragged, button, color,
+    fillStyle, fillClass, markerRoom, title, visibleCalendarName, locationName, withMarker } = view;
+  // Coloured text or dot and text for a timed event that starts and ends
+  // on the drawn day (#1449). Anything else stays a bar, so all-day and
+  // multi-day events read as blocked days.
+  const textStyle = (timedStyle === "text" || timedStyle === "dot")
+    && !event.showWithoutTime && !continuesBefore && !continuesAfter && !isInactive && !replyState
+    ? timedStyle : null;
+  // A narrow day must leave room for the title beside the time and calendar.
+  const content = (
+    <div className="@container">
+      <div className="flex items-center gap-1 min-w-0">
+        {textStyle === "dot" && (
+          <span data-event-dot aria-hidden="true" className="w-2 h-2 rounded-full flex-shrink-0" style={{ backgroundColor: color }} />
+        )}
+        {(textStyle || (showTimeInMonthView && !event.showWithoutTime)) && (
+          <span className="hidden @min-[5.5rem]:inline flex-shrink-0 font-normal opacity-85">{startLabel}</span>
+        )}
+        <span dir="auto" className={cn("flex-1 min-w-0 truncate text-start font-medium", isInactive && "line-through")}>{title}</span>
+        {locationName && (
+          <span data-event-location className="hidden @min-[12rem]:inline-flex items-center gap-0.5 min-w-0 max-w-[35%] shrink font-normal opacity-85">
+            <MapPin aria-hidden="true" className="w-3 h-3 flex-shrink-0" />
+            <span dir="auto" className="truncate">{locationName}</span>
+          </span>
+        )}
+        {visibleCalendarName && (
+          <span data-calendar-name dir="auto" className="hidden @min-[9rem]:inline min-w-0 max-w-[45%] shrink truncate font-normal opacity-85">{visibleCalendarName}</span>
+        )}
+      </div>
+    </div>
+  );
+  if (textStyle) {
+    return (
+      <button
+        {...button}
+        data-timed-style={textStyle}
+        className={cn(
+          "w-full h-full text-start rounded-xs px-1.5 py-0.5 text-xs overflow-hidden",
+          "hover:bg-muted transition-colors cursor-pointer",
+          isBeingDragged && "opacity-50",
+          className
+        )}
+        style={{
+          color: textStyle === "text" ? eventTextColor(color) : "var(--color-foreground)",
+          ...(isSelected ? { boxShadow: "0 0 0 2px var(--color-primary)" } : {}),
+          ...style,
+        }}
+      >
+        {content}
+      </button>
+    );
+  }
+  return withMarker(
+    <button
+      {...button}
+      data-reply-state={replyState ?? undefined}
+      className={cn(
+        "w-full h-full text-start rounded-xs px-1.5 py-0.5 text-xs overflow-hidden",
+        "hover:opacity-90 transition-opacity cursor-pointer",
+        continuesBefore && "rounded-s-none",
+        continuesAfter && "rounded-e-none pe-2",
+        isBeingDragged && "opacity-50",
+        fillClass,
+        markerRoom,
+        className
+      )}
+      style={{ ...fillStyle({}), ...style }}
+    >
+      {content}
+    </button>
+  );
+}
+
+function useEventCard(props: EventCardProps) {
+  const { event, calendar, currentUserEmails, isSelected, tabbable = true } = props;
+  const t = useTranslations("calendar");
+  const tEvent = useTranslations("ux_pim_event");
+  const tGrid = useTranslations("ux_pim_grid");
+  const shownName = useCollectionNames();
+  // The addresses of the login the event is in (pim-12, pim-9), or of the
+  // calendar's owner in a shared one (#1760).
+  const userEmails = useReplyEmailsFor(currentUserEmails ?? [])(event, calendar);
+  const paint = useCvdColor();
+  const color = paint(getEventColor(event, calendar));
+  const startDate = getEventStartDate(event);
+  const timeFormat = useSettingsStore((state) => state.timeFormat);
+  const showTimeInMonthView = useSettingsStore((state) => state.showTimeInMonthView);
+  const tinted = useSettingsStore((state) => state.calendarTintedEvents);
+  // "Show names next to colours": the calendar's name on the event, so the
+  // colour is not the only way to tell Work from Personal (WCAG 1.4.1).
+  const showColorNames = useSettingsStore((state) => state.showColorNames);
+  const timeFmt = timeFormat === "12h" ? "h:mm a" : "HH:mm";
+
+  const calendarName = calendar ? shownName.calendar(calendar) : "";
+  const visibleCalendarName = showColorNames && calendarName ? calendarName : null;
+  // Where it is, on the tile too (#1686): the first location's name.
+  const locationName = primaryLocationName(event);
+  const durationMinutes = eventMinutes(event.duration);
+  const endTime = getEventEndDate(event);
+  const safeFormat = (d: Date, fmt: string) => {
+    if (isNaN(d.getTime())) return "--:--";
+    try { return format(d, fmt); } catch { return "--:--"; }
+  };
+  const startLabel = safeFormat(startDate, timeFmt);
+  const title = event.title || t("events.no_title");
+  const timeString = `${startLabel} – ${safeFormat(endTime, timeFmt)}`;
+  // An all-day event is read out as such, not as "00:00 – 23:00".
+  const spokenTime = event.showWithoutTime ? t("events.all_day") : timeString;
+  // iTIP CANCEL marks the attendee's copy with status "cancelled" instead of
+  // deleting it (#572), and a declined invitation stays on the calendar too
+  // (#1110) - render both struck through and dimmed.
+  const isCancelled = event.status === "cancelled";
+  const isDeclined = !isCancelled && isDeclinedByUser(event, userEmails);
+  const isInactive = isCancelled || isDeclined;
+  // An invitation not answered yet, or answered "maybe" (pim-9).
+  const replyState = isInactive ? null : gridReplyState(event, userEmails);
+  const statusLabel = isCancelled
+    ? t("detail.cancelled")
+    : isDeclined
+      ? t("participants.declined")
+      : replyState === "needs-action"
+        ? tEvent("status_needs_action")
+        : replyState === "tentative" ? tEvent("status_tentative") : null;
+  const fillStyle = (opts: { separated?: boolean }) => replyState
+    ? replyFillStyle(color, replyState, { ...opts, selected: isSelected })
+    : eventFillStyle(color, { inactive: isInactive, selected: isSelected, tinted, ...opts });
+  // No light-style bar over the outline of an open answer.
+  const fillClass = eventFillClass(tinted, isInactive || replyState !== null);
+  const { withMarker, markerRoom } = replyMarker(props, color, replyState, tGrid);
+  const privacyLabel = eventPrivacyLabel(event.privacy, t);
+  const ariaLabel = `${title}, ${spokenTime}${locationName ? `, ${locationName}` : ""}${calendarName ? `, ${calendarName}` : ""}${privacyLabel ? `, ${privacyLabel}` : ""}${statusLabel ? `, ${statusLabel}` : ""}`;
+  const { button, isBeingDragged } = useEventButton(
+    props, color, timeString, durationMinutes, title, t("events.draggable_role"),
+  );
+  return {
+    props, t, title, color, isBeingDragged, timeString,
+    startLabel, durationMinutes, locationName, visibleCalendarName,
+    isInactive, fillStyle, fillClass, markerRoom, withMarker, replyState, showTimeInMonthView,
+    button: { ...button, "aria-label": ariaLabel, tabIndex: tabbable ? undefined : -1 },
+  };
+}
+
+type EventCardView = ReturnType<typeof useEventCard>;
+
+export function EventCard(props: EventCardProps) {
+  const view = useEventCard(props);
+  const { event, variant, continuesBefore, continuesAfter, className, style } = props;
+  const {
+    t, title, button, replyState, startLabel, isBeingDragged, timeString, durationMinutes,
+    isInactive, fillStyle, fillClass, markerRoom, withMarker, locationName, visibleCalendarName,
+  } = view;
+
+  if (variant === "span") return <MonthCard view={view} />;
 
   if (variant === "chip") {
     return withMarker(
       <button
-        onClick={openFromClick}
-        onMouseEnter={(e) => onMouseEnter?.(e.currentTarget.getBoundingClientRect())}
-        onMouseLeave={() => onMouseLeave?.()}
-        onContextMenu={handleContextMenu}
-        onKeyDown={handleKeyDown}
-        {...touchProps}
-        aria-label={ariaLabel}
-        tabIndex={tabbable ? undefined : -1}
-        {...dragProps}
-        data-event-id={event.id}
+        {...button}
         data-reply-state={replyState ?? undefined}
         className={cn(
           "flex items-center w-full text-start text-xs font-medium px-1.5 py-0.5 rounded-xs truncate",
@@ -353,7 +446,14 @@ export function EventCard({ event, calendar, variant, onClick, onMouseEnter, onM
       >
         {/* The whole width, aligned to the title's own start: a short English
             title in Arabic sat at the right, a cut one filled to the left. */}
-        <span dir="auto" className={cn("flex-1 min-w-0 truncate text-start", isInactive && "line-through")}>{event.title || t("events.no_title")}</span>
+        <span dir="auto" className={cn("flex-1 min-w-0 truncate text-start", isInactive && "line-through")}>{title}</span>
+        <EventPrivacyIcon privacy={event.privacy} className="ms-1" />
+        {locationName && (
+          <span data-event-location className="ms-1 inline-flex items-center gap-0.5 min-w-0 max-w-[35%] shrink font-normal opacity-85">
+            <MapPin aria-hidden="true" className="w-3 h-3 flex-shrink-0" />
+            <span dir="auto" className="truncate">{locationName}</span>
+          </span>
+        )}
         {visibleCalendarName && (
           <span data-calendar-name dir="auto" className="ms-1 min-w-0 max-w-[45%] shrink truncate font-normal opacity-85">{visibleCalendarName}</span>
         )}
@@ -361,108 +461,9 @@ export function EventCard({ event, calendar, variant, onClick, onMouseEnter, onM
     );
   }
 
-  if (variant === "span") {
-    // Coloured text or dot and text for a timed event that starts and ends
-    // on the drawn day (#1449). Anything else stays a bar, so all-day and
-    // multi-day events read as blocked days.
-    const textStyle = (timedStyle === "text" || timedStyle === "dot")
-      && !event.showWithoutTime && !continuesBefore && !continuesAfter && !isInactive && !replyState
-      ? timedStyle : null;
-    if (textStyle) {
-      return (
-        <button
-          onClick={openFromClick}
-          onMouseEnter={(e) => onMouseEnter?.(e.currentTarget.getBoundingClientRect())}
-          onMouseLeave={() => onMouseLeave?.()}
-          onContextMenu={handleContextMenu}
-          onKeyDown={handleKeyDown}
-          {...touchProps}
-          aria-label={ariaLabel}
-          tabIndex={tabbable ? undefined : -1}
-          {...dragProps}
-          data-event-id={event.id}
-          data-timed-style={textStyle}
-          className={cn(
-            "w-full h-full text-start rounded-xs px-1.5 py-0.5 text-xs overflow-hidden",
-            "hover:bg-muted transition-colors cursor-pointer",
-            isBeingDragged && "opacity-50",
-            className
-          )}
-          style={{
-            color: textStyle === "text" ? eventTextColor(color) : "var(--color-foreground)",
-            ...(isSelected ? { boxShadow: "0 0 0 2px var(--color-primary)" } : {}),
-            ...style,
-          }}
-        >
-          <div className="@container">
-            <div className="flex items-center gap-1 min-w-0">
-              {textStyle === "dot" && (
-                <span data-event-dot aria-hidden="true" className="w-2 h-2 rounded-full flex-shrink-0" style={{ backgroundColor: color }} />
-              )}
-              <span className="hidden @min-[5.5rem]:inline flex-shrink-0 font-normal opacity-85">{safeFormat(startDate, timeFmt)}</span>
-              <span dir="auto" className="flex-1 min-w-0 truncate text-start font-medium">{event.title || t("events.no_title")}</span>
-              {visibleCalendarName && (
-                <span data-calendar-name dir="auto" className="hidden @min-[9rem]:inline min-w-0 max-w-[45%] shrink truncate font-normal opacity-85">{visibleCalendarName}</span>
-              )}
-            </div>
-          </div>
-        </button>
-      );
-    }
-    return withMarker(
-      <button
-        onClick={openFromClick}
-        onMouseEnter={(e) => onMouseEnter?.(e.currentTarget.getBoundingClientRect())}
-        onMouseLeave={() => onMouseLeave?.()}
-        onContextMenu={handleContextMenu}
-        onKeyDown={handleKeyDown}
-        {...touchProps}
-        aria-label={ariaLabel}
-        tabIndex={tabbable ? undefined : -1}
-        {...dragProps}
-        data-event-id={event.id}
-        data-reply-state={replyState ?? undefined}
-        className={cn(
-          "w-full h-full text-start rounded-xs px-1.5 py-0.5 text-xs overflow-hidden",
-          "hover:opacity-90 transition-opacity cursor-pointer",
-          continuesBefore && "rounded-s-none",
-          continuesAfter && "rounded-e-none pe-2",
-          isBeingDragged && "opacity-50",
-          fillClass,
-          markerRoom,
-          className
-        )}
-        style={{ ...fillStyle({}), ...style }}
-      >
-        {/* The title comes first: in a narrow day the time and the calendar's
-            name left it no room, or one letter. */}
-        <div className="@container">
-          <div className="flex items-center gap-1 min-w-0">
-            {showTimeInMonthView && !event.showWithoutTime && (
-              <span className="hidden @min-[5.5rem]:inline flex-shrink-0 font-normal opacity-85">{format(startDate, timeFmt)}</span>
-            )}
-            <span dir="auto" className={cn("flex-1 min-w-0 truncate text-start font-medium", isInactive && "line-through")}>{event.title || t("events.no_title")}</span>
-            {visibleCalendarName && (
-              <span data-calendar-name dir="auto" className="hidden @min-[9rem]:inline min-w-0 max-w-[45%] shrink truncate font-normal opacity-85">{visibleCalendarName}</span>
-            )}
-          </div>
-        </div>
-      </button>
-    );
-  }
-
   return withMarker(
     <button
-      onClick={openFromClick}
-      onMouseEnter={(e) => onMouseEnter?.(e.currentTarget.getBoundingClientRect())}
-      onMouseLeave={() => onMouseLeave?.()}
-      onContextMenu={handleContextMenu}
-      onKeyDown={handleKeyDown}
-      {...touchProps}
-      aria-label={ariaLabel}
-      tabIndex={tabbable ? undefined : -1}
-      {...dragProps}
-      data-event-id={event.id}
+      {...button}
       data-calendar-event
       data-reply-state={replyState ?? undefined}
       data-continues-before={continuesBefore || undefined}
@@ -496,9 +497,10 @@ export function EventCard({ event, calendar, variant, onClick, onMouseEnter, onM
       <div data-event-title-line className="sticky top-[var(--grid-header-height,0px)]">
       <div className="@container">
         <div className="flex items-baseline gap-1 min-w-0">
-          <span dir="auto" className={cn("font-medium truncate", isInactive && "line-through")}>{event.title || t("events.no_title")}</span>
+          <span dir="auto" className={cn("font-medium truncate", isInactive && "line-through")}>{title}</span>
+          <EventPrivacyIcon privacy={event.privacy} className="self-center" />
           {!event.showWithoutTime && durationMinutes < 45 && (
-            <span className="hidden @min-[120px]:inline flex-shrink-0 opacity-85 text-[0.65625rem]">{safeFormat(startDate, timeFmt)}</span>
+            <span className="hidden @min-[120px]:inline flex-shrink-0 opacity-85 text-[0.65625rem]">{startLabel}</span>
           )}
         </div>
       </div>
@@ -512,6 +514,15 @@ export function EventCard({ event, calendar, variant, onClick, onMouseEnter, onM
         </div>
       )}
       </div>
+      {/* Same room as the time line: below 45 minutes the block has the title line only. */}
+      {locationName && durationMinutes >= 45 && (
+        <div className="@container">
+          <div data-event-location className="hidden @min-[4.25rem]:flex items-center gap-0.5 min-w-0 opacity-85 text-[0.65625rem]">
+            <MapPin aria-hidden="true" className="w-3 h-3 flex-shrink-0" />
+            <span dir="auto" className="truncate">{locationName}</span>
+          </div>
+        </div>
+      )}
       {visibleCalendarName && (
         <div data-calendar-name dir="auto" className="opacity-85 text-[0.65625rem] truncate">{visibleCalendarName}</div>
       )}
@@ -528,5 +539,3 @@ export function EventCard({ event, calendar, variant, onClick, onMouseEnter, onM
     </button>
   );
 }
-
-export { parseDuration, getEventColor, sanitizeColor };

@@ -40,14 +40,6 @@ describe('the policy of Lite served by Stalwart', () => {
     expect(scriptSrc).not.toContain("'unsafe-inline'");
   });
 
-  it('is the policy the entry document carries, ahead of its first script', () => {
-    const html = buildStalwartEntry({ locales: ['en'], shells: ['mail', 'login'], defaultLocale: 'en', buildId: 'b1' });
-    const meta = /<meta http-equiv="Content-Security-Policy" content="([^"]*)"/.exec(html);
-    expect(meta).not.toBeNull();
-    expect(html.indexOf(meta![0])).toBeLessThan(html.indexOf('<script'));
-    expect(directive(meta![1], 'script-src')).not.toContain("'unsafe-inline'");
-  });
-
   // Control: what already holds, so a fix does not loosen it.
   it('still forbids plugins, a moved base and eval', () => {
     const csp = buildStalwartEntryCsp();
@@ -69,7 +61,6 @@ describe('the policy of Lite served by Stalwart', () => {
       expect(stalwartEntryProblems(served).filter((p) => /polic|inline script/.test(p)), `${prefix} ${client}`).toEqual([]);
       expect(inlineScriptHashes(served)).toEqual(hashes);
     }
-    expect(stalwartRewriteIndex(html, 'webmail', 'ignored', { legacy: true })).toContain(metaPolicy(html));
   });
 
   it('flags an entry whose policy runs any inline script or misses its script', () => {

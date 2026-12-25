@@ -2,12 +2,12 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useAdminUnsavedStore } from '@/stores/admin-unsaved-store';
 import { EVERYONE, useOrgScopeStore } from '@/components/admin/org/use-org-policy-draft';
-import { ADMIN_GROUP_LABELS } from '@/components/admin/admin-page-icons';
-import { adminPageDef } from '@/lib/admin/admin-nav';
 
-// Usability 2026-11-04, settings-22: features, locked settings and defaults
-// sit with the organisation pages under "Users", and features take the same
-// "Applies to" picker as the rest.
+// Admin texts come from the catalog (admin.*): render them in English.
+vi.mock('next-intl', async () => (await import('@/lib/__tests__/helpers/next-intl')).english());
+
+// Usability 2026-11-04, settings-22: features take the same "Applies to"
+// picker as the organisation pages.
 
 const puts: Array<Record<string, unknown>> = [];
 let stored: Record<string, unknown> = {};
@@ -27,7 +27,7 @@ import { PolicyPage } from '../_pages/policy';
 
 const BASE = {
   restrictions: {}, features: { calendarEnabled: true, accountArchiveEnabled: false }, defaults: {}, themePolicy: {},
-  forceEnabledPlugins: [], approvedPlugins: [], forceEnabledThemes: [],
+  forceEnabledPlugins: [], forceEnabledThemes: [],
   pushRelays: [], pushRelayUrl: '', pushRelayUrlLocked: false, defaultSidebarApps: [],
   scopes: [{ id: 'sales', label: 'Sales', match: { domains: ['sales.example'] }, policy: {} }],
 };
@@ -49,14 +49,6 @@ afterEach(() => {
 });
 
 describe('Features and settings', () => {
-  it('sits in the Users group with the organisation pages', () => {
-    const page = adminPageDef('policy');
-    expect(page.label).toBe('Features and settings');
-    expect(page.group).toBe('organisation');
-    expect(adminPageDef('organisation').group).toBe('organisation');
-    expect(ADMIN_GROUP_LABELS.organisation).toBe('Users');
-  });
-
   it('turns a feature off for one group only', async () => {
     render(<PolicyPage />);
     await waitFor(() => expect(features()).toBeTruthy());
@@ -75,6 +67,19 @@ describe('Features and settings', () => {
     expect(saved.scopes[0].policy.features).toEqual({ calendarEnabled: false });
   });
 
+  it('keeps a push relay the default when its address changes, also when it was emptied first', async () => {
+    stored.pushRelays = [{ label: 'Other', url: 'https://other.example' }, { label: 'Ours', url: 'https://old.example' }];
+    stored.pushRelayUrl = 'https://old.example';
+    render(<PolicyPage />);
+    const url = (await screen.findAllByLabelText('Relay URL'))[1];
+    fireEvent.change(url, { target: { value: '' } });
+    fireEvent.change(url, { target: { value: 'h' } });
+    fireEvent.change(url, { target: { value: 'https://new.example' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save policy' }));
+    await waitFor(() => expect(puts).toHaveLength(1));
+    expect(puts[0]).toMatchObject({ pushRelayUrl: 'https://new.example', pushRelays: [{ url: 'https://other.example' }, { url: 'https://new.example' }] });
+  });
+
   it('keeps features the server checks itself for everyone', async () => {
     render(<PolicyPage />);
     await waitFor(() => expect(features()).toBeTruthy());
@@ -82,11 +87,30 @@ describe('Features and settings', () => {
     expect(rowSwitch('Account list backup')).toBeDisabled();
   });
 
-  it('uses sentence case and plain words for the features', async () => {
+  // #1806
+  it('gives one scope its own default sidebar apps', async () => {
+    stored.defaultSidebarApps = [{ id: 'admin-app-intranet', name: 'Intranet', url: 'https://intranet.example.com', icon: 'Globe', openMode: 'tab', showOnMobile: false }];
     render(<PolicyPage />);
     await waitFor(() => expect(features()).toBeTruthy());
-    expect(within(features()).queryByText('Settings Export/Import')).toBeNull();
-    expect(within(features()).getByText('Settings backup')).toBeTruthy();
-    expect(within(features()).getByText('Hover buttons')).toBeTruthy();
+    const section = document.querySelector<HTMLElement>('[data-settings-section="sidebar-apps"]')!;
+    fireEvent.click(within(within(section).getByRole('group', { name: 'Applies to' })).getByRole('button', { name: 'Sales' }));
+    expect(within(section).queryByDisplayValue('Intranet')).toBeNull();
+    expect(within(section).getByText(/From Everyone: 1 app\./)).toBeTruthy();
+
+    fireEvent.click(within(section).getByRole('button', { name: 'Set apps for this scope' }));
+    expect(within(section).getByDisplayValue('Intranet')).toBeTruthy();
+    fireEvent.click(within(section).getByRole('button', { name: 'Add app' }));
+    const names = within(section).getAllByLabelText('Name');
+    fireEvent.change(names[1], { target: { value: 'CRM' } });
+    fireEvent.change(within(section).getAllByLabelText('URL')[1], { target: { value: 'https://crm.sales.example' } });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save policy' }));
+    await waitFor(() => expect(puts).toHaveLength(1));
+    const saved = puts[0] as { defaultSidebarApps: Array<{ name: string }>; scopes: Array<{ policy: { defaultSidebarApps?: Array<{ name: string; url: string }> } }> };
+    expect(saved.defaultSidebarApps.map((a) => a.name)).toEqual(['Intranet']);
+    expect(saved.scopes[0].policy.defaultSidebarApps?.map((a) => [a.name, a.url])).toEqual([
+      ['Intranet', 'https://intranet.example.com'],
+      ['CRM', 'https://crm.sales.example'],
+    ]);
   });
 });

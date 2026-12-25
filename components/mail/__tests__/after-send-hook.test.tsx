@@ -1,26 +1,20 @@
-import React, { Suspense, lazy } from 'react';
+import React from 'react';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Mailbox } from '@/lib/jmap/types';
 import { useAuthStore } from '@/stores/auth-store';
 import { useEmailStore } from '@/stores/email-store';
 import { useSettingsStore } from '@/stores/settings-store';
-import { usePluginStore } from '@/stores/plugin-store';
-import { useThemeStore } from '@/stores/theme-store';
 import { useToastStore } from '@/stores/toast-store';
 import { DEFAULT_SEARCH_FILTERS } from '@/lib/jmap/search-utils';
 import { emailHooks, clearAllHooks } from '@/lib/plugin-hooks';
-import { resetAnnouncedSends } from '@/lib/plugin-after-send';
+import { resetHeldSends } from '@/lib/outgoing/held-registry';
+import { stubAppStart } from './helpers/app-start';
 
 // onAfterEmailSend: once the server accepted the message, never for a failed
 // send or one taken back with Undo.
 
-vi.mock('next/dynamic', () => ({ default: (load: () => Promise<React.ComponentType<Record<string, unknown>>>) => {
-  const Component = lazy(async () => ({ default: await load() }));
-  return function Dynamic(props: Record<string, unknown>) {
-    return <Suspense fallback={null}><Component {...props} /></Suspense>;
-  };
-} }));
+vi.mock('next/dynamic', async () => (await import('./helpers/mail-app-mocks')).lazyDynamic());
 const sendData = vi.hoisted(() => ({ delayedUntil: undefined as string | undefined, error: null as unknown }));
 vi.mock('@/components/email/email-composer', () => ({
   EmailComposer: ({ onSend }: { onSend?: (data: unknown) => Promise<void> }) => (
@@ -32,7 +26,7 @@ vi.mock('@/components/email/email-composer', () => ({
     </button>
   ),
 }));
-// Compose set to the folder sidebar (beforeEach), so it is the one button.
+// A Compose button standing in for the rail's, which this test leaves out.
 vi.mock('@/components/layout/sidebar', () => ({
   Sidebar: ({ onCompose }: { onCompose?: () => void }) => <button type="button" onClick={onCompose}>sidebar.compose</button>,
 }));
@@ -51,11 +45,7 @@ vi.mock('@/hooks/use-pro-multi-account-identities', () => ({ useProMultiAccountI
 vi.mock('@/hooks/use-pro-multi-account-mailboxes', () => ({ useProMultiAccountMailboxes: () => {} }));
 vi.mock('@/hooks/use-wopi-status', () => ({ useWopiStatus: () => null, canWopiOpen: () => false }));
 vi.mock('@/hooks/use-browser-navigation', () => ({ useBrowserNavigation: () => {} }));
-vi.mock('@/hooks/use-media-query', () => ({
-  useDeviceDetection: () => ({ isMobile: false, isTablet: false, isDesktop: true }),
-  useMediaQuery: () => false,
-  useIsDesktop: () => true,
-}));
+vi.mock('@/hooks/use-media-query', async () => (await import('./helpers/mail-app-mocks')).desktopScreen());
 vi.mock('@/lib/push-bindings', () => ({ reconcilePushBindings: () => {}, releasePushBindings: () => {} }));
 vi.mock('@/components/email/email-list', () => ({ EmailList: () => <div>message list</div> }));
 
@@ -67,10 +57,7 @@ const sendEmail = vi.fn();
 const refreshScheduledMetadata = vi.fn();
 
 beforeEach(() => {
-  vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('Unexpected network request')));
-  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
-  usePluginStore.setState({ initializePlugins: vi.fn().mockResolvedValue(undefined) });
-  useThemeStore.setState({ syncServerThemes: vi.fn().mockResolvedValue(undefined) });
+  stubAppStart();
   useToastStore.setState({ toasts: [] });
   const client = {
     getAccountId: () => 'acc', getUsername: () => 'me@example.com',
@@ -81,11 +68,11 @@ beforeEach(() => {
     getClientForAccount: () => client as never,
     getAllConnectedClients: () => new Map([['login', client]]) as never,
   });
-  useSettingsStore.setState({ enableUnifiedMailbox: false, mailLayout: 'split', sendDelaySeconds: 30, composePlacement: 'sidebar' } as never);
+  useSettingsStore.setState({ enableUnifiedMailbox: false, mailLayout: 'split', sendDelaySeconds: 30 } as never);
   cancelUndoSend.mockReset();
   sendEmail.mockReset();
   clearAllHooks();
-  resetAnnouncedSends();
+  resetHeldSends();
   sendData.delayedUntil = undefined;
   sendData.error = null;
   refreshScheduledMetadata.mockReset().mockResolvedValue(undefined);
@@ -105,6 +92,7 @@ beforeEach(() => {
   } as never);
 });
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -160,11 +148,12 @@ describe('onAfterEmailSend', () => {
   });
 
   it('waits out the undo window, and says nothing when the send is undone', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
     const sent = vi.fn();
     emailHooks.onAfterEmailSend.register('test', sent);
     let sendAt = '';
     sendEmail.mockImplementation(async () => {
-      sendAt = new Date(Date.now() + 1500).toISOString();
+      sendAt = new Date(Date.now() + 30_000).toISOString();
       useEmailStore.setState({
         pendingUndoSend: { submissionId: 's3', emailId: 'e3', identityId: 'id-1', sendAt, isSmime: false },
       } as never);
@@ -179,21 +168,23 @@ describe('onAfterEmailSend', () => {
     act(() => { undoToast()!.action!.onClick(); });
     await waitFor(() => expect(cancelUndoSend).toHaveBeenCalled());
 
-    await act(() => new Promise((r) => setTimeout(r, 1800)));
+    await act(async () => { await vi.advanceTimersByTimeAsync(31_000); });
     expect(sent).not.toHaveBeenCalled();
-  }, 15_000);
+  });
 
   it('reports a held send once the undo window is over', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
     const sent = vi.fn();
     emailHooks.onAfterEmailSend.register('test', sent);
     sendEmail.mockImplementation(async () => (
-      { scheduled: true, emailId: 'e4', emailSubmissionId: 's4', sendAt: new Date(Date.now() + 1000).toISOString() }
+      { scheduled: true, emailId: 'e4', emailSubmissionId: 's4', sendAt: new Date(Date.now() + 30_000).toISOString() }
     ));
 
     await sendFromComposer();
     expect(sent).not.toHaveBeenCalled();
 
-    await waitFor(() => expect(sent).toHaveBeenCalledTimes(1), { timeout: 3000 });
+    await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+    expect(sent).toHaveBeenCalledTimes(1);
     expect(sent).toHaveBeenCalledWith(expect.objectContaining({ emailId: 'e4', submissionId: 's4', scheduledFor: null }));
-  }, 15_000);
+  });
 });

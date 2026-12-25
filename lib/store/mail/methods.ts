@@ -33,7 +33,7 @@ function likeTerm(value: unknown): string {
  * (`d`) at hand, conditions read it instead of the message's own row, which
  * saves reading the message at all when nothing else needs it.
  */
-function filterSql(filter: Filter, jmap: string, drivenBy: string | null = null, folderRow = drivenBy !== null, sets?: TermSets): Sql {
+function filterSql(filter: Filter, jmap: string, drivenBy: string | null, folderRow: boolean, sets: TermSets): Sql {
   const rowid = folderRow ? 'd.email_rowid' : 'e.rowid';
   const receivedAt = folderRow ? 'd.received_at' : 'e.received_at';
   if (typeof filter.operator === 'string') {
@@ -67,6 +67,13 @@ function filterSql(filter: Filter, jmap: string, drivenBy: string | null = null,
         break;
       case 'notKeyword':
         conditions.push(`NOT EXISTS (SELECT 1 FROM email_keyword k WHERE k.email_rowid = ${rowid} AND k.keyword = ?)`);
+        params.push(keywordKey(String(value)));
+        break;
+      case 'someInThreadHaveKeyword':
+        // A message of the same conversation (thread, in the same account) carries it:
+        // the team mailboxes' With notes and Mentions me filters.
+        conditions.push(`EXISTS (SELECT 1 FROM email t JOIN email_keyword k ON k.email_rowid = t.rowid
+          WHERE t.jmap = e.jmap AND t.thread_id = e.thread_id AND k.keyword = ?)`);
         params.push(keywordKey(String(value)));
         break;
       case 'after':

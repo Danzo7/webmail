@@ -22,8 +22,6 @@ vi.mock('@/components/error', () => ({
   EmailViewerErrorFallback: () => null,
 }));
 
-vi.mock('next-intl', () => ({ useTranslations: () => (key: string) => key }));
-
 vi.mock('@/lib/popout/window-role', async (importOriginal) => ({
   ...await importOriginal<typeof import('@/lib/popout/window-role')>(),
   isPopoutWindow: () => true,
@@ -38,17 +36,12 @@ vi.mock('@/components/keyboard-shortcuts-modal', () => ({
   },
 }));
 
-function selectorStore<T extends object>(state: T) {
-  const hook = (sel?: (s: T) => unknown) => (typeof sel === 'function' ? sel(state) : state);
-  hook.getState = () => state;
-  return hook;
-}
+const { selectorStore } = await vi.hoisted(() => import('./helpers/selector-store'));
 
 vi.mock('@/stores/auth-store', () => ({
   useAuthStore: selectorStore({ client: null, activeAccountId: 'dso', getClientForAccount: () => undefined }),
 }));
 vi.mock('@/stores/email-store', () => ({
-  resolveEmailBlobContext: (_email: unknown, client: unknown) => ({ client }),
   useEmailStore: selectorStore({
     fetchEmailContent: async () => null,
     deleteEmail: async () => {},
@@ -57,6 +50,8 @@ vi.mock('@/stores/email-store', () => ({
     moveToMailbox: async () => {},
     setEmailKeywordsLocal: () => {},
     mailboxes: [],
+    accountMailboxes: {},
+    accountSharedMailboxes: {},
     emails: [],
     selectedEmail: null,
   }),
@@ -64,13 +59,13 @@ vi.mock('@/stores/email-store', () => ({
 vi.mock('@/stores/identity-store', () => ({
   useIdentityStore: selectorStore({ identities: [{ id: 'b', email: 'dso@example.org', name: 'Dso' }] }),
 }));
-const settings = vi.hoisted(() => ({ state: { singleKeyShortcuts: true, disableThreading: false } }));
+const settings = vi.hoisted(() => ({ state: { singleKeyShortcuts: true, disableThreading: false, showConversationInReader: true } }));
 vi.mock('@/stores/settings-store', () => ({ useSettingsStore: selectorStore(settings.state) }));
 vi.mock('@/stores/pro-tab-store', () => ({
   useProTabStore: selectorStore({ openComposeTab: () => {}, closeTab: () => {}, updateTabTitle: () => {} }),
 }));
 
-import { ProEmailView } from '../pro-email-tab-body';
+import { ProEmailView } from '../pro-email-view';
 
 const OLDER = {
   id: 'm1', threadId: 't1', mailboxIds: { inbox: true }, keywords: { $seen: true },
@@ -105,6 +100,7 @@ describe('a message window', () => {
     viewerProps.current = null;
     help.open = false;
     settings.state.disableThreading = false;
+    settings.state.showConversationInReader = true;
   });
 
   async function open() {
@@ -124,6 +120,14 @@ describe('a message window', () => {
 
   it('keeps one message with "Show emails as individual messages"', async () => {
     settings.state.disableThreading = true;
+    const { client } = await open();
+    await act(async () => { await new Promise((r) => setTimeout(r, 5)); });
+    expect(viewerProps.current?.mvConversation).toBeUndefined();
+    expect(client.getThread).not.toHaveBeenCalled();
+  });
+
+  it('keeps one message with "Show the whole conversation" off', async () => {
+    settings.state.showConversationInReader = false;
     const { client } = await open();
     await act(async () => { await new Promise((r) => setTimeout(r, 5)); });
     expect(viewerProps.current?.mvConversation).toBeUndefined();

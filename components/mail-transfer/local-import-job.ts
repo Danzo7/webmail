@@ -12,7 +12,8 @@ import type { ImportFile, ImportProgress } from "@/lib/mail-import/engine";
 import { useAuthStore } from "@/stores/auth-store";
 import { useContactStore } from "@/stores/contact-store";
 import { isJobActive, useMailTransferStore } from "@/stores/mail-transfer-store";
-import { detectDuplicates, parseVCard } from "@/lib/vcard";
+import { detectDuplicates } from "@/lib/vcard/duplicates";
+import { parseVCard } from "@/lib/vcard/parse";
 import { startImport } from "./start-import";
 
 /**
@@ -170,9 +171,6 @@ export async function stopTryingRefused(scope: string): Promise<void> {
   }
   await forgetLocalImportOf(scope);
 }
-
-/** A sign-out takes the job along: the checkpoints and what's remembered are gone too. */
-export const forgetLocalImportFor = forgetLocalImportOf;
 
 /** Contacts of the confirmed address books, the ones not there yet. How many went in. */
 export async function importLocalContacts(vcards: string[]): Promise<number> {

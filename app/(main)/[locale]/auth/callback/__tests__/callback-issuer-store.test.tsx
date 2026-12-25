@@ -15,18 +15,13 @@ vi.mock('next/navigation', () => ({
   useParams: () => ({ locale: 'en' }),
   useSearchParams: () => new URLSearchParams(query),
 }));
-vi.mock('next-intl', () => {
-  const t = (key: string) => key;
-  return { useTranslations: () => t, useLocale: () => 'en' };
-});
 vi.mock('@/lib/jmap/client', () => {
   class JMAPClient {
     static withBearer() { return new JMAPClient(); }
     async connect() { throw new Error('not in this test'); }
     disconnect() {}
   }
-  class RateLimitError extends Error {}
-  return { JMAPClient, RateLimitError };
+  return { JMAPClient };
 });
 
 const { default: OAuthCallbackPage } = await import('../page');

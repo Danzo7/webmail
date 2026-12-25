@@ -1,6 +1,6 @@
 import { act, render, screen, fireEvent, within, waitFor } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import type { Calendar, CalendarEvent } from '@/lib/jmap/types';
+import type { CalendarEvent } from '@/lib/jmap/types';
 import { useCalendarStore } from '@/stores/calendar-store';
 import { useAuthStore } from '@/stores/auth-store';
 import { useSettingsStore } from '@/stores/settings-store';
@@ -15,13 +15,7 @@ import { useTaskStore } from '@/stores/task-store';
 // saved through the new login.
 // Harness of calendar-app.test.tsx.
 
-vi.mock('@/hooks/use-media-query', () => ({
-  useIsMobile: () => false,
-  useIsDesktop: () => true,
-  useIsFullDesktop: () => true,
-  useIsTablet: () => false,
-  useMediaQuery: () => false,
-}));
+vi.mock('@/hooks/use-media-query', async () => (await import('./helpers/media-query')).screenSize());
 vi.mock('@/components/layout/navigation-rail', () => ({ NavigationRail: () => null }));
 vi.mock('@/components/layout/sidebar-apps-modal', () => ({ SidebarAppsModal: () => null }));
 vi.mock('@/components/layout/inline-app-view', () => ({ InlineAppView: () => null }));
@@ -30,22 +24,13 @@ vi.mock('@/components/plugins/app-top-banner-slot', () => ({ AppTopBannerSlot: (
 vi.mock('@/hooks/use-refresh-gesture', () => ({ useRefreshGesture: () => ({ indicator: null }) }));
 vi.mock('@/hooks/use-calendar-push-refresh', () => ({ useCalendarPushRefresh: () => {} }));
 vi.mock('@/hooks/use-account-principal-emails', () => ({ useAccountPrincipalEmails: () => [] }));
-vi.mock('../participant-availability', () => ({ ParticipantAvailability: () => null }));
 vi.mock('@/hooks/use-config', () => ({ useConfig: () => ({ demoMode: false }) }));
 
 import { CalendarApp } from '../calendar-app';
+import { calendars } from './helpers/calendar-page';
 
 vi.setConfig({ testTimeout: 30000 });
 
-const RIGHTS = {
-  mayReadFreeBusy: true, mayReadItems: true, mayWriteAll: true, mayWriteOwn: true,
-  mayUpdatePrivate: true, mayRSVP: true, mayShare: true, mayDelete: true,
-};
-const calendars = [{
-  id: 'cal', name: 'Personal', color: '#123456', isDefault: true, sortOrder: 0, description: null,
-  isSubscribed: true, isVisible: true, includeInAvailability: 'all', defaultAlertsWithTime: null,
-  defaultAlertsWithoutTime: null, timeZone: null, shareWith: null, myRights: RIGHTS,
-}] as unknown as Calendar[];
 const standup = {
   id: 'e1', uid: 'u1', '@type': 'Event', title: 'Standup', description: '', start: '2026-10-12T10:00:00',
   duration: 'PT1H', timeZone: null, showWithoutTime: false, calendarIds: { cal: true },
@@ -114,9 +99,9 @@ describe('the calendar\'s editors across an account switch', () => {
   it('closes the editor of an event, and saves nothing through the new login', async () => {
     render(<CalendarApp />);
     openEditorOnStandup();
-    fireEvent.change(screen.getByPlaceholderText('form.title'), { target: { value: 'Standup moved' } });
+    fireEvent.change(screen.getByPlaceholderText('form.title_example'), { target: { value: 'Standup moved' } });
     switchToLoginB();
-    await waitFor(() => expect(screen.queryByPlaceholderText('form.title')).toBeNull());
+    await waitFor(() => expect(screen.queryByPlaceholderText('form.title_example')).toBeNull());
     await saveIfOpen();
     expect(store.updateEvent).not.toHaveBeenCalled();
     // No question about the typed changes is left standing either.
@@ -126,7 +111,7 @@ describe('the calendar\'s editors across an account switch', () => {
   it('a Save pressed right after the switch writes nothing through the new login', async () => {
     render(<CalendarApp />);
     openEditorOnStandup();
-    fireEvent.change(screen.getByPlaceholderText('form.title'), { target: { value: 'Standup moved' } });
+    fireEvent.change(screen.getByPlaceholderText('form.title_example'), { target: { value: 'Standup moved' } });
     switchToLoginB();
     await saveIfOpen();
     expect(store.updateEvent.mock.calls.filter((call) => call[0] === clientB)).toEqual([]);
@@ -135,9 +120,9 @@ describe('the calendar\'s editors across an account switch', () => {
   it('closes the editor of a new event, and creates nothing in the new login\'s calendar with that id', async () => {
     render(<CalendarApp />);
     fireEvent.keyDown(document.body, { key: 'n', code: 'KeyN' });
-    fireEvent.change(screen.getByPlaceholderText('form.title'), { target: { value: 'Lunch' } });
+    fireEvent.change(screen.getByPlaceholderText('form.title_example'), { target: { value: 'Lunch' } });
     switchToLoginB();
-    await waitFor(() => expect(screen.queryByPlaceholderText('form.title')).toBeNull());
+    await waitFor(() => expect(screen.queryByPlaceholderText('form.title_example')).toBeNull());
     await saveIfOpen();
     expect(store.createEvent).not.toHaveBeenCalled();
   });
@@ -163,11 +148,11 @@ describe('the calendar\'s editors across an account switch', () => {
   it('keeps an editor open while the same login stays active, as before', async () => {
     render(<CalendarApp />);
     openEditorOnStandup();
-    fireEvent.change(screen.getByPlaceholderText('form.title'), { target: { value: 'Standup moved' } });
+    fireEvent.change(screen.getByPlaceholderText('form.title_example'), { target: { value: 'Standup moved' } });
     act(() => {
       useAuthStore.setState({ username: 'ann@example.org' });
     });
-    expect(screen.getByPlaceholderText('form.title')).toHaveValue('Standup moved');
+    expect(screen.getByPlaceholderText('form.title_example')).toHaveValue('Standup moved');
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'form.save' })); });
     await waitFor(() => expect(store.updateEvent).toHaveBeenCalled());
     expect(store.updateEvent.mock.calls[0][0]).toBe(clientA);

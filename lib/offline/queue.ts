@@ -12,8 +12,6 @@ import type { LocalDraftSummary } from '@/lib/store/drafts/calls';
 import type { ConflictSummary, OutboxError, OutboxStatus, OutboxSummary, PolicyFingerprint, SendItem, StoredConflict, StoredOutboxEntry } from '@/lib/store/outbox/items';
 import { visibleAccounts } from './state';
 
-export { LOCAL_BLOB_PREFIX, heldBlobIds, isLocalBlobId } from '@/lib/store/outbox/items';
-export type { EmailSendItem, OutboxError, OutboxStatus, OutboxSummary, PolicyFingerprint, RawSendItem, SendItem } from '@/lib/store/outbox/items';
 
 export interface OutboxEntry extends StoredOutboxEntry {
   account: string;
@@ -52,13 +50,7 @@ export async function readQueue(account?: string): Promise<{ failed: string[]; p
     patches: read.reduce((sum, { queue }) => sum + queue.patches, 0),
     patchesBy: Object.fromEntries(read.map(({ id, queue }) => [id, queue.patches])),
     outbox: read.flatMap(({ id, queue }) => queue.entries.map((entry) => ({ ...entry, account: id }))),
-    conflicts: read.flatMap(({ id, queue }) => queue.conflicts.map((conflict) => ({
-      id: conflict.id,
-      account: id,
-      recordId: conflict.recordId,
-      createdAt: conflict.createdAt,
-      summary: conflict.summary,
-    }))),
+    conflicts: read.flatMap(({ id, queue }) => queue.conflicts.map((conflict) => ({ ...conflict, account: id }))),
   };
 }
 

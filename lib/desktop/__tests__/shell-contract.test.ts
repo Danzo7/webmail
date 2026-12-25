@@ -81,11 +81,6 @@ describe('saving drafts before a window closes', () => {
       vi.useRealTimers();
     }
   });
-
-  it('in a browser nothing is asked of a bridge that is not there', async () => {
-    const { registerComposeFlush } = await import('@/lib/compose-flush-registry');
-    expect(() => registerComposeFlush(async () => {})()).not.toThrow();
-  });
 });
 
 describe('the last account on a server', () => {
@@ -129,6 +124,16 @@ describe('the last account on a server', () => {
     remove(ids[0]);
     expect(forget).not.toHaveBeenCalled();
   });
+});
+
+describe('sign-out', () => {
+  it('clears what the desktop app shows outside its windows', async () => {
+    const clearSurfaces = vi.fn();
+    window.bulwarkDesktop = { version: 1, platform: 'win32', os: { clearSurfaces } } as never;
+    const { purgeSignedOutData } = await import('@/lib/sign-out-cleanup');
+    purgeSignedOutData();
+    expect(clearSurfaces).toHaveBeenCalled();
+  }, 60_000);
 });
 
 describe('a plain http account in the desktop build', () => {

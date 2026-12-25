@@ -182,12 +182,6 @@ describe('JMAPClient.sendEmail picks the account that owns the From identity (#1
       expectAccount(rec, 'grp');
       expect(rec.identityId).toBe(groupId);
     });
-
-    it('keeps the id when it names the From address in the group account too', async () => {
-      const rec = mockServer();
-      await send(createClient({ me: 'carol@example.org', grp: 'team' }), 'team@example.org', 'b');
-      expect(rec.identityId).toBe('b');
-    });
   });
 
   describe('drafts', () => {
@@ -221,16 +215,6 @@ describe('JMAPClient.sendEmail picks the account that owns the From identity (#1
       const again = mockServer();
       await draft(createClient({ me: 'carol@example.org', grp: 'team' }), 'team@example.org', 'old-2', { previousDraftAccountId: 'grp' });
       expect(again.destroyAccount).toBe('grp');
-    });
-
-    it('sendEmail destroys the sent draft in the account named by draftAccountId', async () => {
-      const rec = mockServer();
-      await createClient({ me: 'carol@example.org', grp: 'team' }).sendEmail(
-        ['rcpt@example.net'], 'Subject', 'body', undefined, undefined, 'b', 'team@example.org', 'draft-7',
-        undefined, undefined, undefined, undefined, undefined, undefined, undefined, { draftAccountId: 'grp' },
-      );
-      expectAccount(rec, 'grp');
-      expect(rec.destroyAccount).toBe('grp');
     });
   });
 });

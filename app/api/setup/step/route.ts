@@ -1,12 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { detectSetupState } from '@/lib/setup/state';
-import { wizardSessionRefusal } from '@/lib/setup/session';
 import { configWriteErrorResponse } from '@/lib/admin/config-read-only-response';
 import { configManager } from '@/lib/admin/config-manager';
 import { CONFIG_ENV_MAP } from '@/lib/admin/types';
 import { parseJmapServers } from '@/lib/admin/jmap-servers';
+import { mailProxyIsMainServer } from '@/lib/mail-proxy/use-for-sign-in';
 import { effectiveConsent, updateState, reschedule } from '@/lib/telemetry';
 import { logger } from '@/lib/logger';
+import { setupWizardRefusal } from '@/lib/api/setup-wizard-gate';
+import { readJsonBody } from '@/lib/api/json-body';
 
 export const dynamic = 'force-dynamic';
 
@@ -56,18 +57,11 @@ const STEP_KEYS: Record<string, string[]> = {
  * touch what the corresponding screen owns.
  */
 export async function POST(request: NextRequest) {
-  if (detectSetupState() !== 'bootstrap') {
-    return NextResponse.json({ error: 'Setup is not active' }, { status: 404 });
-  }
-  const wizardRefused = await wizardSessionRefusal();
+  const wizardRefused = await setupWizardRefusal();
   if (wizardRefused) return wizardRefused;
 
-  let body: { step?: unknown; values?: unknown };
-  try {
-    body = await request.json();
-  } catch {
-    return NextResponse.json({ error: 'Invalid JSON' }, { status: 400 });
-  }
+  const body: { step?: unknown; values?: unknown } = await readJsonBody(request);
+  if (body === undefined) return NextResponse.json({ error: 'Invalid JSON' }, { status: 400 });
 
   const step = typeof body?.step === 'string' ? body.step : '';
   const values = body?.values;
@@ -104,6 +98,8 @@ export async function POST(request: NextRequest) {
   }
 
   const updates: Record<string, unknown> = {};
+  // Branding fields left or made empty: stored as '' they would hide the bundled default.
+  const emptied: string[] = [];
   for (const [key, value] of Object.entries(valuesObj)) {
     if (!allowedKeys.includes(key)) {
       return NextResponse.json({ error: `Key not allowed in step ${step}: ${key}` }, { status: 400 });
@@ -136,12 +132,26 @@ export async function POST(request: NextRequest) {
       updates[key] = sanitized;
       continue;
     }
+    if (step === 'branding' && value === '') {
+      emptied.push(key);
+      continue;
+    }
     updates[key] = value;
   }
 
   try {
     await configManager.ensureLoaded();
+    // A JMAP server chosen after the mail proxy (PUT /api/setup/mail-proxy, or
+    // JMAP_INTERNAL_SERVER_URL in its Compose file): Bulwark's own requests
+    // must not keep going to the proxy.
+    if ('jmapServerUrl' in updates && mailProxyIsMainServer()) updates.jmapInternalServerUrl = '';
     await configManager.setAdminConfig(updates);
+    if (emptied.length > 0) {
+      const sources = configManager.getAllWithSources();
+      for (const key of emptied) {
+        if (sources[key]?.source === 'admin') await configManager.removeAdminOverride(key);
+      }
+    }
     return NextResponse.json({ ok: true });
   } catch (error) {
     const refused = configWriteErrorResponse(error);

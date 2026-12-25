@@ -1,48 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { Editor } from '@tiptap/core';
-import StarterKit from '@tiptap/starter-kit';
+import { expectLinear } from '@/lib/__tests__/helpers/linear-time';
+import type { Editor } from '@tiptap/core';
 
 import {
   inlineClipboardStyles,
-  StyledTable,
-  StyledTableRow,
-  StyledTableHeader,
-  StyledTableCell,
-  TablePaste,
+  sanitizeTableStyle,
 } from '../table-paste';
-
-// The composer's table configuration (rich-text-editor.tsx).
-function makeEditor(content = '<p></p>') {
-  return new Editor({
-    element: document.createElement('div'),
-    extensions: [
-      StarterKit,
-      StyledTable.configure({
-        resizable: true,
-        HTMLAttributes: {
-          border: '1',
-          cellpadding: '6',
-          cellspacing: '0',
-          width: '100%',
-          style: 'width:100%;border-collapse:collapse;',
-        },
-      }),
-      StyledTableRow,
-      StyledTableHeader.configure({
-        HTMLAttributes: {
-          style: 'padding:6px 8px;border:1px solid #ccc;background-color:#f5f5f5;color:#1f2937;text-align:left;',
-        },
-      }),
-      StyledTableCell.configure({
-        HTMLAttributes: {
-          style: 'padding:6px 8px;border:1px solid #ccc;vertical-align:top;',
-        },
-      }),
-      TablePaste,
-    ],
-    content,
-  });
-}
+import { makeTableEditor } from './helpers/table-editor';
 
 const cellStyles = (editor: Editor) => {
   const styles: string[] = [];
@@ -56,7 +20,7 @@ const OVERLAY = 'position:fixed;top:0;left:0;width:100vw;height:100vh;z-index:99
 
 describe('style attributes on table nodes', () => {
   it('filters the inline style of a table copied from a web page', () => {
-    const editor = makeEditor();
+    const editor = makeTableEditor();
     editor.view.pasteHTML(
       `<table style="${OVERLAY}"><tr style="${OVERLAY}"><td style="${OVERLAY};color:#c00000">x</td></tr></table>`,
       new Event('paste') as ClipboardEvent,
@@ -70,13 +34,13 @@ describe('style attributes on table nodes', () => {
   });
 
   it('filters the same style in a reopened draft', () => {
-    const editor = makeEditor(`<table><tr><td style="${OVERLAY}">x</td></tr></table>`);
+    const editor = makeTableEditor(`<table><tr><td style="${OVERLAY}">x</td></tr></table>`);
     expect(editor.getHTML()).not.toMatch(/position|z-index|100vw|tracker\.example/i);
     editor.destroy();
   });
 
   it('drops escaped url() and image-set() and clamps lengths', () => {
-    const editor = makeEditor(
+    const editor = makeTableEditor(
       `<table><tr>
         <td style="background:\\75rl(https://tracker.example/a.png)">a</td>
         <td style='background-image:image-set("https://tracker.example/b.png" 1x)'>b</td>
@@ -138,7 +102,7 @@ body {color:#000000;}
 
 describe('the sent table', () => {
   it('has the summed column width of a pasted grid, as the composer shows it', () => {
-    const editor = makeEditor();
+    const editor = makeTableEditor();
     editor.view.pasteHTML(
       `<html><head><meta name=ProgId content=Excel.Sheet><style>td{}</style></head><body>
       <table style="width:96pt"><col width=64 span=2><tr><td>a</td><td>b</td></tr></table></body></html>`,
@@ -154,12 +118,12 @@ describe('the sent table', () => {
 
 describe('a draft round trip', () => {
   it('does not bake the header defaults into the cells', () => {
-    const first = makeEditor();
+    const first = makeTableEditor();
     first.commands.insertTable({ rows: 2, cols: 2, withHeaderRow: true });
     const draft = first.getHTML();
     first.destroy();
 
-    const editor = makeEditor(draft);
+    const editor = makeTableEditor(draft);
     let headerStyles: string[] = [];
     editor.state.doc.descendants((node) => {
       if (node.type.name === 'tableHeader') headerStyles.push(node.attrs.style ?? '');
@@ -184,7 +148,7 @@ describe('a draft round trip', () => {
   });
 
   it('marks header cells with their own background in the editor only', () => {
-    const editor = makeEditor(
+    const editor = makeTableEditor(
       '<table><tr><th style="background-color:#ffff00">own</th><th>theme</th></tr><tr><td>a</td><td>b</td></tr></table>',
     );
     const ths = editor.view.dom.querySelectorAll('th');
@@ -192,5 +156,39 @@ describe('a draft round trip', () => {
     expect(ths[1].hasAttribute('data-cell-background')).toBe(false);
     expect(editor.getHTML()).not.toMatch(/data-cell-background/);
     editor.destroy();
+  });
+});
+
+describe('escapes in a pasted table style', () => {
+  it('are decoded in what the editor keeps: hex ones, with the one white space they take, and single characters', () => {
+    expect(sanitizeTableStyle(String.raw`color:\72 ed`)).toBe('color: red');
+    expect(sanitizeTableStyle(String.raw`color:\000072ed`)).toBe('color: red');
+    expect(sanitizeTableStyle(String.raw`color:\p\i\n\k`)).toBe('color: pink');
+    expect(sanitizeTableStyle(String.raw`\63olor:red`)).toBe('color: red');
+  });
+});
+
+describe('a font name written with an escaped space', () => {
+  it('keeps its space when a table style is filtered', () => {
+    expect(sanitizeTableStyle(String.raw`font-family:Segoe\20 UI;color:#111111`)).toContain('font-family: Segoe UI');
+    expect(sanitizeTableStyle(String.raw`font-family:Open\ Sans`)).toContain('font-family: Open Sans');
+  });
+
+  it('still drops a value that keeps a backslash', () => {
+    expect(sanitizeTableStyle(String.raw`font-family:a\"b;color:#111111`) ?? '').not.toContain('font-family');
+  });
+});
+
+describe('a value with an escaped white space outside a font name', () => {
+  // The browser reads `600px\9` as a unit `px\9`: no width. Old Internet
+  // Explorer hacks like this must not become a width the browser applies.
+  it('drops the declaration, as the browser ignores it', () => {
+    expect(sanitizeTableStyle(String.raw`width:100%;width:600px\9`)).toBe('width: 100%');
+    expect(sanitizeTableStyle(String.raw`color:red\9;background-color:#fff`)).toBe('background-color: #fff');
+    expect(sanitizeTableStyle(String.raw`padding:4px\20 ;color:#111111`)).toBe('color: #111111');
+  });
+
+  it('reads !important from the end in linear time', () => {
+    expectLinear('withoutImportant', (n) => sanitizeTableStyle(`width:${' '.repeat(n)}x${' '.repeat(n)}y`), 10_000);
   });
 });

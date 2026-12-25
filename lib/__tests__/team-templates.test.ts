@@ -108,6 +108,25 @@ describe('team templates', () => {
     expect(requests.flat().some(([, args]) => args.accountId === 'bk' && args['#ids'])).toBe(false);
   });
 
+  it('reads a template another member wrote without the app as the app would have saved it', async () => {
+    metadata.bi['org.bulwarkmail.template.t3'] = {
+      ...tpl('t3', 'Offer', {
+        identityId: 'c', isFavorite: true,
+        sender: { mode: 'mailbox', email: 'org-team@example.org' },
+        defaultRecipients: { to: ['sales@x.test'], bcc: ['someone@else.test'] },
+      }),
+      somethingElse: 1,
+    };
+    metadata.bi['org.bulwarkmail.template.t4'] = tpl('t4', 'Only a blind copy', { defaultRecipients: { to: 'x' as never, bcc: ['someone@else.test'] } });
+    const [team] = await loadTeamTemplates('alice@mail', client);
+    const read = (id: string) => clone(team.templates.find((template) => template.id === id));
+    expect(read('t3')).toEqual(tpl('t3', 'Offer', {
+      sender: { mode: 'mailbox', email: 'org-team@example.org' },
+      defaultRecipients: { to: ['sales@x.test'] },
+    }));
+    expect(read('t4')).toEqual(tpl('t4', 'Only a blind copy'));
+  });
+
   it('is read-only for a member without the right to set the Inbox\'s metadata', async () => {
     maySetMetadata = false;
     const [team] = await loadTeamTemplates('alice@mail', client);
@@ -117,12 +136,16 @@ describe('team templates', () => {
   it('saves into the group\'s Inbox without the member\'s identity, favourite or blind copies, and deletes', async () => {
     await loadTeamTemplates('alice@mail', client);
     const result = await saveTeamTemplate('alice@mail', 'bi', tpl('t2', 'Offer', {
-      identityId: 'alice-identity', isFavorite: true, defaultRecipients: { to: ['a@x.test'], cc: ['c@x.test'], bcc: ['boss@x.test'] },
+      identityId: 'alice-identity',
+      sender: { mode: 'mailbox', email: 'org-team@example.org' },
+      isFavorite: true,
+      defaultRecipients: { to: ['a@x.test'], cc: ['c@x.test'], bcc: ['boss@x.test'] },
     }), null);
     expect(result).toBe('ok');
     const saved = metadata.bi['org.bulwarkmail.template.t2'] as EmailTemplate;
     expect(saved.name).toBe('Offer');
     expect(saved.identityId).toBeUndefined();
+    expect(saved.sender).toEqual({ mode: 'mailbox', email: 'org-team@example.org' });
     expect(saved.isFavorite).toBe(false);
     expect(saved.defaultRecipients).toEqual({ to: ['a@x.test'], cc: ['c@x.test'] });
     expect(useAccountTemplatesStore.getState().teams['alice@mail'][0].templates.map((t) => t.id).sort()).toEqual(['t1', 't2']);

@@ -25,10 +25,12 @@
  */
 
 import type { StoreContext, SyncContext } from '../area';
+import { metaGet, metaSet } from '../engine/core-schema';
 import { requestLimits, type RequestLimits } from '../engine/limits';
 import { JmapMethodError, responseFor, TransportError, type MethodCall } from '../engine/transport';
 import type { StorageAdapter } from '../storage';
-import { applyPatch, coversJson, InvalidPatchError, mergePatches, sameJson, touchedProperties, type JsonObject, type Patch } from './patch';
+import { mergePatchObjects } from '@/lib/jmap/patch-object';
+import { applyPatch, coversJson, InvalidPatchError, sameJson, touchedProperties, type JsonObject, type Patch } from './patch';
 import { cardDisplayName, CONTACTS_USING, readCard, removeCard, writeCard, type Card } from './records';
 
 export const STAND_IN_PREFIX = 'bulwark-local-card-';
@@ -43,7 +45,7 @@ function maxRecordBytes(ctx: StoreContext): number {
 }
 
 /** Set errors that say nothing about the edit itself: it goes out again next time. */
-const TRANSIENT_ERRORS = new Set(['serverFail', 'serverUnavailable', 'rateLimit']);
+const TRANSIENT_ERRORS = new Set(['serverFail', 'serverPartialFail', 'serverUnavailable', 'rateLimit']);
 /** Server-kept timestamps: their changing doesn't mean someone edited the card. */
 const SERVER_STAMPS = ['updated', 'created'];
 
@@ -142,7 +144,7 @@ export function queueUpdate(ctx: StoreContext, jmap: string, rawId: string, patc
     if (payload.length > maxRecordBytes(ctx)) return TOO_LARGE_ERROR;
     savePending(ctx.db, ctx, { jmap, id, op: 'create', uid: pending.uid, payload, base: null });
   } else {
-    const merged = JSON.stringify(pending ? mergePatches(JSON.parse(pending.payload as string) as Patch, patch) : patch);
+    const merged = JSON.stringify(pending ? mergePatchObjects(JSON.parse(pending.payload as string) as Patch, patch) : patch);
     if (merged.length > maxRecordBytes(ctx)) return TOO_LARGE_ERROR;
     savePending(ctx.db, ctx, { jmap, id, op: 'update', payload: merged, base: pending ? pending.base : JSON.stringify(card) });
   }
@@ -278,10 +280,32 @@ function holdsSent(sentPayload: string, card: Card): boolean {
 
 const UID_TAKEN: SetError = { type: 'invalidProperties', description: 'Another contact already has this uid', properties: ['uid'] };
 
+// Edits that reached the server since the last flush answered: a plain sync pass sends them too.
+const sentSinceFlush = new WeakMap<StorageAdapter, number>();
+
+function noteSent(db: StorageAdapter): void {
+  sentSinceFlush.set(db, (sentSinceFlush.get(db) ?? 0) + 1);
+}
+
+const ANNOUNCED_KEY = 'contacts.announcedConflict';
+
+/** What went out and what became a conflict since this was last asked, each reported once. */
+export function takeFlushTally(db: StorageAdapter): { sent: number; conflicts: number } {
+  const sent = sentSinceFlush.get(db) ?? 0;
+  sentSinceFlush.delete(db);
+  const fresh = db.get<{ n: number; last: number | null }>(
+    'SELECT COUNT(*) AS n, MAX(id) AS last FROM contact_conflict WHERE id > ?',
+    [Number(metaGet(db, ANNOUNCED_KEY) ?? 0)],
+  );
+  if (fresh?.last) metaSet(db, ANNOUNCED_KEY, String(fresh.last));
+  return { sent, conflicts: Number(fresh?.n ?? 0) };
+}
+
 /** The create went through, or had already. The stand-in row becomes the server's card. */
 function settleCreated(ctx: SyncContext, sent: PendingRow, server: Card): void {
   const { db } = ctx;
   const { jmap, id: standIn } = sent;
+  noteSent(db);
   const now = pendingFor(db, jmap, standIn);
   db.run('INSERT OR REPLACE INTO contact_id_map (jmap, local_id, real_id) VALUES (?, ?, ?)', [jmap, standIn, server.id]);
   dropPending(db, jmap, standIn);
@@ -385,6 +409,7 @@ function decide(ctx: SyncContext, row: PendingRow, server: Card | undefined, ser
   }
   const touched = touchedProperties(patch);
   if (applied && touched.every((key) => coversJson((applied as Card)[key], server[key], base[key]))) {
+    noteSent(db);
     dropPending(db, jmap, id);
     writeCard(db, jmap, server);
     return;
@@ -400,6 +425,7 @@ function decide(ctx: SyncContext, row: PendingRow, server: Card | undefined, ser
 
 function settleUpdated(ctx: SyncContext, sent: PendingRow, server: Card | undefined): void {
   const { db } = ctx;
+  noteSent(db);
   const now = pendingFor(db, sent.jmap, sent.id);
   if (!now) return;
   if (now.op === 'update' && now.payload === sent.payload) {
@@ -518,7 +544,10 @@ async function exchange(ctx: SyncContext, jmap: string, rows: readonly PendingRo
     for (const [id, row] of out.destroy) {
       const refused = result.notDestroyed?.[id] as SetError | undefined;
       if (refused) settleRefused(ctx, row, refused, current.get(id));
-      else if ((result.destroyed as string[] | undefined)?.includes(id)) dropPending(db, jmap, id);
+      else if ((result.destroyed as string[] | undefined)?.includes(id)) {
+        noteSent(db);
+        dropPending(db, jmap, id);
+      }
     }
   });
 }

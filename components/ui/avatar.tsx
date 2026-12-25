@@ -1,76 +1,31 @@
 "use client";
 
-import { useState, useCallback, useMemo, useEffect } from "react";
+import { useState, useCallback, useMemo, useEffect, useReducer } from "react";
 import { useQuietState } from "@/hooks/use-quiet-state";
-import { cn } from "@/lib/utils";
-import { ShieldAlert } from "@/components/icons";
-import { getLuminance, parseColor } from "@/lib/color-transform";
+import { cn } from "@/lib/cn";
+import { AlertTriangle } from "@/components/icons";
+import { blackOrWhiteOn } from "@/lib/color-transform";
 import { useSettingsStore } from "@/stores/settings-store";
-import { useContactStore, getContactPhotoIndex, type ContactPhotoRef } from "@/stores/contact-store";
+import { useContactStore, getContactPhotoIndex, getSharedContactPhotoIndex, type ContactPhotoRef } from "@/stores/contact-store";
 import { useAccountStore } from "@/stores/account-store";
 import { generateAvatarColor } from "@/lib/account-utils";
 import { useConfig } from "@/hooks/use-config";
 import { useContactPhotoSrc } from "@/hooks/use-contact-photo";
-import { avatarHooks } from "@/lib/plugin-hooks";
+import { usePluginAvatar } from "@/hooks/use-plugin-avatar";
+import { useAccountPicture } from "@/hooks/use-account-picture";
 import { withBasePath } from "@/lib/browser-navigation";
 import { IS_LITE } from "@/lib/lite";
-import { avatarUrlAllowed, sampleAvatarsAllowed, senderFaviconsAllowed } from "@/lib/outgoing-hosts";
+import { avatarUrlAllowed, sampleAvatarsAllowed } from "@/lib/outgoing-hosts";
+import { senderIconsMayLoad } from "@/lib/third-party-mode";
 import { useNoThirdPartyTraffic } from "@/hooks/use-third-party-mode";
-import { useFaviconRefreshStore, failedFaviconDomains, failedBrandDomains } from "@/stores/favicon-refresh-store";
+import { useFaviconRefreshStore, brandLogosSeen, failedFaviconDomains, failedBrandDomains, type NoIconReason } from "@/stores/favicon-refresh-store";
+import { useBrandReach } from "@/hooks/use-brand-reach";
+import { brandQuery, failedBrandKey } from "@/lib/brand-lookup";
+import { getRootDomain } from "@/lib/root-domain";
+import { useAuthStore } from "@/stores/auth-store";
+import { forgetSharedPicture, rememberSharedPicture, rememberedSharedPicture } from "@/lib/shared-account-picture";
 
 const IS_DEV = process.env.NODE_ENV !== "production";
-
-// Known multi-part TLDs where the "main" domain includes one extra label.
-// e.g. "newsletter.example.co.uk" → "example.co.uk", not "co.uk".
-const MULTI_PART_TLDS = new Set([
-  "co.uk", "org.uk", "me.uk", "ac.uk", "gov.uk", "net.uk",
-  "co.jp", "or.jp", "ne.jp", "ac.jp", "go.jp",
-  "co.kr", "or.kr", "go.kr", "ac.kr",
-  "co.in", "net.in", "org.in", "ac.in", "gov.in",
-  "co.nz", "org.nz", "net.nz", "govt.nz", "ac.nz",
-  "co.za", "org.za", "net.za", "gov.za", "ac.za",
-  "com.au", "net.au", "org.au", "edu.au", "gov.au",
-  "com.br", "net.br", "org.br", "edu.br", "gov.br",
-  "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
-  "com.mx", "net.mx", "org.mx", "gob.mx", "edu.mx",
-  "com.ar", "net.ar", "org.ar", "gob.ar", "edu.ar",
-  "com.tw", "net.tw", "org.tw", "edu.tw", "gov.tw",
-  "com.hk", "net.hk", "org.hk", "edu.hk", "gov.hk",
-  "com.sg", "net.sg", "org.sg", "edu.sg", "gov.sg",
-  "com.my", "net.my", "org.my", "edu.my", "gov.my",
-  "com.ph", "net.ph", "org.ph", "edu.ph", "gov.ph",
-  "com.pk", "net.pk", "org.pk", "edu.pk", "gov.pk",
-  "com.ng", "net.ng", "org.ng", "edu.ng", "gov.ng",
-  "co.il", "org.il", "net.il", "ac.il", "gov.il",
-  "co.th", "or.th", "ac.th", "go.th", "in.th",
-  "co.id", "or.id", "ac.id", "go.id", "web.id",
-  "com.tr", "net.tr", "org.tr", "edu.tr", "gov.tr",
-  "com.ua", "net.ua", "org.ua", "edu.ua", "gov.ua",
-  "com.eg", "net.eg", "org.eg", "edu.eg", "gov.eg",
-  "com.sa", "net.sa", "org.sa", "edu.sa", "gov.sa",
-  "co.ke", "or.ke", "ac.ke", "go.ke", "ne.ke",
-]);
-
-/**
- * Extract the root/registrable domain from a full domain.
- * e.g. "newsletter.example.com" → "example.com"
- *      "mail.shop.example.co.uk" → "example.co.uk"
- *      "example.com" → "example.com"
- */
-function getRootDomain(domain: string): string {
-  const parts = domain.split(".");
-  if (parts.length <= 2) return domain;
-
-  // Check if the last two parts form a known multi-part TLD
-  const lastTwo = parts.slice(-2).join(".");
-  if (MULTI_PART_TLDS.has(lastTwo)) {
-    // Need at least 3 parts for a valid domain under a multi-part TLD
-    return parts.length >= 3 ? parts.slice(-3).join(".") : domain;
-  }
-
-  // Standard TLD: take last two parts
-  return parts.slice(-2).join(".");
-}
 
 // Personal email domains where the favicon is the mail provider logo, not the sender
 const PERSONAL_DOMAINS = new Set([
@@ -155,7 +110,7 @@ function isAddress(value: string): boolean {
  * before the @ is read as one, split at dots, dashes, underscores and plus
  * signs: "max.mustermann@" gives "MM", "xaver@" gives "XA".
  */
-export function avatarInitials(name?: string, email?: string): string {
+function avatarInitials(name?: string, email?: string): string {
   const realName = name && !isAddress(name) ? name.trim() : "";
   const address = (email?.trim() || (name && isAddress(name) ? name.trim() : ""));
   const source = realName || (address.split("@")[0] ?? "").split(/[._+-]+/).filter(Boolean).join(" ");
@@ -264,71 +219,81 @@ interface AvatarProps {
    * every source but a contact photo.
    */
   brandDomain?: string;
+  /**
+   * The message's remote content may load, so `brandDomain` itself may be
+   * looked up. Without it the logo comes from its organisational domain
+   * (lib/brand-lookup.ts).
+   */
+  brandExact?: boolean;
+  /** Tooltip title. Defaults to `name || email`; pass `null` to omit the attribute. */
+  title?: string | null;
+  /** Prefer shared contact cards over personal ones when resolving an email's photo. */
+  preferSharedContact?: boolean;
 }
 
-/**
- * White or black initials, whichever contrasts more with the background.
- * One of the two always reaches 4.58:1, so the initials pass 4.5:1 on every
- * generated colour (white alone failed on yellows and greens).
- */
-function initialsColor(background: string): string {
-  const rgb = parseColor(background);
-  if (!rgb) return '#ffffff';
-  const l = getLuminance(rgb.r, rgb.g, rgb.b);
-  return 1.05 / (l + 0.05) >= (l + 0.05) / 0.05 ? '#ffffff' : '#000000';
-}
-
-export function Avatar({ name, email, contactPhoto, size = "md", className, disableImages = false, disableFavicon = false, fallbackColor, senderWarning, brandDomain }: AvatarProps) {
+export function Avatar({ name, email, contactPhoto, size = "md", className, disableImages = false, disableFavicon = false, fallbackColor, senderWarning, brandDomain, brandExact = false, title, preferSharedContact = false }: AvatarProps) {
   const [imgError, setImgError] = useQuietState(false);
-  // The BIMI logo of this domain answered with no logo (or didn't load).
-  const [failedBrand, setFailedBrand] = useQuietState<string | null>(null);
-  const [pluginAvatarUrl, setPluginAvatarUrl] = useQuietState<string | null>(null);
-  // Reset for every sender shown: quiet, so an avatar with nothing to reset is not drawn again.
-  const [pluginAvatarFailed, setPluginAvatarFailed] = useQuietState(false);
+  // After a sender icon didn't show: which ones to skip is in failedBrandDomains and failedFaviconDomains.
+  const [, drawAgain] = useReducer((n: number) => n + 1, 0);
+  // A plugin's picture (Gravatar and the like): remembered, asked for while
+  // shown, never waited for (hooks/use-plugin-avatar.ts).
+  const pluginAvatarUrl = usePluginAvatar(email, name, disableImages);
+  // The plugin picture that would not load: the next source shows instead.
+  const [failedPluginAvatar, setFailedPluginAvatar] = useQuietState<string | null>(null);
   // A contact photo that downloaded but would not render (an SVG made inert,
   // corrupt bytes) falls through to the next source instead of an empty circle.
   const [failedContactPhoto, setFailedContactPhoto] = useState<string | null>(null);
   const senderFavicons = useSettingsStore((s) => s.senderFavicons);
   const faviconRefreshedAt = useFaviconRefreshStore((s) => s.refreshedAt);
   const contacts = useContactStore((s) => s.contacts);
-  // A signed-in account's own address keeps the colour it has in the account switcher.
-  const accountColor = useAccountStore((s) => {
+  // The server's contacts are in: they alone decide a shared account's picture then.
+  const contactsSettled = useContactStore((s) => s.contactsLoaded && !s.error);
+  // A signed-in account's own address keeps the colour it has in the account
+  // switcher, and shows the photo its identity provider gave (#2118).
+  const account = useAccountStore((s) => {
     const key = email?.trim().toLowerCase();
     if (!key) return undefined;
-    return s.accounts.find((a) => (a.email || a.username || "").trim().toLowerCase() === key)?.avatarColor;
+    return s.accounts.find((a) => (a.email || a.username || "").trim().toLowerCase() === key);
   });
+  const accountColor = account?.avatarColor;
+  const accountPicture = useAccountPicture(account, disableImages);
+  const [failedAccountPicture, setFailedAccountPicture] = useQuietState<string | null>(null);
   const { devMode } = useConfig();
   // Re-render when the config arrives: until then nothing outside is asked (#903).
   useNoThirdPartyTraffic();
-
-  // Ask plugins (e.g. Gravatar) to resolve an avatar URL for this email address.
-  // Runs whenever email or name changes; resets plugin avatar state on each change.
-  useEffect(() => {
-    setPluginAvatarUrl(null);
-    setPluginAvatarFailed(false);
-    if (!email || avatarHooks.onAvatarResolve.size === 0) return;
-    let cancelled = false;
-    avatarHooks.onAvatarResolve.transform(null as string | null, { email, name })
-      .then((url) => { if (!cancelled) setPluginAvatarUrl(url); })
-      .catch(() => { if (!cancelled) setPluginAvatarFailed(true); });
-    return () => { cancelled = true; };
-  }, [email, name, setPluginAvatarFailed, setPluginAvatarUrl]);
 
   // The caller's contact photo, else the photo of a contact with this address.
   const photoRef = useMemo(() => {
     if (disableImages) return null;
     if (contactPhoto !== undefined) return contactPhoto;
     if (!email) return null;
-    return getContactPhotoIndex(contacts).get(email.toLowerCase()) ?? null;
-  }, [disableImages, contactPhoto, email, contacts]);
+    const index = preferSharedContact ? getSharedContactPhotoIndex(contacts) : getContactPhotoIndex(contacts);
+    return index.get(email.toLowerCase()) ?? null;
+  }, [disableImages, contactPhoto, email, contacts, preferSharedContact]);
   const { src: contactPhotoSrc, observe } = useContactPhotoSrc(photoRef);
   const resolvedContactPhoto = contactPhotoSrc && contactPhotoSrc !== failedContactPhoto && avatarUrlAllowed(contactPhotoSrc) ? contactPhotoSrc : undefined;
+
+  // A shared account in the sidebar: the picture it showed on the last visit
+  // stands in until the contacts arrive (lib/shared-account-picture.ts).
+  const pictureLogin = useAuthStore((s) => (preferSharedContact ? s.activeAccountId : null));
+  const sharedEmail = preferSharedContact && !disableImages && contactPhoto === undefined && email ? email.trim().toLowerCase() : null;
+  const rememberedPicture = useMemo(
+    () => (sharedEmail && pictureLogin && !(contactsSettled && !photoRef) ? rememberedSharedPicture(pictureLogin, sharedEmail) : undefined),
+    [sharedEmail, pictureLogin, contactsSettled, photoRef],
+  );
+  const sharedStandIn = !resolvedContactPhoto && rememberedPicture && rememberedPicture !== failedContactPhoto && avatarUrlAllowed(rememberedPicture)
+    ? rememberedPicture
+    : undefined;
+  useEffect(() => {
+    if (!sharedEmail || !pictureLogin || !contactsSettled) return;
+    if (resolvedContactPhoto) void rememberSharedPicture(pictureLogin, sharedEmail, resolvedContactPhoto);
+    else if (!photoRef) forgetSharedPicture(pictureLogin, sharedEmail);
+  }, [sharedEmail, pictureLogin, contactsSettled, resolvedContactPhoto, photoRef]);
 
   // A refresh of the sender icons gives a failed favicon another chance.
   useEffect(() => {
     setImgError(false);
-    setFailedBrand(null);
-  }, [faviconRefreshedAt, setFailedBrand, setImgError]);
+  }, [faviconRefreshedAt, setImgError]);
 
   const domain = email?.split("@")[1]?.toLowerCase();
   // Use root domain for favicon lookups (e.g. newsletter.example.com → example.com)
@@ -351,45 +316,88 @@ export function Avatar({ name, email, contactPhoto, size = "md", className, disa
   // Sender favicons come from the /api/favicon proxy, absent in the static
   // build and off while third-party traffic is (#903).
   const showFavicon =
-    !IS_LITE && senderFaviconsAllowed() && !disableFavicon && senderFavicons && faviconDomain && !PERSONAL_DOMAINS.has(faviconDomain) && !imgError && !domainFailed;
+    !IS_LITE && senderIconsMayLoad() && !disableFavicon && senderFavicons && faviconDomain && !PERSONAL_DOMAINS.has(faviconDomain) && !imgError && !domainFailed;
 
-  // Priority: contact photo > BIMI logo > plugin avatar (e.g. Gravatar) > custom avatar > profile picture > company favicon > initials
+  // Priority: contact photo > identity provider photo > BIMI logo > plugin avatar (e.g. Gravatar) > custom avatar > profile picture > company favicon > initials
+  // The user's own contact card photo stays first: it is the one they chose here.
+  const resolvedAccountPicture = accountPicture && accountPicture !== failedAccountPicture && avatarUrlAllowed(accountPicture) ? accountPicture : null;
   const customAvatar = devMode && email && sampleAvatarsAllowed() ? CUSTOM_AVATARS[email.toLowerCase()] : null;
   // Gravatar and the like are outside hosts: initials instead in the no-third-party mode.
-  const pluginAvatar = pluginAvatarFailed || !avatarUrlAllowed(pluginAvatarUrl) ? null : pluginAvatarUrl;
+  const pluginAvatar = !pluginAvatarUrl || pluginAvatarUrl === failedPluginAvatar || !avatarUrlAllowed(pluginAvatarUrl) ? null : pluginAvatarUrl;
   // BIMI logos come from /api/bimi under the same switches as favicons, and
   // only for the address shown: a thread row may show another participant
   // than the message whose DMARC pass named the domain.
+  const brandReach = useBrandReach(brandDomain, brandExact);
   const showBrand =
-    !IS_LITE && senderFaviconsAllowed() && senderFavicons && !!brandDomain && domain === brandDomain && brandDomain !== failedBrand && !failedBrandDomains.has(brandDomain);
-  const brandSrc = showBrand ? withBasePath(`/api/bimi?domain=${encodeURIComponent(brandDomain!)}${faviconRefreshedAt ? `&v=${faviconRefreshedAt}` : ""}`) : null;
-  const photoSrc = resolvedContactPhoto || brandSrc || pluginAvatar || customAvatar || profilePic || null;
-  const faviconSrc = !imgError && !domainFailed && showFavicon ? withBasePath(`/api/favicon?domain=${encodeURIComponent(faviconDomain!)}${faviconRefreshedAt ? `&v=${faviconRefreshedAt}` : ""}`) : null;
+    !IS_LITE && senderIconsMayLoad() && senderFavicons && !!brandDomain && domain === brandDomain && !failedBrandDomains.has(brandDomain)
+    && !failedBrandDomains.has(failedBrandKey(brandDomain, brandReach));
+  const brandSrc = showBrand ? withBasePath(`/api/bimi?${brandQuery(brandDomain!, brandReach)}${faviconRefreshedAt ? `&v=${faviconRefreshedAt}` : ""}`) : null;
+  const photoSrc = resolvedContactPhoto || sharedStandIn || resolvedAccountPicture || brandSrc || pluginAvatar || customAvatar || profilePic || null;
+  const faviconSrc = showFavicon ? withBasePath(`/api/favicon?domain=${encodeURIComponent(faviconDomain!)}${faviconRefreshedAt ? `&v=${faviconRefreshedAt}` : ""}`) : null;
   const imgSrc = disableImages ? null : (photoSrc || faviconSrc);
   const isFavicon = imgSrc !== null && imgSrc === faviconSrc;
   const isBrand = imgSrc !== null && imgSrc === brandSrc;
 
-  const handleImgError = useCallback(() => {
+  // `reason` matters for a sender icon: a server that says there is none is
+  // believed on later visits too, one that says "not now" is asked again soon.
+  const handleImgError = useCallback((reason: NoIconReason = "failed") => {
     if (resolvedContactPhoto && imgSrc === resolvedContactPhoto) {
       setFailedContactPhoto(resolvedContactPhoto);
       return;
     }
+    if (sharedStandIn && imgSrc === sharedStandIn) {
+      setFailedContactPhoto(sharedStandIn);
+      if (pictureLogin && sharedEmail) forgetSharedPicture(pictureLogin, sharedEmail);
+      return;
+    }
+    if (resolvedAccountPicture && imgSrc === resolvedAccountPicture) {
+      setFailedAccountPicture(resolvedAccountPicture);
+      return;
+    }
     if (brandSrc && brandDomain && imgSrc === brandSrc) {
-      failedBrandDomains.add(brandDomain);
-      setFailedBrand(brandDomain);
+      // The server has the domain's own logo no more: its answer was the organisational domain's.
+      const gone = brandReach === "known" && reason === "none";
+      failedBrandDomains.add(failedBrandKey(brandDomain, gone ? "organisation" : brandReach), reason);
+      if (gone) brandLogosSeen.delete(brandDomain);
+      drawAgain();
       return;
     }
     // If the plugin avatar just failed, mark it and fall through to the next source
     if (pluginAvatar && imgSrc === pluginAvatar) {
-      setPluginAvatarFailed(true);
+      setFailedPluginAvatar(pluginAvatar);
       return;
     }
-    setImgError(true);
-    // If this was a favicon URL (not a contact photo, plugin avatar, custom avatar or profile pic), remember the domain
-    if (faviconDomain && !resolvedContactPhoto && !pluginAvatar && !customAvatar && !profilePic) {
-      failedFaviconDomains.add(faviconDomain);
+    // A favicon that failed (not a photo or a sample picture): its domain is skipped from now on, or for a while.
+    if (faviconDomain && isFavicon) failedFaviconDomains.add(faviconDomain, reason);
+    if (isFavicon && reason === "not-now") drawAgain();
+    else setImgError(true);
+  }, [imgSrc, pluginAvatar, faviconDomain, isFavicon, resolvedContactPhoto, sharedStandIn, pictureLogin, sharedEmail, resolvedAccountPicture, brandSrc, brandDomain, brandReach, setImgError, setFailedPluginAvatar, setFailedAccountPicture]);
+
+  // A sender icon is drawn only once it loaded and is a real icon: until
+  // then the initials show, never an empty white circle. Other pictures
+  // show at once, as before.
+  const waitsForLoad = isFavicon || isBrand;
+  // The icon lies over the initials and is made visible on the element
+  // itself (data-loaded), not through state: a screen of rows whose icons
+  // arrive one by one costs no render pass.
+  const settleIcon = useCallback((img: HTMLImageElement) => {
+    // /api/favicon and /api/bimi return a 1x1 transparent PNG (HTTP 200)
+    // when there is no icon, to avoid spamming the DevTools console with
+    // 404s, and a 1x2 one when they couldn't look now. Detect those by
+    // their size and fall through.
+    if (img.naturalWidth <= 1) {
+      handleImgError(img.naturalHeight > 1 ? "not-now" : "none");
+      return;
     }
-  }, [imgSrc, pluginAvatar, faviconDomain, resolvedContactPhoto, brandSrc, brandDomain, customAvatar, profilePic, setFailedBrand, setImgError, setPluginAvatarFailed]);
+    img.setAttribute("data-loaded", "");
+    if (isBrand && brandDomain && brandReach === "exact") brandLogosSeen.add(brandDomain);
+  }, [handleImgError, isBrand, brandDomain, brandReach]);
+  // An icon already in the browser's memory is complete as soon as it is
+  // made: shown in the same frame, without the initials first.
+  const checkCached = useCallback((img: HTMLImageElement | null) => {
+    if (!img || !waitsForLoad || !img.complete || img.naturalWidth === 0) return;
+    settleIcon(img);
+  }, [waitsForLoad, settleIcon]);
 
   const initialsBackground = fallbackColor ?? accountColor ?? avatarColor(name, email);
 
@@ -402,45 +410,51 @@ export function Avatar({ name, email, contactPhoto, size = "md", className, disa
           className
         )}
         title={`${name || email || ""} (${senderWarning})`}
+        data-avatar=""
         data-sender-warning=""
       >
-        <ShieldAlert className={warningIconClasses[size]} aria-hidden />
+        <AlertTriangle className={warningIconClasses[size]} aria-hidden />
       </div>
     );
   }
 
+  // A photo replaces the initials; a sender icon covers them once it has loaded.
+  const imgShown = !!imgSrc && !waitsForLoad;
   return (
     <div
       ref={observe}
+      data-avatar=""
       className={cn(
         "rounded-full flex items-center justify-center font-semibold text-white overflow-hidden",
+        waitsForLoad && "relative",
         sizeClasses[size],
         className
       )}
       style={{
-        backgroundColor: imgSrc ? (isFavicon || isBrand ? "#ffffff" : "transparent") : initialsBackground,
-        color: imgSrc ? undefined : initialsColor(initialsBackground),
+        backgroundColor: imgShown ? "transparent" : initialsBackground,
+        color: imgShown ? undefined : blackOrWhiteOn(initialsBackground),
       }}
-      title={name || email}
+      title={title === null ? undefined : (title ?? (name || email))}
     >
-      {imgSrc ? (
+      {!imgShown && avatarInitials(name, email)}
+      {imgSrc && (
         <img
+          // One element for a domain's logo: when the domain itself may be asked
+          // after all, the logo on screen stays until the new one has loaded.
+          key={isBrand ? `brand:${brandDomain}` : imgSrc}
+          ref={checkCached}
           src={imgSrc}
           alt=""
-          className="w-full h-full object-cover"
-          onError={handleImgError}
-          // /api/favicon and /api/bimi return a 1x1 transparent PNG (HTTP 200)
-          // when there is no icon, to avoid spamming the DevTools console with
-          // 404s. Detect that sentinel by naturalWidth and fall through.
+          // Over the initials, on white, and not drawn until it has loaded.
+          className={waitsForLoad ? "absolute inset-0 w-full h-full object-cover bg-white opacity-0 data-[loaded]:opacity-100" : "w-full h-full object-cover"}
+          // A row dragged by its avatar drags the row, never the image file
+          // (Firefox takes the deepest draggable element).
+          draggable={false}
+          onError={() => handleImgError()}
           onLoad={(e) => {
-            const img = e.currentTarget;
-            if ((isFavicon || isBrand) && img.naturalWidth <= 1) {
-              handleImgError();
-            }
+            if (waitsForLoad) settleIcon(e.currentTarget);
           }}
         />
-      ) : (
-        avatarInitials(name, email)
       )}
     </div>
   );

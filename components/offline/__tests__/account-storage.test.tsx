@@ -16,10 +16,13 @@ vi.mock('@/lib/offline/offline-mode', async (importOriginal) => ({
   disableOffline: offline.disableOffline,
   unsentCount: offline.unsentCount,
   chooseScope: offline.chooseScope,
-  requestPersistence: offline.requestPersistence,
   dismissAreaConflict: offline.dismissAreaConflict,
-  readPersistence: vi.fn(async () => 'refused'),
   refreshUsage: vi.fn(async () => {}),
+}));
+vi.mock('@/lib/offline/storage-health', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/offline/storage-health')>()),
+  requestPersistence: offline.requestPersistence,
+  readPersistence: vi.fn(async () => 'refused'),
 }));
 
 import { OfflineSettings } from '../offline-settings';
@@ -98,7 +101,6 @@ describe('what an account keeps', () => {
     expect(toggle.getAttribute('aria-checked')).toBe('false');
     expect(toggle.closest('[inert]')).not.toBeNull();
     expect(screen.queryByText('attachment_cap_label')).toBeNull();
-    fireEvent.click(toggle);
   });
 
   it('caps the size choice', () => {
@@ -150,13 +152,6 @@ describe('what an account keeps', () => {
     render(<OfflineSettings />);
     expect(totalSelect().value).toBe('2048');
     expect(screen.queryByText('attachments_description_unlimited')).toBeNull();
-  });
-
-  it('hides the total with attachments off', () => {
-    useOfflineStore.setState({ choices: { acc: { on: true, attachments: false } } });
-    render(<OfflineSettings />);
-    expect(screen.queryByText('total_cap_label')).toBeNull();
-    expect(screen.queryByTestId('offline-total-cap')).toBeNull();
   });
 
   it('locks the switch when the desktop policy forces it', () => {

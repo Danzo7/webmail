@@ -30,14 +30,13 @@ export interface MailReading {
   minFontSize: number;
   /** Windows contrast themes and the like: the browser picks the colours. */
   forcedColors: boolean;
-  /** Reduce motion, resolved: stop animations inside the mail too. */
-  reduceMotion: boolean;
   /** Show animated images as a still frame with a Play button. */
   pauseImages: boolean;
   /** The sender's fonts, sizes and colours give way to the app's. */
   overrideStyles: boolean;
   /** Reading width "comfortable": lines of about 80 characters. */
   comfortableWidth: boolean;
+  centered: boolean;
   /** The message reads as a card on the pane: comfortable width on a wide screen. */
   card: boolean;
   /** Widest the message card gets (CSS length). */
@@ -103,7 +102,8 @@ export function useMailReading({ wide = false }: { wide?: boolean } = {}): MailR
     const pauseImages = resolveSystemToggle(s.pauseAnimatedImages, reduceMotion);
     const overrideStyles = mailOverrideActive(s.mailOverrideStyles, s.contrast, systemMoreContrast);
     const comfortableWidth = s.readingWidth === 'comfortable';
-    const card = comfortableWidth && wide;
+    const centered = s.readingWidth === 'centered';
+    const card = (comfortableWidth || centered) && wide;
     let override: MailOverride | null = null;
     let fontFaces = { css: '', sources: [] as string[] };
     if (overrideStyles) {
@@ -123,11 +123,11 @@ export function useMailReading({ wide = false }: { wide?: boolean } = {}): MailR
       textFactor,
       minFontSize,
       comfortableWidth,
+      centered,
       card,
-      cardWidth: readingCardWidth(s.mailTextScale, s.fontSize, minFontSize),
+      cardWidth: centered ? '882px' : readingCardWidth(s.mailTextScale, s.fontSize, minFontSize),
       fitWidth: s.mailFitWidth,
       forcedColors,
-      reduceMotion,
       pauseImages,
       overrideStyles,
       plainFontSize: (basePx: number) => plainBodyFontSize(basePx, s.mailTextScale, s.fontSize, minFontSize),

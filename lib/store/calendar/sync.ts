@@ -7,14 +7,16 @@
  * can't give changes and refuse long ranges. Occurrences are made when read.
  */
 
+import { isStandInId } from '@/lib/jmap/stand-in-ids';
 import { isTaskLikeObject } from '@/lib/calendar-component-detection';
 import { SYNTHETIC_ID_PROBE } from '@/lib/recurrence-instances';
 import type { ScopeChange, StoreContext, StoreScope, SyncContext, Syncer } from '../area';
 import { runChangesLoop } from '../engine/changes';
 import { metaGet, metaSet, putObject } from '../engine/core-schema';
+import { requestLimits } from '../engine/limits';
 import { JmapMethodError, responseFor, TransportError } from '../engine/transport';
 import type { StorageAdapter } from '../storage';
-import { isPassingError, sendPending, type FlushTally } from './flush';
+import { sendPending, type FlushTally } from './flush';
 import {
   CALENDAR_PROPERTIES,
   CALENDARS_CAPABILITY,
@@ -26,9 +28,13 @@ import {
   isSeries,
   type CalendarObject,
 } from './records';
-import { applyServerDestroy, applyServerEvent, isStandIn, pendingChain, recordConflict, type PendingRow } from './writes';
+import { applyServerDestroy, applyServerEvent, pendingChain, recordConflict, type PendingRow } from './writes';
 
-const PAGE = 500;
+/** Events one get may ask for: the server refuses more. */
+function pageSize(ctx: SyncContext): number {
+  return requestLimits(ctx.session).maxObjectsInGet;
+}
+
 /** How far back single events are kept. A series stays whatever its start, a task whatever its date. */
 const PAST_WINDOW_MS = 2 * 366 * 86_400_000;
 
@@ -78,7 +84,7 @@ async function syncCalendars(ctx: SyncContext, jmap: string): Promise<boolean> {
       const failure = probe[1]?.notUpdated?.[SYNTHETIC_ID_PROBE] as { type?: string } | undefined;
       metaSet(ctx.db, syntheticIdsKey(jmap), failure?.type === 'notFound' ? '1' : '0');
     }
-    // Only ever read as "the last value". 0.16 has no usable /changes for it.
+    // Only ever read as "the last value".
     if (identities?.[0] === 'ParticipantIdentity/get') {
       ctx.db.run("DELETE FROM object WHERE jmap = ? AND type = 'ParticipantIdentity'", [jmap]);
       for (const identity of identities[1].list as Array<{ id: string }>) putObject(ctx.db, jmap, 'ParticipantIdentity', identity.id, identity);
@@ -119,20 +125,23 @@ function storeEvent(ctx: SyncContext, jmap: string, event: CalendarObject, gen: 
 /** Pages through every object: the query has no filter for tasks, and old series must stay. False when stopped. */
 async function runFullList(ctx: SyncContext, jmap: string, start: ListCursor): Promise<boolean> {
   const cursor = { ...start };
+  const page = pageSize(ctx);
   for (;;) {
     if (ctx.stopped()) return false;
     const response = await ctx.transport.request([
-      ['CalendarEvent/query', { accountId: jmap, position: cursor.position, limit: PAGE }, 'q'],
+      ['CalendarEvent/query', { accountId: jmap, position: cursor.position, limit: page, calculateTotal: true }, 'q'],
       ['CalendarEvent/get', {
         accountId: jmap,
         '#ids': { resultOf: 'q', name: 'CalendarEvent/query', path: '/ids' },
         properties: EVENT_PROPERTIES,
       }, 'g'],
     ], calendarUsing(ctx.session));
-    const ids = responseFor(response, 'q')[1].ids as string[];
+    const query = responseFor(response, 'q')[1];
+    const ids = query.ids as string[];
     const list = responseFor(response, 'g')[1].list as CalendarObject[];
-    const done = ids.length < PAGE;
     cursor.position += ids.length;
+    // A server may give fewer than asked for: a short page ends it only when the total is reached.
+    const done = ids.length === 0 || (ids.length < page && !(typeof query.total === 'number' && cursor.position < query.total));
     ctx.db.transaction(() => {
       for (const event of list) storeEvent(ctx, jmap, event, cursor.gen);
       if (!done) ctx.setSyncState(jmap, 'CalendarEvent', { cursor: { ...cursor } });
@@ -154,14 +163,15 @@ async function runFullList(ctx: SyncContext, jmap: string, start: ListCursor): P
 async function finishFullList(ctx: SyncContext, jmap: string, cursor: ListCursor): Promise<boolean> {
   const unseen = ctx.db.all<{ id: string }>('SELECT id FROM calendar_event WHERE jmap = ? AND gen < ?', [jmap, cursor.gen])
     .map((row) => row.id)
-    .filter((id) => !isStandIn(id));
+    .filter((id) => !isStandInId(id));
   const found: CalendarObject[] = [];
   const gone: string[] = [];
-  for (let i = 0; i < unseen.length; i += PAGE) {
+  const size = pageSize(ctx);
+  for (let i = 0; i < unseen.length; i += size) {
     if (ctx.stopped()) return false;
     const response = await ctx.transport.request([['CalendarEvent/get', {
       accountId: jmap,
-      ids: unseen.slice(i, i + PAGE),
+      ids: unseen.slice(i, i + size),
       properties: EVENT_PROPERTIES,
     }, 'g']], calendarUsing(ctx.session));
     const [, result] = responseFor(response, 'g');
@@ -188,10 +198,11 @@ async function syncDelta(ctx: SyncContext, jmap: string, since: string, target: 
     apply: async (page) => {
       const ids = [...page.created, ...page.updated];
       const fetched: CalendarObject[] = [];
-      for (let i = 0; i < ids.length; i += PAGE) {
+      const size = pageSize(ctx);
+      for (let i = 0; i < ids.length; i += size) {
         const response = await ctx.transport.request([['CalendarEvent/get', {
           accountId: jmap,
-          ids: ids.slice(i, i + PAGE),
+          ids: ids.slice(i, i + size),
           properties: EVENT_PROPERTIES,
         }, 'g']], calendarUsing(ctx.session));
         fetched.push(...responseFor(response, 'g')[1].list as CalendarObject[]);
@@ -336,7 +347,7 @@ export function flushCalendar(ctx: SyncContext): Promise<FlushResult> {
         // No network, no credentials: no point in trying the other accounts.
         if (error instanceof TransportError && (error.kind === 'network' || error.kind === 'auth')) break;
         // Anything else is about this account, whose writes stay pending.
-        if (!(error instanceof TransportError) && !(error instanceof JmapMethodError) && !isPassingError(error)) throw error;
+        if (!(error instanceof TransportError) && !(error instanceof JmapMethodError)) throw error;
       }
     }
     const pending = Number(ctx.db.get<{ n: number }>('SELECT COUNT(*) AS n FROM calendar_pending')?.n ?? 0);

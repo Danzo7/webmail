@@ -64,13 +64,6 @@ describe('withBasePath — asset-URL fallbacks under a subpath', () => {
     expect(getPathPrefix()).toBe('/webmail');
     expect(withBasePath(DEFAULT_FAVICON)).toBe('/webmail/branding/Bulwark_Favicon.svg');
   });
-
-  it('getPathPrefix reports the static base path on the server (no window needed)', async () => {
-    const { getPathPrefix } = await loadNav('/webmail');
-    // SSR consumers (layout.tsx favicon metadata, manifest.ts) rely on this
-    // resolving from the build-time constant rather than window.location.
-    expect(getPathPrefix()).toBe('/webmail');
-  });
 });
 
 describe('toRouterPath — router.push paths under a subpath', () => {
@@ -100,5 +93,25 @@ describe('toRouterPath — router.push paths under a subpath', () => {
     const { toRouterPath } = await loadNav(undefined);
     expect(toRouterPath('/webmail/en')).toBe('/webmail/en');
     expect(toRouterPath('/en')).toBe('/en');
+  });
+});
+
+describe('a mount prefix read from the address', () => {
+  afterEach(() => { window.history.replaceState(null, '', '/'); });
+
+  it.each([
+    ['/webmail/de/files/ar', '/webmail', 'de'],
+    ['/mail/de/calendar', '/mail', 'de'],
+    ['/de/files/ar', '', 'de'],
+    // A folder, contact or mailbox named like a locale is not one.
+    ['/files/ar', '', 'en'],
+    ['/files/Projects/de', '', 'en'],
+    ['/contacts/de', '', 'en'],
+    ['/mail/folder/de', '', 'en'],
+  ])('%s', async (path, prefix, locale) => {
+    window.history.replaceState(null, '', path);
+    const { getPathPrefix, getLocaleFromPath } = await loadNav(undefined);
+    expect(getPathPrefix()).toBe(prefix);
+    expect(getLocaleFromPath()).toBe(locale);
   });
 });

@@ -10,15 +10,18 @@
  * place that sound is played from in the desktop app.
  */
 
+import { displayText } from '@/lib/bidi';
 import { getDesktopBridge } from '@/lib/desktop/bridge';
 import type { DesktopOsNotification } from '@/lib/desktop/types';
 import { isAppLocked } from '@/lib/desktop/app-lock-state';
 import { startNewMailWatch, type NewMail, type NewMailWatch } from '@/lib/desktop/new-mail';
+import { startMentionNotifications, type MentionLabels } from '@/lib/desktop/mention-notifications';
 import { setStoreCreatedListener } from '@/lib/desktop/system-events';
 import { devicesForAccount } from '@/lib/device-policy';
 import { playNotificationSound } from '@/lib/notification-sound';
 import { isPopoutWindow } from '@/lib/popout/window-role';
 import { loginFingerprint } from '@/lib/pwa-notify/login-fingerprint';
+import { shownSenderName } from '@/lib/sender-name';
 import { useAccountStore, type AccountEntry } from '@/stores/account-store';
 import { useAuthStore } from '@/stores/auth-store';
 import { usePolicyStore } from '@/stores/policy-store';
@@ -39,6 +42,8 @@ export interface MailNotificationLabels {
   replyPlaceholder: string;
   /** The button that copies the code from a sign-in mail. */
   copyCode: (code: string) => string;
+  /** A mention of the user in a team note; without these, mentions aren't told. */
+  mention?: MentionLabels;
 }
 
 /** What a toast's button hands back, possibly after the app restarted. */
@@ -52,6 +57,8 @@ export interface MailNotificationContext {
   editedFile?: boolean;
   /** Not mail: a draft thrown away in a composer window, for Undo (lib/popout/discarded-undo.ts). */
   discardedDraft?: string;
+  /** A mention: the team note in the message's conversation to open at. */
+  note?: string;
 }
 
 /** True where this module plays the new-mail sound, so useNewMailAlerts doesn't as well. */
@@ -108,19 +115,15 @@ export function contentHiddenFor(accountEntryId: string | null | undefined): boo
   }
 }
 
-function withoutContent(sender: Sender): boolean {
-  return contentHiddenFor(sender.entryId);
-}
-
 function senderName(mail: NewMail): string {
   const first = mail.email.from?.[0];
-  return first?.name || first?.email || '';
+  return shownSenderName(first?.name, first?.email) || first?.email || '';
 }
 
 export async function buildMailNotification(batch: readonly NewMail[], labels: MailNotificationLabels): Promise<DesktopOsNotification> {
   const newest = batch.reduce((a, b) => (new Date(b.email.receivedAt ?? 0).getTime() > new Date(a.email.receivedAt ?? 0).getTime() ? b : a));
   const sender = await senderInfo(newest.client);
-  const hidden = withoutContent(sender);
+  const hidden = contentHiddenFor(sender.entryId);
   const context: MailNotificationContext = { accountId: newest.accountId, slot: sender.slot, login: sender.login };
   const base = {
     id: `mail:${newest.accountId}/${newest.email.id}`,
@@ -133,7 +136,7 @@ export async function buildMailNotification(batch: readonly NewMail[], labels: M
     return {
       ...base,
       title: `${labels.newMailCount(batch.length)}${suffix}`,
-      body: hidden ? '' : `${senderName(newest)}: ${newest.email.subject || labels.noSubject}`,
+      body: hidden ? '' : `${senderName(newest)}: ${displayText(newest.email.subject) || labels.noSubject}`,
       // Nothing for one message to act on: a click opens the Inbox.
       context: JSON.stringify(context),
     };
@@ -147,7 +150,7 @@ export async function buildMailNotification(batch: readonly NewMail[], labels: M
   return {
     ...base,
     title: `${senderName(newest) || labels.newMail}${suffix}`,
-    body: newest.email.subject || newest.email.preview || labels.noSubject,
+    body: displayText(newest.email.subject) || displayText(newest.email.preview) || labels.noSubject,
     context: JSON.stringify(full),
     actions: [
       ...(code ? [{ id: `copy:${code}`, label: labels.copyCode(code) }] : []),
@@ -201,6 +204,8 @@ export function startMailNotifications(initial: MailNotificationLabels): MailNot
     batch.push(...mail);
     timer ??= setTimeout(flush, MAIL_BATCH_MS);
   });
+  // Team notes are never new mail (new-mail.ts); a note that mentions the user is told on its own.
+  const stopMentions = startMentionNotifications(() => labels.mention ?? null);
 
   const handle: MailNotifications = {
     ...watch,
@@ -209,6 +214,7 @@ export function startMailNotifications(initial: MailNotificationLabels): MailNot
     },
     stop() {
       watch.stop();
+      stopMentions();
       if (timer) clearTimeout(timer);
       timer = null;
       setStoreCreatedListener(null);

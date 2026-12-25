@@ -4,11 +4,10 @@ import { createContext, useContext, useState, useCallback, useEffect, type React
 import { useRouter, usePathname } from "@/i18n/navigation";
 import { useAuthStore } from "@/stores/auth-store";
 import { useShallow } from "zustand/react/shallow";
-import { useCalendarStore } from "@/stores/calendar-store";
-import { useWebDAVStore } from "@/stores/webdav-store";
+import { useFileSupportProbe } from "@/lib/file-support-probe";
 import { useSettingsStore } from "@/stores/settings-store";
 import { usePolicyStore } from "@/stores/policy-store";
-import { getTourSteps, isTourStepOnPage, proTabOfTourStep, type TourStep } from "./tour-steps";
+import { getTourSteps, isTourStepOnPage, proTabOfTourStep, TABS_TOUR_STEP, type TourStep } from "./tour-steps";
 import { useProInterfaceActive } from "@/components/pro/pro-interface-redirect";
 import { useProTabStore } from "@/stores/pro-tab-store";
 import { useIsMobile, useMediaQuery } from "@/hooks/use-media-query";
@@ -17,6 +16,8 @@ import { lazyComponent } from "@/lib/lazy-component";
 
 // Drawn only while a tour runs; its code comes with the first run.
 const TourOverlay = lazyComponent(() => import("./tour-overlay").then((m) => m.TourOverlay));
+
+const TABS_STEP_ALONE = [TABS_TOUR_STEP];
 
 const TOUR_COMPLETED_KEY = "tour_completed";
 const TOUR_CURRENT_STEP_KEY = "tour_current_step";
@@ -27,6 +28,8 @@ interface TourContextValue {
   totalSteps: number;
   steps: TourStep[];
   startTour: () => void;
+  /** The step about tabs alone, over whatever is on screen. */
+  showTabsStep: () => void;
   stopTour: () => void;
   nextStep: () => void;
   prevStep: () => void;
@@ -36,7 +39,6 @@ interface TourContextValue {
    * is the way the user was going.
    */
   skipStep: (direction: 1 | -1) => void;
-  hasCompletedTour: boolean;
   resetTourCompletion: () => void;
 }
 
@@ -59,40 +61,42 @@ export function TourProvider({ children }: { children: ReactNode }) {
   const pathname = usePathname();
   const proActive = useProInterfaceActive();
   const { isDemoMode } = useAuthStore(useShallow((state) => ({ isDemoMode: state.isDemoMode })));
-  const { supportsCalendar } = useCalendarStore(useShallow((state) => ({ supportsCalendar: state.supportsCalendar })));
+  const client = useAuthStore((s) => s.client);
+  const supportsCalendar = client?.supportsCalendars?.() ?? false;
   const calendarEnabled = usePolicyStore((s) => s.isFeatureEnabled('calendarEnabled'));
-  const { supportsWebDAV } = useWebDAVStore(useShallow((state) => ({ supportsWebDAV: state.supportsWebDAV })));
+  const filesEnabled = usePolicyStore((s) => s.isFeatureEnabled('filesEnabled'));
+  // Opening Files probes FileNode once more; a failed probe hides it too.
+  const filesProbe = useFileSupportProbe();
   const tourCompleted = useSettingsStore((s) => s.tourCompleted);
-  const showOnboardingOnNewDevices = useSettingsStore((s) => s.showOnboardingOnNewDevices);
   const updateSetting = useSettingsStore((s) => s.updateSetting);
 
   const [isActive, setIsActive] = useState(false);
   const [currentStep, setCurrentStep] = useState(0);
-  const [hasCompletedTour, setHasCompletedTour] = useState(false);
 
-  const client = useAuthStore((s) => s.client);
   const contactsEnabled = usePolicyStore((s) => s.isFeatureEnabled('contactsEnabled'));
   const touch = useMediaQuery("(pointer: coarse)");
   const phone = useIsMobile();
   // Steps found to have nothing to point at during this run of the tour.
   const [skipped, setSkipped] = useState<string[]>([]);
+  const [tabsStepOnly, setTabsStepOnly] = useState(false);
 
   const allSteps = getTourSteps({
     isDemoMode,
     supportsCalendar: supportsCalendar && calendarEnabled,
-    supportsWebDAV: supportsWebDAV !== false,
+    supportsFiles: (client?.supportsFiles?.() ?? false) && filesEnabled && filesProbe !== false,
     supportsContacts: (client?.supportsContacts?.() ?? false) && contactsEnabled,
     touch,
     phone,
+    tabs: proActive,
   });
-  const steps = skipped.length ? allSteps.filter((s) => !skipped.includes(s.id)) : allSteps;
+  const steps = tabsStepOnly ? TABS_STEP_ALONE : skipped.length ? allSteps.filter((s) => !skipped.includes(s.id)) : allSteps;
   const step = isActive ? steps[currentStep] : undefined;
 
   // Take the user to the app the step is about. On a phone the open message
   // covers the list and the tab bar, so every Mail step but the reader's own
   // closes it first.
   useEffect(() => {
-    if (!step) return;
+    if (!step || step === TABS_TOUR_STEP) return;
     // Under Pro every app is a tab of the one route. Asking for another route
     // only comes back here, which went round for as long as the tour ran. The
     // path says nothing here: it may show the address the focused tab wrote.
@@ -119,20 +123,6 @@ export function TourProvider({ children }: { children: ReactNode }) {
     } catch { /* */ }
   }, [tourCompleted, updateSetting]);
 
-  useEffect(() => {
-    if (!tourCompleted) {
-      setHasCompletedTour(false);
-      return;
-    }
-    if (showOnboardingOnNewDevices) {
-      try {
-        setHasCompletedTour(localStorage.getItem(TOUR_COMPLETED_KEY) === "true");
-        return;
-      } catch { /* */ }
-    }
-    setHasCompletedTour(true);
-  }, [tourCompleted, showOnboardingOnNewDevices]);
-
   // A fresh run gives every step its chance again; the effect above takes the
   // user to the first step's app.
   const startTour = useCallback(() => {
@@ -143,32 +133,40 @@ export function TourProvider({ children }: { children: ReactNode }) {
       if (index >= 0) resumeStep = index;
     } catch { /* */ }
 
+    setTabsStepOnly(false);
     setSkipped([]);
     setCurrentStep(resumeStep);
     setIsActive(true);
   }, [allSteps]);
+
+  const showTabsStep = useCallback(() => {
+    setTabsStepOnly(true);
+    setCurrentStep(0);
+    setIsActive(true);
+  }, []);
 
   // Finished or skipped at any step, Mail closes the reader and the composer
   // the tour opened and is back at its list. Not on Mail, it shows the list
   // the next time it opens.
   const stopTour = useCallback(() => {
     setIsActive(false);
+    if (tabsStepOnly) return;
     requestAppCommand("tour-end");
     try {
       localStorage.removeItem(TOUR_CURRENT_STEP_KEY);
     } catch { /* */ }
-  }, []);
+  }, [tabsStepOnly]);
 
   const completeTour = useCallback(() => {
     setIsActive(false);
+    if (tabsStepOnly) return;
     requestAppCommand("tour-end");
-    setHasCompletedTour(true);
     updateSetting("tourCompleted", true);
     try {
       localStorage.setItem(TOUR_COMPLETED_KEY, "true");
       localStorage.removeItem(TOUR_CURRENT_STEP_KEY);
     } catch { /* */ }
-  }, [updateSetting]);
+  }, [tabsStepOnly, updateSetting]);
 
   const nextStep = useCallback(() => {
     if (currentStep >= steps.length - 1) {
@@ -202,7 +200,6 @@ export function TourProvider({ children }: { children: ReactNode }) {
   }, [currentStep, steps, completeTour]);
 
   const resetTourCompletion = useCallback(() => {
-    setHasCompletedTour(false);
     updateSetting("tourCompleted", false);
     try {
       localStorage.removeItem(TOUR_COMPLETED_KEY);
@@ -216,11 +213,11 @@ export function TourProvider({ children }: { children: ReactNode }) {
     totalSteps: steps.length,
     steps,
     startTour,
+    showTabsStep,
     stopTour,
     nextStep,
     prevStep,
     skipStep,
-    hasCompletedTour,
     resetTourCompletion,
   };
 

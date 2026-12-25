@@ -12,6 +12,7 @@ import {
   contextInternalDomains,
   externalMailContextFor,
   externalRecipients,
+  type ExternalMailContext,
   type ExternalRecipient,
 } from '@/lib/external-mail';
 import { useAuthStore } from '@/stores/auth-store';
@@ -31,7 +32,7 @@ const CONTACTS_WAIT_MS = 3000;
  * right after signing in shouldn't ask about every contact, nor hang on a
  * slow address book.
  */
-export async function ensureContactsLoaded(waitMs = CONTACTS_WAIT_MS): Promise<void> {
+async function ensureContactsLoaded(): Promise<void> {
   const contacts = useContactStore.getState();
   if (contacts.contactsLoaded) return;
   const client = useAuthStore.getState().client;
@@ -40,7 +41,7 @@ export async function ensureContactsLoaded(waitMs = CONTACTS_WAIT_MS): Promise<v
   try {
     await Promise.race([
       contacts.fetchContacts(client),
-      new Promise((resolve) => { timer = setTimeout(resolve, waitMs); }),
+      new Promise((resolve) => { timer = setTimeout(resolve, CONTACTS_WAIT_MS); }),
     ]);
   } catch (error) {
     debug.error('Could not load contacts for the external-recipient check:', error);
@@ -54,8 +55,18 @@ export async function recipientsToConfirm(context: OutgoingContext): Promise<Ext
   // The sending account's policy and identities: an identity of another
   // signed-in account sends under that account's domain or group scopes.
   const account = await externalMailContextFor(context.sender?.accountId, 'recipientWarning');
-  const { policy } = account;
-  if (!policy.recipientWarning) return [];
+  if (!account.policy.recipientWarning) return [];
+  if (account.policy.trustContacts) await ensureContactsLoaded();
+  return recipientsForWarning(context, account, account.policy.trustContacts ? contactAddresses() : undefined);
+}
+
+/** The inline notice can use loaded contacts without starting a contact sync. */
+export function recipientsForWarning(
+  context: Pick<OutgoingContext, 'to' | 'cc' | 'bcc' | 'surface' | 'sender' | 'fromEmail'>,
+  account: ExternalMailContext,
+  known?: ReadonlySet<string>,
+): ExternalRecipient[] {
+  if (!account.policy.recipientWarning) return [];
   // The chosen identity's own address is internal. A From typed over it in
   // the composer is not: anyone can type any domain there. Only the composer
   // lets the user type a From, so elsewhere From is the identity's address.
@@ -63,13 +74,7 @@ export async function recipientsToConfirm(context: OutgoingContext): Promise<Ext
   const identityDomain = addressDomain(identityEmail);
   const internal = contextInternalDomains(account);
   if (identityDomain && !internal.includes(identityDomain)) internal.push(identityDomain);
-  let trusted: ((address: string) => boolean) | undefined;
-  if (policy.trustContacts) {
-    await ensureContactsLoaded();
-    const known = contactAddresses();
-    trusted = (address) => known.has(address);
-  }
-  return externalRecipients(context, internal, trusted);
+  return externalRecipients(context, internal, known ? address => known.has(address) : undefined);
 }
 
 /** True to send: nobody external, or the user chose "Send anyway". */

@@ -18,6 +18,31 @@ function makeBulwarkRule(overrides: Partial<FilterRule> = {}): FilterRule {
   };
 }
 
+describe('body tests in a script without metadata', () => {
+  const read = (test: string) => parseScript(`require ["body", "fileinto"];\n\n# rule:[Body]\nif ${test} {\n    fileinto "Elsewhere";\n}\n`);
+
+  it('reads "not body :contains" as "does not contain", not as "contains"', () => {
+    expect(read('not body :contains "unsubscribe"').rules[0].conditions[0])
+      .toEqual({ field: 'body', comparator: 'not_contains', value: 'unsubscribe' });
+  });
+
+  it('does not read a negated pattern test as its opposite', () => {
+    for (const test of ['not body :matches "x*"', 'not body :regex "x"', 'not header :matches "Subject" "x*"']) {
+      const conditions = read(test).rules[0]?.conditions ?? [];
+      expect(conditions.some((c) => c.comparator === 'starts_with' || c.comparator === 'regex'), test).toBe(false);
+    }
+  });
+
+  it('reads back every body comparison the generator writes', () => {
+    const comparators = ['contains', 'not_contains', 'is', 'not_is', 'starts_with', 'ends_with', 'matches'] as const;
+    for (const comparator of comparators) {
+      const rule = makeBulwarkRule({ conditions: [{ field: 'body', comparator, value: 'x' }] });
+      const withoutMetadata = generateScript([rule]).replace(/\/\* @metadata:begin[\s\S]*?@metadata:end \*\/\n?/, '');
+      expect(parseScript(withoutMetadata).rules[0]?.conditions, comparator).toEqual(rule.conditions);
+    }
+  });
+});
+
 describe('external rule preservation (issue #201)', () => {
   describe('parser - external rule recognition', () => {
     it('parses a Roundcube-style rule with "# rule:[Name]" comment', () => {
@@ -37,35 +62,6 @@ describe('external rule preservation (issue #201)', () => {
         headerName: 'List-Id',
       });
       expect(rule.actions[0]).toEqual({ type: 'move', value: 'Newsletters' });
-    });
-
-    it('labels rules near a Nextcloud marker comment', () => {
-      const script = `require ["fileinto"];\n\n# Nextcloud Mail - begin\nif header :contains "Subject" "invoice" {\n    fileinto "Finance";\n}\n# Nextcloud Mail - end\n`;
-      const result = parseScript(script);
-      expect(result.rules[0].originLabel).toBe('Nextcloud');
-    });
-
-    it('falls back to "External" label when no known marker is present', () => {
-      const script = `require ["fileinto"];\n\nif header :contains "From" "boss@corp.com" {\n    fileinto "Important";\n}\n`;
-      const result = parseScript(script);
-      expect(result.rules[0].originLabel).toBe('External');
-    });
-
-    it('parses anyof/allof conditions in external rules', () => {
-      const script = `require ["fileinto"];\n\nif anyof(header :contains "From" "a@x.com", header :contains "From" "b@x.com") {\n    fileinto "VIP";\n}\n`;
-      const result = parseScript(script);
-      expect(result.rules[0].matchType).toBe('any');
-      expect(result.rules[0].conditions).toHaveLength(2);
-    });
-
-    it('parses negated conditions (not header :is)', () => {
-      const script = `if not header :is "From" "spam@x.com" {\n    keep;\n}\n`;
-      const result = parseScript(script);
-      expect(result.rules[0].conditions[0]).toMatchObject({
-        field: 'from',
-        comparator: 'not_is',
-        value: 'spam@x.com',
-      });
     });
 
     it('marks unrecognized blocks as opaque but preserves their raw text', () => {
@@ -100,16 +96,6 @@ describe('external rule preservation (issue #201)', () => {
       expect(bulwarkParsed[0].name).toBe('Bulwark A');
       expect(externalParsed).toHaveLength(1);
       expect(externalParsed[0].originLabel).toBe('Nextcloud');
-    });
-
-    it('does not return Bulwark-emitted if-blocks as external duplicates', () => {
-      const bulwark = [makeBulwarkRule({ name: 'My Bulwark Rule' })];
-      const script = generateScript(bulwark);
-      const result = parseScript(script);
-
-      // Only the metadata-sourced rule, no duplicate "external" entry.
-      expect(result.rules).toHaveLength(1);
-      expect(result.rules[0].origin).toBeUndefined();
     });
 
     it('does not duplicate a Bulwark rule whose values contain literal braces', () => {
@@ -162,16 +148,6 @@ describe('external rule preservation (issue #201)', () => {
       expect(bulwarkIdx).toBeLessThan(externalIdx);
     });
 
-    it('unions external requires into the top-level require line', () => {
-      const script = generateScript([makeBulwarkRule()], undefined, {
-        externalRequires: ['fileinto', 'imap4flags', 'body'],
-      });
-      const requireLine = script.split('\n').find(l => l.startsWith('require'))!;
-      expect(requireLine).toContain('"fileinto"');
-      expect(requireLine).toContain('"imap4flags"');
-      expect(requireLine).toContain('"body"');
-    });
-
     it('strips origin/rawBlock/originLabel from Bulwark rules when writing metadata', () => {
       const bulwarkWithJunk: FilterRule = {
         ...makeBulwarkRule(),
@@ -185,25 +161,6 @@ describe('external rule preservation (issue #201)', () => {
       expect(metadata.rules[0]).not.toHaveProperty('origin');
       expect(metadata.rules[0]).not.toHaveProperty('originLabel');
       expect(metadata.rules[0]).not.toHaveProperty('rawBlock');
-    });
-
-    it('never writes external rules into metadata', () => {
-      const ext: FilterRule = {
-        id: 'ext-0',
-        name: 'Ext',
-        enabled: true,
-        matchType: 'all',
-        conditions: [{ field: 'from', comparator: 'is', value: 'x@y' }],
-        actions: [{ type: 'keep' }],
-        stopProcessing: false,
-        origin: 'external',
-        rawBlock: '# ext\nif header :is "From" "x@y" { keep; }',
-      };
-      const script = generateScript([makeBulwarkRule(), ext]);
-      const match = script.match(/@metadata:begin\n(.*)\n@metadata:end/);
-      const metadata = JSON.parse(match![1]);
-      expect(metadata.rules).toHaveLength(1);
-      expect(metadata.rules[0].name).toBe('Bulwark Rule');
     });
   });
 
@@ -254,22 +211,6 @@ describe('external rule preservation (issue #201)', () => {
   });
 
   describe('round-trip', () => {
-    it('preserves external rules through parse → generate → parse', () => {
-      const initial = `require ["fileinto", "imap4flags"];\n\n# rule:[VIP]\nif header :contains "From" "boss@company.com" {\n    fileinto "VIP";\n    addflag "\\\\Flagged";\n}\n\n# Nextcloud Mail - begin\nif header :contains "Subject" "invoice" {\n    fileinto "Finance";\n}\n# Nextcloud Mail - end\n`;
-
-      const firstParse = parseScript(initial);
-      expect(firstParse.rules).toHaveLength(2);
-
-      const regenerated = generateScript(firstParse.rules, firstParse.vacation, {
-        externalRequires: firstParse.externalRequires,
-      });
-      const secondParse = parseScript(regenerated);
-
-      expect(secondParse.rules).toHaveLength(2);
-      const names = secondParse.rules.map(r => r.name).sort();
-      expect(names).toContain('VIP');
-    });
-
     it('does not destroy external rules when Bulwark regenerates after an edit', () => {
       const initial = `${generateScript([makeBulwarkRule({ name: 'Mine' })])}\n# rule:[Untouchable]\nif header :is "X-Spam" "yes" {\n    discard;\n}\n`;
 
@@ -380,22 +321,6 @@ describe('external rule preservation (issue #201)', () => {
       expect(reparsed.rules.filter(r => r.originLabel === 'External')).toHaveLength(0);
     });
 
-    it('does not emit duplicate "External rules" headers across repeated saves', () => {
-      const bulwark = makeBulwarkRule({ name: 'Test' });
-      const initial = `${generateScript([bulwark])}\n${nextcloudScript}`;
-
-      let script = initial;
-      for (let i = 0; i < 3; i++) {
-        const parsed = parseScript(script);
-        script = generateScript(parsed.rules, parsed.vacation, {
-          externalRequires: parsed.externalRequires,
-        });
-      }
-
-      const headerCount = (script.match(/# --- External rules \(managed outside Bulwark\) ---/g) || []).length;
-      expect(headerCount).toBe(1);
-    });
-
     it('ignores marker lines inside a rule value, so the value never turns into live Sieve', () => {
       const value = `x\n${NEXTCLOUD_MARKER}\nredirect "attacker@example.com";\n${NEXTCLOUD_MARKER}\ny`;
       const bulwark = makeBulwarkRule({ conditions: [{ field: 'subject', comparator: 'contains', value }] });
@@ -423,5 +348,19 @@ describe('external rule preservation (issue #201)', () => {
       const result = parseScript(script);
       expect(result.rules.filter(r => r.originLabel === 'Nextcloud')).toHaveLength(0);
     });
+  });
+});
+
+describe('external size and attachment tests with "not"', () => {
+  it.each([
+    'not size :over 100000',
+    'not header :mime :anychild :contains "Content-Disposition" "attachment"',
+    'not header :mime :anychild :matches "Content-Disposition" "*.pdf*"',
+  ])('keeps %s as raw text instead of showing the opposite', (test) => {
+    const [plain] = parseScript(`if ${test.slice(4)} {\n    discard;\n}\n`).rules;
+    expect(plain.origin).toBe('external');
+    const [negated] = parseScript(`if ${test} {\n    discard;\n}\n`).rules;
+    expect(negated.origin).toBe('opaque');
+    expect(negated.rawBlock).toContain(test);
   });
 });

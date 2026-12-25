@@ -5,24 +5,11 @@ import { forgetAccountKey, getAccountRecord } from '../client/keys';
 import { purgeStoreFiles } from '../client/purge';
 import { StoreClient, StoreOwnerGoneError } from '../client/store-client';
 import { storeFilesToPrune } from '../worker/host';
+import { FakeChannel } from './helpers/fake-channel';
 import { FAKE_SESSION } from './helpers/fake-jmap';
 
-/** Everything on one page: a BroadcastChannel that also reaches other objects here, as in a browser. */
-class FakeChannel {
-  static open = new Set<FakeChannel>();
-  onmessage: ((event: MessageEvent) => void) | null = null;
-  constructor(readonly name: string) {
-    FakeChannel.open.add(this);
-  }
-  postMessage(data: unknown): void {
-    for (const channel of FakeChannel.open) {
-      if (channel !== this && channel.name === this.name) channel.onmessage?.({ data } as MessageEvent);
-    }
-  }
-  close(): void {
-    FakeChannel.open.delete(this);
-  }
-}
+/** vi.waitFor, looking every millisecond instead of every 50: the fakes here answer within a few ticks. */
+const waitFor = <T>(callback: () => T | Promise<T>) => vi.waitFor(callback, { interval: 1 });
 
 class FakeWorker {
   static all: FakeWorker[] = [];
@@ -56,14 +43,11 @@ afterEach(() => {
   vi.unstubAllGlobals();
   setStoreBackend(null);
   configureStore(null);
+  delete (window.navigator as { storage?: unknown }).storage;
+  delete (window.navigator as { locks?: unknown }).locks;
 });
 
 describe('whether the store can run here', () => {
-  afterEach(() => {
-    delete (window.navigator as { storage?: unknown }).storage;
-    delete (window.navigator as { locks?: unknown }).locks;
-  });
-
   it('doesn’t ask the page for what only exists in a worker', () => {
     expect(StoreClient.supported()).toBe(false);
     Object.defineProperty(window.navigator, 'storage', { configurable: true, value: { getDirectory: async () => ({}) } });
@@ -89,11 +73,6 @@ describe('re-encrypting a store', () => {
     return { failed };
   }
 
-  afterEach(() => {
-    delete (window.navigator as { storage?: unknown }).storage;
-    delete (window.navigator as { locks?: unknown }).locks;
-  });
-
   const settle = (worker: FakeWorker, kind: string, error?: string) => {
     const message = worker.posted.find((entry) => entry.kind === kind && !(entry as { answered?: boolean }).answered);
     if (!message) return false;
@@ -112,7 +91,7 @@ describe('re-encrypting a store', () => {
     FakeWorker.all[0].becomeOwner();
     await opening;
     const worker = FakeWorker.all[0];
-    await vi.waitFor(() => expect(worker.posted.some((entry) => entry.kind === 'rekey')).toBe(true));
+    await waitFor(() => expect(worker.posted.some((entry) => entry.kind === 'rekey')).toBe(true));
     const asked = worker.posted.find((entry) => entry.kind === 'rekey') as { file: string; keyHex: string; account: string };
     expect(asked.account).toBe('rk1');
     expect(asked.file).not.toBe(before.record.file);
@@ -120,16 +99,16 @@ describe('re-encrypting a store', () => {
     // Nothing changes on disk until the copy is whole.
     expect((await getAccountRecord('rk1'))?.file).toBe(before.record.file);
     settle(worker, 'rekey');
-    await vi.waitFor(async () => expect((await getAccountRecord('rk1'))?.file).toBe(asked.file));
+    await waitFor(async () => expect((await getAccountRecord('rk1'))?.file).toBe(asked.file));
     const stored = await getAccountRecord('rk1');
     expect(stored?.rekey).toBeUndefined();
-    await vi.waitFor(() => {
+    await waitFor(() => {
       const prunes = worker.posted.filter((entry) => entry.kind === 'prune-files') as unknown as Array<{ keep: string[] }>;
       expect(prunes.at(-1)?.keep).toContain(asked.file);
       expect(prunes.at(-1)?.keep).not.toContain(before.record.file);
     });
     // It opens again, on the new file, with the new key.
-    await vi.waitFor(() => {
+    await waitFor(() => {
       const opens = worker.posted.filter((entry) => entry.kind === 'open') as unknown as Array<{ params: { file: string; keyHex: string } }>;
       expect(opens.at(-1)?.params).toMatchObject({ file: asked.file, keyHex: asked.keyHex });
     });
@@ -147,14 +126,14 @@ describe('re-encrypting a store', () => {
     FakeWorker.all[0].becomeOwner();
     await opening;
     const worker = FakeWorker.all[0];
-    await vi.waitFor(() => expect(worker.posted.some((entry) => entry.kind === 'rekey')).toBe(true));
+    await waitFor(() => expect(worker.posted.some((entry) => entry.kind === 'rekey')).toBe(true));
     settle(worker, 'rekey', 'The disk is full');
-    await vi.waitFor(() => expect(failed).toEqual(['rk2']));
+    await waitFor(() => expect(failed).toEqual(['rk2']));
     const stored = await getAccountRecord('rk2');
     expect(stored?.file).toBe(before.record.file);
     expect(stored?.rekey).toBe(true);
     // It opens again on the old file, and doesn't try again until the next start.
-    await vi.waitFor(() => expect(worker.posted.filter((entry) => entry.kind === 'open').length).toBe(2));
+    await waitFor(() => expect(worker.posted.filter((entry) => entry.kind === 'open').length).toBe(2));
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(worker.posted.filter((entry) => entry.kind === 'rekey').length).toBe(1);
     store.stop();
@@ -163,17 +142,21 @@ describe('re-encrypting a store', () => {
 });
 
 describe('a tab that starts after the owner', () => {
-  it('asks who owns the store, so its calls don\'t wait for an announcement that never comes', async () => {
+  /** Another tab owns the store and gives every call this answer. Says what it heard. */
+  function ownedElsewhere(answer: Record<string, unknown>) {
     const owner = new FakeChannel('bulwark-store-rpc');
     const asked: unknown[] = [];
     owner.onmessage = (event) => {
       asked.push(event.data);
-      if ((event.data as { kind: string }).kind === 'who-owns') owner.postMessage({ kind: 'owner-changed', owner: 'other-tab' });
-      if ((event.data as { kind: string }).kind === 'rpc') {
-        const { id, from } = event.data as { id: string; from: string };
-        owner.postMessage({ kind: 'reply', id, to: from, result: { answered: true } });
-      }
+      const { kind, id, from } = event.data as { kind: string; id: string; from: string };
+      if (kind === 'who-owns') owner.postMessage({ kind: 'owner-changed', owner: 'other-tab' });
+      if (kind === 'rpc') owner.postMessage({ kind: 'reply', id, to: from, ...answer });
     };
+    return asked;
+  }
+
+  it('asks who owns the store, so its calls don\'t wait for an announcement that never comes', async () => {
+    const asked = ownedElsewhere({ result: { answered: true } });
     const client = new StoreClient();
     client.start();
     expect(asked).toEqual([{ kind: 'who-owns' }]);
@@ -182,14 +165,7 @@ describe('a tab that starts after the owner', () => {
   });
 
   it('passes the error\'s name over the channel, so a caller can wait for the account to open', async () => {
-    const owner = new FakeChannel('bulwark-store-rpc');
-    owner.onmessage = (event) => {
-      if ((event.data as { kind: string }).kind === 'who-owns') owner.postMessage({ kind: 'owner-changed', owner: 'other-tab' });
-      if ((event.data as { kind: string }).kind === 'rpc') {
-        const { id, from } = event.data as { id: string; from: string };
-        owner.postMessage({ kind: 'reply', id, to: from, error: 'Not open', errorName: 'StoreAccountClosedError' });
-      }
-    };
+    ownedElsewhere({ error: 'Not open', errorName: 'StoreAccountClosedError' });
     const client = new StoreClient();
     client.start();
     await expect(client.area('a', 'x.y')).rejects.toMatchObject({ name: 'StoreAccountClosedError' });
@@ -255,7 +231,7 @@ describe('the owner tab calling its own worker', () => {
     expect(heard.filter(({ kind }) => kind === 'who-owns')).toHaveLength(2);
 
     worker.postMessage({ kind: 'owner-changed', owner: client.clientId });
-    await vi.waitFor(() => expect(heard.some(({ kind }) => kind === 'rpc')).toBe(true));
+    await waitFor(() => expect(heard.some(({ kind }) => kind === 'rpc')).toBe(true));
     const rpc = heard.find(({ kind }) => kind === 'rpc')!;
     worker.postMessage({ kind: 'reply', id: rpc.id, to: rpc.from, result: 'done' });
     await expect(call).resolves.toBe('done');
@@ -283,11 +259,6 @@ describe('purgeStoreFiles', () => {
   function storage(removeEntry: (name: string, options: unknown) => Promise<void>) {
     Object.defineProperty(window.navigator, 'storage', { configurable: true, value: { getDirectory: async () => ({ removeEntry }) } });
   }
-
-  afterEach(() => {
-    delete (window.navigator as { storage?: unknown }).storage;
-    delete (window.navigator as { locks?: unknown }).locks;
-  });
 
   it('forgets the keys first, tells every tab, and deletes the pool holding the owner lock', async () => {
     const seen: unknown[] = [];
@@ -361,7 +332,7 @@ describe('the page\'s store', () => {
     const worker = FakeWorker.all[0];
     expect(worker.posted.some((m) => m.kind === 'open')).toBe(false);
     worker.becomeOwner();
-    await vi.waitFor(() => expect(worker.posted.some((m) => m.kind === 'open')).toBe(true));
+    await waitFor(() => expect(worker.posted.some((m) => m.kind === 'open')).toBe(true));
     const open = worker.posted.find((m) => m.kind === 'open') as { params: { account: string; keyHex: string; file: string; auth: string; invertedKeywordSort: boolean } };
     expect(open.params).toMatchObject({ account: 'a@x', auth: 'Basic x', invertedKeywordSort: true });
     expect(open.params.keyHex).toMatch(/^[0-9a-f]{64}$/);
@@ -372,19 +343,20 @@ describe('the page\'s store', () => {
 
   describe('when the key or the file of a store is gone', () => {
     const lost = vi.fn();
+    const configure = () => configureStore({
+      inputs: () => ({ session: FAKE_SESSION, auth: 'Basic x', invertedKeywordSort: true }),
+      refreshAuth: async () => null,
+      onEvent: () => {},
+      onStoreLost: lost,
+    });
     const open = async () => {
-      configureStore({
-        inputs: () => ({ session: FAKE_SESSION, auth: 'Basic x', invertedKeywordSort: true }),
-        refreshAuth: async () => null,
-        onEvent: () => {},
-        onStoreLost: lost,
-      });
+      configure();
       const store = getStore();
       await store.ensureOpen('lost@x');
       const worker = FakeWorker.all[FakeWorker.all.length - 1];
       worker.becomeOwner();
-      await vi.waitFor(() => expect(worker.posted.some((m) => m.kind === 'open')).toBe(true));
-      await vi.waitFor(() => expect(localStorage.getItem(STORE_OPENED_KEY)).toContain('lost@x'));
+      await waitFor(() => expect(worker.posted.some((m) => m.kind === 'open')).toBe(true));
+      await waitFor(() => expect(localStorage.getItem(STORE_OPENED_KEY)).toContain('lost@x'));
       store.stop();
       return worker;
     };
@@ -423,12 +395,7 @@ describe('the page\'s store', () => {
       await open();
       const before = await getAccountRecord('lost@x');
       await forgetAccountKey('lost@x');
-      configureStore({
-        inputs: () => ({ session: FAKE_SESSION, auth: 'Basic x', invertedKeywordSort: true }),
-        refreshAuth: async () => null,
-        onEvent: () => {},
-        onStoreLost: lost,
-      });
+      configure();
       const store = getStore();
       await store.ensureOpen('lost@x');
       const worker = FakeWorker.all[FakeWorker.all.length - 1];
@@ -444,9 +411,9 @@ describe('the page\'s store', () => {
         post(message);
       };
       worker.becomeOwner();
-      await vi.waitFor(() => expect(dropped).toBe(true));
+      await waitFor(() => expect(dropped).toBe(true));
       worker.becomeOwner();
-      await vi.waitFor(() => expect(lost).toHaveBeenCalledWith('lost@x'));
+      await waitFor(() => expect(lost).toHaveBeenCalledWith('lost@x'));
       expect(lost).toHaveBeenCalledTimes(1);
       const after = await getAccountRecord('lost@x');
       const prunes = worker.posted.filter((m) => m.kind === 'prune-files') as unknown as Array<{ keep: string[] }>;
@@ -490,7 +457,7 @@ describe('the page\'s store', () => {
     await store.ensureOpen('a@x');
     const worker = FakeWorker.all[0];
     worker.onmessage?.({ data: { kind: 'need-auth', account: 'a@x' } } as MessageEvent);
-    await vi.waitFor(() => expect(worker.posted).toContainEqual({ kind: 'set-auth', account: 'a@x', auth: 'Bearer fresh' }));
+    await waitFor(() => expect(worker.posted).toContainEqual({ kind: 'set-auth', account: 'a@x', auth: 'Bearer fresh' }));
     store.stop();
   });
 
@@ -500,7 +467,7 @@ describe('the page\'s store', () => {
     await store.ensureOpen('a@x');
     const worker = FakeWorker.all[0];
     worker.becomeOwner();
-    await vi.waitFor(() => expect(worker.posted.some((m) => m.kind === 'open')).toBe(true));
+    await waitFor(() => expect(worker.posted.some((m) => m.kind === 'open')).toBe(true));
     expect(await getAccountRecord('a@x')).not.toBeNull();
 
     const owner = new FakeChannel('bulwark-store-rpc');
@@ -525,13 +492,13 @@ describe('the page\'s store', () => {
     await store.ensureOpen('a@x');
     const worker = FakeWorker.all[0];
     worker.becomeOwner();
-    await vi.waitFor(() => expect(worker.posted.filter((m) => m.kind === 'open')).toHaveLength(1));
+    await waitFor(() => expect(worker.posted.filter((m) => m.kind === 'open')).toHaveLength(1));
     await store.ensureOpen('a@x');
     expect(worker.posted.filter((m) => m.kind === 'open')).toHaveLength(1);
 
     worker.onmessage?.({ data: { kind: 'event', event: { type: 'removed', account: 'a@x' } } } as MessageEvent);
     await store.ensureOpen('a@x');
-    await vi.waitFor(() => expect(worker.posted.filter((m) => m.kind === 'open')).toHaveLength(2));
+    await waitFor(() => expect(worker.posted.filter((m) => m.kind === 'open')).toHaveLength(2));
     store.stop();
   });
 
@@ -556,7 +523,7 @@ describe('the page\'s store', () => {
       owner.postMessage({ kind: 'reply', id: message.id, to: message.from });
     };
     worker.becomeOwner();
-    await vi.waitFor(() => expect(worker.posted.some((m) => m.kind === 'open')).toBe(true));
+    await waitFor(() => expect(worker.posted.some((m) => m.kind === 'open')).toBe(true));
     const open = worker.posted.find((m) => m.kind === 'open') as { params: { scope?: unknown } };
     expect(open.params.scope).toBeUndefined();
     store.refresh('a@x');
@@ -564,9 +531,9 @@ describe('the page\'s store', () => {
     expect(sent).toEqual([]);
 
     hear();
-    await vi.waitFor(() => expect(sent).toEqual(['setScope']));
+    await waitFor(() => expect(sent).toEqual(['setScope']));
     store.refresh('a@x');
-    await vi.waitFor(() => expect(sent).toEqual(['setScope', 'setScope']));
+    await waitFor(() => expect(sent).toEqual(['setScope', 'setScope']));
     store.stop();
   });
 

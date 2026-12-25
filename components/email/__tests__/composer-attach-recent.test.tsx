@@ -10,18 +10,8 @@ import type { BulwarkDesktopBridge, DesktopRecentFile } from '@/lib/desktop/type
 // repos/desktop's test/recent-files.spec.ts; here the bridge is a stub.
 
 const hoisted = vi.hoisted(() => ({
-  picked: [] as unknown[],
   beforeAttachmentUpload: vi.fn(async (_info: { name: string }) => true),
   toastError: vi.fn(),
-}));
-
-vi.mock('@/components/files/file-picker-dialog', () => ({
-  FilePickerDialog: ({ onPick }: { onPick: (nodes: unknown[]) => void }) =>
-    React.createElement(
-      'button',
-      { type: 'button', 'data-testid': 'fake-file-picker', onClick: () => onPick(hoisted.picked) },
-      'pick',
-    ),
 }));
 
 // ─── Heavy component mocks (mirrors composer-plugin-attachment-source.test.tsx) ─
@@ -30,7 +20,6 @@ vi.mock('@/components/email/rich-text-editor', () => ({
   RichTextEditor: () => React.createElement('div', { 'data-testid': 'rich-text-editor' }),
 }));
 vi.mock('@/components/plugins/plugin-slot', () => ({ PluginSlot: () => null }));
-
 vi.mock('@/components/identity/sub-address-helper', () => ({ SubAddressHelper: () => null }));
 vi.mock('@/components/templates/template-picker', () => ({ TemplatePicker: () => null }));
 vi.mock('@/components/templates/template-form', () => ({ TemplateForm: () => null }));
@@ -38,112 +27,17 @@ vi.mock('@/components/files/file-preview-modal', () => ({ FilePreviewModal: () =
 vi.mock('@/hooks/use-focus-trap', () => ({
   useFocusTrap: () => ({ current: null }),
 }));
-vi.mock('@/hooks/use-pro-multi-account-identities', () => ({
-  useProMultiAccountIdentities: () => ({ enabled: false, groups: [], allIdentities: [] }),
-  stripCrossAccountIdentityPrefix: (id: string) => ({ localAccountId: null, rawId: id }),
-}));
+vi.mock('@/hooks/use-pro-multi-account-identities', async () => (await import('./helpers/composer-mocks')).oneLogin());
 
 // ─── Store mocks ──────────────────────────────────────────────────────────────
 
-vi.mock('@/stores/auth-store', () => {
-  const state = {
-    client: null,
-    identities: [],
-    primaryIdentity: null,
-    isAuthenticated: false,
-    isDemoMode: false,
-    activeAccountId: null,
-    connectionLost: false,
-    getClientForAccount: () => undefined,
-    getAllConnectedClients: () => new Map(),
-    syncIdentities: () => {},
-    refreshIdentities: async () => {},
-  };
-  const hook = (sel?: (s: typeof state) => unknown) =>
-    typeof sel === 'function' ? sel(state) : state;
-  hook.getState = () => state;
-  hook.setState = (p: Partial<typeof state>) => Object.assign(state, p);
-  return { useAuthStore: hook };
-});
-
-vi.mock('@/stores/identity-store', () => {
-  const state = {
-    identities: [{ id: 'id-me', email: 'me@example.com', name: 'Me' }],
-    defaultIdentityId: 'id-me',
-  };
-  const hook = (sel?: (s: typeof state) => unknown) =>
-    typeof sel === 'function' ? sel(state) : state;
-  hook.getState = () => state;
-  hook.setState = (p: Partial<typeof state>) => Object.assign(state, p);
-  return { useIdentityStore: hook };
-});
-
-vi.mock('@/stores/account-store', () => {
-  const state = { accounts: [], getAccountById: () => undefined };
-  const hook = (sel?: (s: typeof state) => unknown) =>
-    typeof sel === 'function' ? sel(state) : state;
-  hook.getState = () => state;
-  hook.setState = (p: Partial<typeof state>) => Object.assign(state, p);
-  return { useAccountStore: hook };
-});
-
-vi.mock('@/stores/email-store', () => {
-  const state = {
-    draftSaveEnabled: false,
-    sendRawEmail: async () => ({ sent: true }),
-  };
-  const hook = (sel?: (s: typeof state) => unknown) =>
-    typeof sel === 'function' ? sel(state) : state;
-  hook.getState = () => state;
-  hook.setState = (p: Partial<typeof state>) => Object.assign(state, p);
-  return { useEmailStore: hook };
-});
-
-vi.mock('@/stores/settings-store', () => {
-  const state = {
-    timeFormat: '24h',
-    plainTextMode: false,
-    subAddressDelimiter: '+',
-    autoSelectReplyIdentity: true,
-    attachmentReminderEnabled: false,
-    attachmentReminderKeywords: [],
-    emptySubjectWarningEnabled: true,
-    sendDelaySeconds: 0,
-    signaturePosition: 'above_quote',
-    signatureSeparatorEnabled: false,
-    requestReadReceiptDefault: false,
-    addTrustedSender: () => {},
-    trustedSendersAddressBook: null,
-    updateSetting: () => {},
-  };
-  const hook = (sel?: (s: typeof state) => unknown) =>
-    typeof sel === 'function' ? sel(state) : state;
-  hook.getState = () => state;
-  hook.setState = (p: Partial<typeof state>) => Object.assign(state, p);
-  return { useSettingsStore: hook };
-});
-
-vi.mock('@/stores/contact-store', () => {
-  const state = {
-    contacts: [],
-    getAutocomplete: async () => [],
-    addToTrustedSendersBook: async () => {},
-  };
-  const hook = (sel?: (s: typeof state) => unknown) =>
-    typeof sel === 'function' ? sel(state) : state;
-  hook.getState = () => state;
-  hook.setState = (p: Partial<typeof state>) => Object.assign(state, p);
-  return { useContactStore: hook };
-});
-
-vi.mock('@/stores/template-store', () => {
-  const state = { templates: [], addTemplate: async () => {} };
-  const hook = (sel?: (s: typeof state) => unknown) =>
-    typeof sel === 'function' ? sel(state) : state;
-  hook.getState = () => state;
-  hook.setState = (p: Partial<typeof state>) => Object.assign(state, p);
-  return { useTemplateStore: hook };
-});
+vi.mock('@/stores/auth-store', async () => (await import('./helpers/composer-mocks')).authStore());
+vi.mock('@/stores/identity-store', async () => (await import('./helpers/composer-mocks')).identityStore());
+vi.mock('@/stores/account-store', async () => (await import('./helpers/composer-mocks')).accountStore());
+vi.mock('@/stores/email-store', async () => (await import('./helpers/composer-mocks')).emailStore());
+vi.mock('@/stores/settings-store', async () => (await import('./helpers/composer-mocks')).settingsStore());
+vi.mock('@/stores/contact-store', async () => (await import('./helpers/composer-mocks')).contactStore());
+vi.mock('@/stores/template-store', async () => (await import('./helpers/composer-mocks')).templateStore());
 
 // ─── Misc dependency mocks ────────────────────────────────────────────────────
 
@@ -151,55 +45,16 @@ vi.mock('@/stores/toast-store', () => ({
   toast: { info: () => {}, error: hoisted.toastError, success: () => {} },
 }));
 
-vi.mock('@/lib/plugin-hooks', () => ({
-  identityHooks: {
-    onSignatureRender: { size: 0, transform: async (value: unknown) => value },
-    onIdentitySelect: { size: 0, emit: async () => {} },
-    onSelectReplyIdentity: { size: 0 },
-  },
-  templateHooks: {
-    onTemplateRender: { size: 0, transform: async (value: unknown) => value },
-    onTemplateApply: { size: 0, emit: async () => {} },
-  },
-  emailHooks: {
-    onComposerOpen: { call: async () => [] },
-    onRecipientChange: { call: async () => [] },
-    getRecipientSuggestions: { call: async () => [] },
-    onRecipientChipsChange: { transform: async (chips: unknown) => chips },
-    onDraftChange: { emit: () => {} },
-    onBeforeDraftAutoSave: { transform: async (draft: unknown) => draft },
-    onBeforeEmailSend: { intercept: async () => true, interceptOutcome: async () => 'allowed' },
-    onBeforeAttachmentUpload: { intercept: hoisted.beforeAttachmentUpload },
-    onComposeSend: { takeOver: async () => 'default' },
-    onTransformOutgoingEmail: { transform: async (email: unknown) => email },
-  },
-  contactHooks: {
-    search: { call: async () => [] },
-    onProvideRecipientSuggestions: { transform: async (initial: unknown) => initial },
-  },
-}));
-
-vi.mock('@/lib/email-sanitization', () => ({
-  sanitizeSignatureHtml: (v: string) => v,
-  sanitizeEmailHtml: (v: string) => v,
-  parseHtmlSafely: (html: string) => new DOMParser().parseFromString(html, 'text/html'),
-}));
+vi.mock('@/lib/plugin-hooks', async () => (await import('./helpers/composer-mocks')).pluginHooks({ emailHooks: { onBeforeAttachmentUpload: { intercept: hoisted.beforeAttachmentUpload } } }));
+vi.mock('@/lib/email-sanitization', async () => (await import('./helpers/composer-mocks')).noSanitizing());
 
 vi.mock('@/lib/email-threading', () => ({
   computeReplyThreadingHeaders: () => ({ inReplyTo: [], references: [] }),
 }));
-vi.mock('@/lib/signature-utils', () => ({
-  appendPlainTextSignature: (body: string) => body,
-  getPlainTextSignature: () => '',
-  plainTextBodyHasSignature: () => false,
-  plainTextBodyWithoutSignature: (body: string) => body,
-}));
+vi.mock('@/lib/signature-utils', async (original) => (await import('./helpers/composer-mocks')).noSignatureInText(await original()));
 vi.mock('@/lib/sub-addressing', () => ({ generateSubAddress: () => '' }));
 vi.mock('@/lib/debug', () => ({ debug: { log: () => {}, warn: () => {}, error: () => {} } }));
-vi.mock('@/components/email/quoted-html', () => ({
-  buildQuotedHtmlBlock: () => '',
-  serializeEditorContent: () => '',
-}));
+vi.mock('@/components/email/quoted-html', async () => (await import('./helpers/composer-mocks')).noQuotedHtml());
 vi.mock('@/lib/template-utils', () => ({ substitutePlaceholders: (s: string) => s }));
 
 // ─── Tests ────────────────────────────────────────────────────────────────────
@@ -256,6 +111,11 @@ function client(overrides: Record<string, unknown> = {}) {
 
 const rows = () => screen.queryAllByTestId('composer-recent-file');
 
+/** Runs the composer's first focus, which waits a moment after it opens. */
+async function waitPastFirstFocus() {
+  await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+}
+
 async function openMenu() {
   fireEvent.click(screen.getByTestId('composer-attach-menu'));
   await act(async () => {});
@@ -263,6 +123,7 @@ async function openMenu() {
 
 describe('recent files in the Attach menu', () => {
   afterEach(() => {
+    vi.useRealTimers();
     window.bulwarkDesktop = undefined;
     useAuthStore.setState({ client: null });
     vi.clearAllMocks();
@@ -436,32 +297,35 @@ describe('recent files in the Attach menu', () => {
 
   // desktop-p3-12: a mail link with To filled put the caret in an empty To field.
   it('puts the caret in the body when a new message comes addressed, and in To when it does not', async () => {
+    vi.useFakeTimers();
     useAuthStore.setState({ client: client() as never });
     const addressed = { to: 'sam@example.org', cc: '', bcc: '', subject: 'Hello', body: 'Hi Sam', showCc: false, showBcc: false, selectedIdentityId: null, subAddressTag: '', mode: 'compose' as const, draftId: null, plainTextMode: true };
     const first = render(<EmailComposer onClose={vi.fn()} initialData={addressed} />);
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 250)); });
+    await waitPastFirstFocus();
     expect((document.activeElement as HTMLElement | null)?.tagName).toBe('TEXTAREA');
     expect((document.activeElement as HTMLTextAreaElement).selectionStart).toBe(0);
     first.unmount();
 
     render(<EmailComposer onClose={vi.fn()} initialData={{ ...addressed, to: '' }} />);
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 250)); });
+    await waitPastFirstFocus();
     expect((document.activeElement as HTMLElement | null)?.tagName).toBe('INPUT');
   });
 
   // The To field takes the focus a moment after a new message opens; a click the user made
   // in the composer before that (Subject, Attach) keeps it.
   it('leaves the focus where the user put it before the first focus runs', async () => {
+    vi.useFakeTimers();
     useAuthStore.setState({ client: client() as never });
     render(<EmailComposer onClose={vi.fn()} />);
     const subject = screen.getByTestId('composer-subject');
     subject.focus();
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 250)); });
+    await waitPastFirstFocus();
     expect(document.activeElement).toBe(subject);
   });
 
   // A menu the composer opens (Attach, pickers) lives in a portal outside it; its focus counts too.
   it('leaves the focus in a menu outside the composer before the first focus runs', async () => {
+    vi.useFakeTimers();
     useAuthStore.setState({ client: client() as never });
     render(<EmailComposer onClose={vi.fn()} />);
     const menu = document.createElement('div');
@@ -470,7 +334,7 @@ describe('recent files in the Attach menu', () => {
     menu.appendChild(item);
     document.body.appendChild(menu);
     item.focus();
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 250)); });
+    await waitPastFirstFocus();
     expect(document.activeElement).toBe(item);
     menu.remove();
   });

@@ -24,28 +24,13 @@ import {
   type SealedRefresh,
 } from '@/lib/auth/pair-bundle';
 import { encryptPayload } from '@/lib/auth/crypto';
-import type { PairingGrant } from '@/lib/auth/pairing-store';
+import { oauthGrant as grantIssuedNow } from './helpers/pairing-grant';
 
 const SERVER = 'https://mail.example.org';
 const WEBMAIL = 'https://webmail.example.net/mail';
 const NOW = 1_800_000_000_000;
 
-function oauthGrant(overrides: Partial<Extract<PairingGrant, { flow: 'oauth' }>> = {}): PairingGrant {
-  return {
-    flow: 'oauth',
-    serverUrl: SERVER,
-    serverId: null,
-    accessToken: 'access-1',
-    refreshToken: 'refresh-1',
-    expiresIn: 3600,
-    issuedAt: NOW,
-    tokenEndpoint: `${SERVER}/auth/token`,
-    clientId: 'bulwark-webmail',
-    confidential: false,
-    trusted: true,
-    ...overrides,
-  };
-}
+const oauthGrant = (overrides: Parameters<typeof grantIssuedNow>[0] = {}) => grantIssuedNow({ issuedAt: NOW, ...overrides });
 
 beforeEach(() => {
   sessionSecret = 's'.repeat(64);
@@ -179,17 +164,28 @@ describe('sealed phone refresh tokens', () => {
   it('are opaque', () => {
     const sealed = sealPhoneRefreshToken(VALUE);
     expect(sealed).not.toContain('refresh-1');
-    expect(Buffer.from(sealed, 'base64').toString('latin1')).not.toContain('refresh-1');
+    expect(sealed).toMatch(/^[A-Za-z0-9_-]+$/);
+    expect(Buffer.from(sealed, 'base64url').toString('latin1')).not.toContain('refresh-1');
     expect(sealPhoneRefreshToken(VALUE)).not.toBe(sealed);
+  });
+
+  it('opens legacy base64 tokens whose plus signs were decoded as spaces', () => {
+    const fields = { r: 'refresh-1', s: null, c: 'bulwark-webmail', e: `${SERVER}/auth/token`, t: true };
+    let legacy = '';
+    for (let i = 0; i < 64 && !legacy.includes('+'); i++) {
+      legacy = encryptPayload(fields, 'pair-refresh');
+    }
+    expect(legacy).toContain('+');
+    expect(openPhoneRefreshToken(legacy.replace(/\+/g, ' '))).toEqual(VALUE);
   });
 
   it('do not open from garbage, a tampered blob or an empty string', () => {
     expect(openPhoneRefreshToken('')).toBeNull();
     expect(openPhoneRefreshToken('garbage')).toBeNull();
     expect(openPhoneRefreshToken('refresh-1')).toBeNull();
-    const sealed = Buffer.from(sealPhoneRefreshToken(VALUE), 'base64');
+    const sealed = Buffer.from(sealPhoneRefreshToken(VALUE), 'base64url');
     sealed[sealed.length - 1] ^= 0x01;
-    expect(openPhoneRefreshToken(sealed.toString('base64'))).toBeNull();
+    expect(openPhoneRefreshToken(sealed.toString('base64url'))).toBeNull();
   });
 
   it('do not open from a blob sealed for another purpose', () => {

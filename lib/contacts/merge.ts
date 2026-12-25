@@ -237,6 +237,37 @@ export function memberKeys(card: ContactCard): string[] {
   return [...keys];
 }
 
+/** A member key without the `urn:uuid:` some clients put in front of a uid. */
+export const bareUid = (key: string) => (key.startsWith('urn:uuid:') ? key.slice(9) : key);
+
+/**
+ * A group's member keys name cards of its own account and login. Cards of
+ * other accounts can share a server id with them, and with every login listed
+ * (Pro interface, desktop) the same card can be there once per login.
+ */
+function sameAccount(group: ContactCard, card: ContactCard): boolean {
+  const same = (a?: string, b?: string) => !a || !b || a === b;
+  return same(group.accountId, card.accountId) && same(group.localAccountId, card.localAccountId);
+}
+
+/**
+ * The groups that list `card` as a member, by id or uid with or without
+ * `urn:uuid:`, as the group's member list matches it (#1881).
+ */
+export function groupsOfContact(groups: ContactCard[], card: ContactCard): ContactCard[] {
+  const keys = new Set(memberKeys(card).map(bareUid));
+  return groups.filter((group) => group.id !== card.id && sameAccount(group, card)
+    && Object.entries(group.members ?? {}).some(([key, on]) => on && keys.has(bareUid(key))));
+}
+
+/** The cards `group` lists as members, matched the same way as groupsOfContact. */
+export function membersOfGroup(group: ContactCard, cards: ContactCard[]): ContactCard[] {
+  const listed = new Set(Object.entries(group.members ?? {}).filter(([, on]) => on).map(([key]) => bareUid(key)));
+  if (listed.size === 0) return [];
+  return cards.filter((card) => card.id !== group.id && sameAccount(group, card)
+    && memberKeys(card).some((key) => listed.has(bareUid(key))));
+}
+
 /**
  * The groups that list one of the merged cards, with their new members: the
  * merged cards out, the kept card in (under its uid, as "Add to group" does).
@@ -246,16 +277,14 @@ export function planGroupMoves(
   keep: ContactCard,
   others: ContactCard[],
 ): Array<{ group: ContactCard; members: Record<string, boolean> }> {
-  const otherKeys = new Set(others.flatMap(memberKeys));
-  const keepKeys = memberKeys(keep);
   const moves: Array<{ group: ContactCard; members: Record<string, boolean> }> = [];
   for (const group of groups) {
     if (group.kind !== 'group' || !group.members) continue;
-    const listed = Object.keys(group.members).filter((k) => group.members![k] && otherKeys.has(k));
-    if (listed.length === 0) continue;
-    const members = { ...group.members };
-    for (const key of listed) delete members[key];
-    if (!keepKeys.some((k) => members[k])) members[keep.uid || keep.originalId || keep.id] = true;
+    const merged = others.filter((card) => groupsOfContact([group], card).length > 0);
+    if (merged.length === 0) continue;
+    const mergedKeys = new Set(merged.flatMap(memberKeys).map(bareUid));
+    const members = Object.fromEntries(Object.entries(group.members).filter(([key, on]) => !(on && mergedKeys.has(bareUid(key)))));
+    if (groupsOfContact([{ ...group, members }], keep).length === 0) members[keep.uid || keep.originalId || keep.id] = true;
     moves.push({ group, members });
   }
   return moves;

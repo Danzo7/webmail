@@ -1,5 +1,5 @@
-import { render, screen, fireEvent } from '@testing-library/react';
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { render, screen } from '@testing-library/react';
+import { describe, it, expect, vi } from 'vitest';
 import React from 'react';
 import { EmailComposer } from '../email-composer';
 
@@ -148,7 +148,7 @@ vi.mock('@/lib/plugin-hooks', () => ({
     getRecipientSuggestions: { call: async () => [] },
     onRecipientChipsChange: { transform: async (chips: unknown) => chips },
     onDraftChange: { emit: () => {} },
-    onBeforeEmailSend: { intercept: async () => true, interceptOutcome: async () => 'allowed' },
+    onBeforeEmailSend: { intercept: async () => true, interceptOutcome: async () => 'allowed', interceptOutcomeTogether: async () => 'allowed' },
     onComposeSend: { intercept: async () => true },
     onTransformOutgoingEmail: { transform: async (email: unknown) => email },
   },
@@ -161,13 +161,13 @@ vi.mock('@/lib/plugin-hooks', () => ({
 vi.mock('@/lib/email-sanitization', () => ({
   sanitizeSignatureHtml: (v: string) => v,
   sanitizeEmailHtml: (v: string) => v,
-  parseHtmlSafely: (html: string) => new DOMParser().parseFromString(html, 'text/html'),
 }));
 
 vi.mock('@/lib/email-threading', () => ({
   computeReplyThreadingHeaders: () => ({ inReplyTo: [], references: [] }),
 }));
-vi.mock('@/lib/signature-utils', () => ({
+vi.mock('@/lib/signature-utils', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/signature-utils')>()),
   appendPlainTextSignature: (body: string) => body,
   getPlainTextSignature: () => '',
 }));
@@ -178,24 +178,6 @@ vi.mock('@/components/email/quoted-html', () => ({
   serializeEditorContent: () => '',
 }));
 vi.mock('@/lib/template-utils', () => ({ substitutePlaceholders: (s: string) => s }));
-
-// ─── Layout stubs ───────────────────────────────────────────────────────────────
-
-// jsdom has no layout and no ResizeObserver. Record what each observer
-// watches so a test can fire the composer's own observer after setting the
-// heights it reads.
-const observers: { callback: ResizeObserverCallback; targets: Element[] }[] = [];
-
-class ResizeObserverStub {
-  private entry: { callback: ResizeObserverCallback; targets: Element[] };
-  constructor(callback: ResizeObserverCallback) {
-    this.entry = { callback, targets: [] };
-    observers.push(this.entry);
-  }
-  observe(target: Element) { this.entry.targets.push(target); }
-  unobserve() {}
-  disconnect() { this.entry.targets = []; }
-}
 
 const ATTACHMENTS = Array.from({ length: 12 }, (_, i) => ({
   blobId: `blob-${i}`,
@@ -233,15 +215,6 @@ function chipRow() {
  * chip shows, wrapping, and the row is bounded and scrolls itself.
  */
 describe('attachment list', () => {
-  beforeEach(() => {
-    observers.length = 0;
-    vi.stubGlobal('ResizeObserver', ResizeObserverStub);
-  });
-
-  afterEach(() => {
-    vi.unstubAllGlobals();
-  });
-
   it('shows every attachment, with no counter to expand', () => {
     render(<EmailComposer initialData={DRAFT} />);
 

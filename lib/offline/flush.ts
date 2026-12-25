@@ -28,7 +28,7 @@
 
 import { isAppLockedNow } from '@/lib/app-lock/state';
 import type { JMAPClient } from '@/lib/jmap/client';
-import { isNetworkFailure } from '@/lib/jmap/offline-hooks';
+import { isNetworkFailure } from '@/lib/jmap/core/interceptor';
 import type { SendEmailResult } from '@/lib/jmap/types';
 import { isStandInId } from '@/lib/jmap/stand-in-ids';
 import { useAuthStore } from '@/stores/auth-store';
@@ -42,15 +42,17 @@ import { flushPatches, isRequestRefusal, type PatchIo, type PatchOutcome, type P
 import {
   claimForSending,
   heldFile,
-  isLocalBlobId,
   readQueue,
   removeOutboxEntry,
   updateOutboxEntry,
   type OutboxEntry,
-  type OutboxError,
 } from './queue';
+import { isLocalBlobId, type OutboxError } from '@/lib/store/outbox/items';
 import { visibleAccounts } from './state';
 import type { OfflineNotice } from './offline-mode';
+import type { ReplyAnswer } from '@/lib/outgoing/composer-send-options';
+import { errorMessage } from '@/lib/error-message';
+import { webLocks } from '@/lib/web-locks';
 
 export interface FlushDeps {
   notify: (notice: OfflineNotice) => void;
@@ -63,6 +65,20 @@ export interface FlushDeps {
   retryLater?: () => void;
   /** A draft saved on this device reached the server: lists and open pages read again. */
   onDraftSent?: () => void;
+  /** A reply or forward went: the message it answers gets its flag now, not when it was queued. */
+  onAnswered?: (answer: ReplyAnswer) => void;
+}
+
+/** The message a queued reply or forward answers (composerSendOptions' `answers`). */
+function answerOf(entry: OutboxEntry): ReplyAnswer | undefined {
+  if (entry.item.kind !== 'email') return undefined;
+  const answer = (entry.item.args[15] as { answers?: ReplyAnswer } | undefined)?.answers;
+  return answer && typeof answer.emailId === 'string' ? answer : undefined;
+}
+
+function delivered(entry: OutboxEntry, deps: FlushDeps): void {
+  const answer = answerOf(entry);
+  if (answer) deps.onAnswered?.(answer);
 }
 
 /** A message that just went may not show in a lookup yet, which would send it twice. */
@@ -91,6 +107,8 @@ class OutboxPrepError extends Error {
 function waitsForNextTry(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
   if (error.name === 'RateLimitError' || error.name === 'StoreOwnerGoneError' || error.name === 'StoreKeyError') return true;
+  // Waited too long for a free connection: never sent, so it simply goes again.
+  if (error.name === 'RequestNotSentError') return true;
   if (isStorageFailure(error)) return true;
   return /^Request failed: (401|408|429)\b/.test(error.message);
 }
@@ -136,7 +154,7 @@ async function sendEntry(account: string, client: JMAPClient, entry: OutboxEntry
     const file = await heldFile(account, item.blobId);
     if (!file) throw new OutboxPrepError('file_missing');
     const delayed = item.delayedUntil && Date.parse(item.delayedUntil) - Date.now() > MIN_HOLD_MS ? item.delayedUntil : undefined;
-    if (item.submitOnly) return client.submitRawEmail(file, item.identityId, delayed, item.envelopeRecipients, entry.copyId);
+    if (item.submitOnly) return client.submitRawEmail(file, item.identityId, delayed, item.envelopeRecipients, entry.copyId, item.submission);
     let mailboxes;
     try {
       mailboxes = await client.getMailboxes();
@@ -147,7 +165,7 @@ async function sendEntry(account: string, client: JMAPClient, entry: OutboxEntry
     const sent = mailboxes.find((m) => m.role === 'sent');
     if (!sent) throw new OutboxPrepError('no_sent_mailbox');
     const drafts = mailboxes.find((m) => m.role === 'drafts');
-    return client.sendRawEmail(file, item.identityId, sent.id, drafts?.id, delayed, item.envelopeRecipients, entry.copyId);
+    return client.sendRawEmail(file, item.identityId, sent.id, drafts?.id, delayed, item.envelopeRecipients, entry.copyId, item.submission);
   }
   const args = [...item.args];
   const attachments = args[10];
@@ -174,13 +192,10 @@ async function sendEntry(account: string, client: JMAPClient, entry: OutboxEntry
 
 /** Sends what waits for an account, one tab at a time. */
 export async function flushQueue(account: string, client: JMAPClient, deps: FlushDeps): Promise<void> {
-  const locks = typeof navigator !== 'undefined' ? (navigator as Navigator & { locks?: LockManager }).locks : undefined;
-  const run = () => flushLocked(account, client, deps, Boolean(locks?.request));
-  if (locks?.request) {
-    await locks.request(`bulwark-offline-flush:${account}`, run);
-    return;
-  }
-  await run();
+  const locks = webLocks();
+  const run = () => flushLocked(account, client, deps, locks !== null);
+  if (locks) await locks.request(`bulwark-offline-flush:${account}`, run);
+  else await run();
 }
 
 /** A file attached offline to something that was then discarded goes after this long. */
@@ -259,6 +274,7 @@ async function sendPatches(account: string, client: JMAPClient, deps: FlushDeps,
   if (pending.length === 0) return true;
   const io: PatchIo = {
     request: (calls: MethodCall[], using: string[]) => client.requestNetworkOnly(calls, using),
+    maxObjects: Math.min(client.getMaxObjectsInGet(), client.getMaxObjectsInSet()),
   };
   return flushPatches(io, pending, async (outcomes: PatchOutcome[]) => {
     const conflicts = await getStore().area<number>(account, 'outbox.patchResults', { outcomes });
@@ -314,6 +330,7 @@ async function settleUncertain(account: string, client: JMAPClient, deps: FlushD
     } catch (error) {
       // The lookup failed: it stays uncertain, for this time.
       if (isNetworkFailure(error)) return false;
+      if (waitsForNextTry(error) || mayHaveArrived(error)) deps.retryLater?.();
       continue;
     }
     switch (decision.action) {
@@ -322,7 +339,10 @@ async function settleUncertain(account: string, client: JMAPClient, deps: FlushD
         await dropOldDraft(client, entry);
         void client.pruneEmailSubmissions();
         // A canceled one wasn't sent: someone decided that, and it's in Drafts.
-        if (decision.why !== 'canceled') deps.notify({ kind: 'sent', subject: entry.summary.subject });
+        if (decision.why !== 'canceled') {
+          deps.notify({ kind: 'sent', subject: entry.summary.subject });
+          delivered(entry, deps);
+        }
         break;
       case 'submit':
         await updateOutboxEntry(entry, { status: 'waiting', copyId: decision.emailId });
@@ -340,24 +360,31 @@ async function settleUncertain(account: string, client: JMAPClient, deps: FlushD
 async function flushLocked(account: string, client: JMAPClient, deps: FlushDeps, locked: boolean): Promise<void> {
   if (flushing.has(account) || !deps.allowed()) return;
   flushing.add(account);
+  // Nothing else starts it again if the server only stumbled.
+  const tryLater = () => { if (!stillOffline()) deps.retryLater?.(); };
   try {
     await settleStaleSends(account);
     // A draft goes before the changes that may be waiting: what it replaces
     // only starts to go once it's there.
     if (!(await sendDrafts(account, client, deps, locked))) {
-      // Nothing else starts it again if the server only stumbled.
-      if (!stillOffline()) deps.retryLater?.();
+      tryLater();
       return;
     }
     await removeVersionsElsewhere(account);
-    if (!(await settleUncertain(account, client, deps))) return;
+    if (!(await settleUncertain(account, client, deps))) {
+      tryLater();
+      return;
+    }
     // In the order they were made: a reply's $answered, queued after the
     // reply, goes after it.
     const { outbox } = await readQueue(account);
     for (const entry of outbox) {
       if (entry.status !== 'waiting') continue;
       if (stillOffline() || !deps.allowed()) return;
-      if (!(await sendPatches(account, client, deps, entry.seq))) return;
+      if (!(await sendPatches(account, client, deps, entry.seq))) {
+        tryLater();
+        return;
+      }
       if (deps.stricterNow?.(entry)) {
         await updateOutboxEntry(entry, { status: 'held' });
         deps.notify({ kind: 'held', subject: entry.summary.subject });
@@ -374,6 +401,7 @@ async function flushLocked(account: string, client: JMAPClient, deps: FlushDeps,
         if (notStarted(error)) {
           // Nothing left: it waits for the next try.
           await updateOutboxEntry(entry, { status: 'waiting' });
+          tryLater();
           return;
         }
         if (error instanceof Error && error.name === 'OutboxPrepError') {
@@ -393,7 +421,7 @@ async function flushLocked(account: string, client: JMAPClient, deps: FlushDeps,
           deps.retryLater?.();
           return;
         }
-        const text = error instanceof Error ? error.message : String(error);
+        const text = errorMessage(error);
         // The client took back the copy of a refused send.
         await updateOutboxEntry(entry, { status: 'failed', error: { text }, copyId: null });
         deps.notify({ kind: 'send-failed', subject: entry.summary.subject, error: { text } });
@@ -403,9 +431,10 @@ async function flushLocked(account: string, client: JMAPClient, deps: FlushDeps,
       void client.pruneEmailSubmissions();
       if (result.scheduled) deps.onScheduled?.(entry, result);
       deps.notify({ kind: 'sent', subject: entry.summary.subject });
+      delivered(entry, deps);
     }
     if (stillOffline() || !deps.allowed()) return;
-    await sendPatches(account, client, deps, null);
+    if (!(await sendPatches(account, client, deps, null))) tryLater();
     await dropOrphanFiles(account);
   } finally {
     flushing.delete(account);
@@ -417,9 +446,4 @@ export async function retryOutboxEntry(account: string, id: number): Promise<voi
   const { outbox } = await readQueue(account);
   const entry = outbox.find((e) => e.id === id);
   if (entry && (entry.status === 'failed' || entry.status === 'uncertain')) await updateOutboxEntry(entry, { status: 'waiting' });
-}
-
-/** "Delete" in the outbox. */
-export async function deleteOutboxEntry(account: string, id: number): Promise<void> {
-  await removeOutboxEntry({ account, id });
 }

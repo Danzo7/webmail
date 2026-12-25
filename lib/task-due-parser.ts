@@ -1,4 +1,6 @@
 import { addDays, format, isValid } from "date-fns";
+import { escapeRegExp } from './escape-regexp';
+import { lowerCaseSameLength } from './lower-case-same-length';
 
 /**
  * Reads a due date from the end of a quick task title: "Call the plumber
@@ -31,8 +33,11 @@ function baseLanguage(locale: string): string {
   return locale.toLowerCase().split(/[-_]/)[0];
 }
 
+/** For comparing. As long as the NFC form of `text`, so positions in it fit that. */
 function normalize(text: string): string {
-  return text.toLocaleLowerCase().normalize("NFC").replace(/[’']/g, "'");
+  const composed = text.normalize("NFC");
+  const lower = composed.toLocaleLowerCase();
+  return (lower.length === composed.length ? lower : lowerCaseSameLength(composed)).replace(/[’']/g, "'");
 }
 
 function relativeDayWords(locale: string): Array<{ word: string; offset: number }> {
@@ -74,10 +79,6 @@ function monthFirst(locale: string): boolean {
   }
 }
 
-function escapeRegExp(text: string): string {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
 /** The date `day.month[.year]` names, the next one from `today` when it has no year. */
 function dateFrom(day: number, month: number, year: number | null, today: Date): Date | null {
   if (month < 1 || month > 12 || day < 1 || day > 31) return null;
@@ -93,7 +94,7 @@ function dateFrom(day: number, month: number, year: number | null, today: Date):
 }
 
 export function parseTaskDue(input: string, locale: string, today: Date = new Date()): ParsedTaskDue | null {
-  const text = input.trim();
+  const text = input.trim().normalize("NFC");
   if (!text) return null;
   const lang = baseLanguage(locale);
   const locales = lang === "en" ? [locale] : [locale, "en"];
@@ -140,7 +141,7 @@ export function parseTaskDue(input: string, locale: string, today: Date = new Da
     if (!match || match.index === undefined) continue;
     const date = resolve(match);
     if (!date) continue;
-    // Where the date words start in the typed text (same length: only case changed).
+    // Where the date words start in the typed text (normalize keeps the length).
     let start = match.index + match[0].indexOf(match[1]);
     let rest = text.slice(0, start).trimEnd();
     // "on Friday": the lead word goes with the date.

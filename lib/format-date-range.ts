@@ -9,12 +9,19 @@
  * as toLocaleString did.
  */
 
-type RangeFormatter = Intl.DateTimeFormat & { formatRange?: (start: Date, end: Date) => string };
-
 /** The Intl locale for an app locale: "en" is American English in the app. */
 export function intlLocaleOf(locale: string, options?: { persianCalendar?: boolean }): string {
   const base = locale === "en" ? "en-US" : locale;
   return options?.persianCalendar ? `${base}-u-ca-persian` : base;
+}
+
+/** An Intl formatter for `locale`, in English when Intl doesn't know the locale. */
+export function dateFormatter(locale: string, options: Intl.DateTimeFormatOptions): Intl.DateTimeFormat {
+  try {
+    return new Intl.DateTimeFormat(locale, options);
+  } catch {
+    return new Intl.DateTimeFormat("en", options);
+  }
 }
 
 export function formatDateRange(
@@ -23,18 +30,11 @@ export function formatDateRange(
   end: Date,
   options: Intl.DateTimeFormatOptions,
 ): string {
-  let formatter: RangeFormatter;
+  const formatter = dateFormatter(locale, options);
   try {
-    formatter = new Intl.DateTimeFormat(locale, options);
+    return formatter.formatRange(start, end);
   } catch {
-    formatter = new Intl.DateTimeFormat("en-US", options);
+    // An invalid date: the two dates as they are.
+    return `${formatter.format(start)} – ${formatter.format(end)}`;
   }
-  if (typeof formatter.formatRange === "function") {
-    try {
-      return formatter.formatRange(start, end);
-    } catch {
-      // An invalid date: fall through to the two dates.
-    }
-  }
-  return `${formatter.format(start)} – ${formatter.format(end)}`;
 }

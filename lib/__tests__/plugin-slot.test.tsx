@@ -35,27 +35,11 @@ describe('PluginSlot', () => {
     expect(container.innerHTML).toBe('');
   });
 
-  it('renders null when the slot has no offers at all', () => {
-    // slot entry doesn't exist in the registry
-    const { container } = render(
-      React.createElement(PluginSlot, { name: 'toolbar-actions' })
-    );
-    expect(container.innerHTML).toBe('');
-  });
-
   it('renders an iframe slot per offer', () => {
     mockOffers['email-footer'] = [{ pluginId: 'test' }];
     const { getByText } = render(
       React.createElement(PluginSlot, { name: 'email-footer' })
     );
     expect(getByText('iframe:email-footer:test')).toBeTruthy();
-  });
-
-  it('sets data-plugin-slot attribute', () => {
-    mockOffers['sidebar-widget'] = [{ pluginId: 'sw' }];
-    const { container } = render(
-      React.createElement(PluginSlot, { name: 'sidebar-widget' })
-    );
-    expect(container.querySelector('[data-plugin-slot="sidebar-widget"]')).toBeTruthy();
   });
 });

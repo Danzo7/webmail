@@ -32,11 +32,10 @@ vi.mock('@/lib/admin/config-manager', () => ({
 }));
 
 import { buildPayload, loadState, saveState, sendOnce, startScheduler, stopScheduler } from '@/lib/telemetry';
-import { resetInstantErrorsForTests, sendInstantErrors } from '@/lib/telemetry/instant-errors';
+import { sendInstantErrors, stopInstantErrors } from '@/lib/telemetry/instant-errors';
 import { flushErrors, recordError, resetAggregateForTests } from '@/lib/error-reporting/aggregate';
 import { shouldCollectErrors } from '@/lib/error-reporting/settings';
 import { fetchTelemetryTarget } from '@/lib/telemetry/endpoint-guard';
-import { OUTGOING_HOSTS } from '@/lib/admin/outgoing-hosts-registry';
 import { DESKTOP_CATCH_UP_MAX_MS, DESKTOP_CATCH_UP_MIN_MS } from '@/lib/desktop/desktop-telemetry';
 import { loadCollectorValidator } from './collector-validator';
 
@@ -91,7 +90,7 @@ beforeEach(async () => {
   vi.stubEnv('BULWARK_TELEMETRY_ERRORS', '');
   shellSays(null);
   resetAggregateForTests();
-  resetInstantErrorsForTests();
+  await stopInstantErrors();
   // Never used on the desktop build. Reaching it would show up as a failed send.
   await saveState({ consent: 'off', endpoint: 'http://127.0.0.1:1/ignored', consentedAt: null, lastSentAt: null, nextScheduledAt: null });
 });
@@ -184,11 +183,6 @@ describe('quit within an hour of each start', () => {
     expect(wait).toBeLessThanOrEqual(expected);
   });
 
-  it('the wait is between 30 s and 10 min, and differs from start to start', () => {
-    expect(DESKTOP_CATCH_UP_MIN_MS).toBe(30_000);
-    expect(DESKTOP_CATCH_UP_MAX_MS).toBe(600_000);
-  });
-
   it('the first run with consent does not wait an hour either', async () => {
     shellSays({ telemetry: true, crashReports: false });
     await startScheduler();
@@ -248,12 +242,6 @@ describe('BULWARK_TELEMETRY=off', () => {
     expect(received).toEqual([]);
   });
 
-  it('the list of outgoing hosts says how the desktop app differs', () => {
-    const entry = OUTGOING_HOSTS.find((host) => host.id === 'telemetry')!;
-    expect(entry.usedBy).toMatch(/crash report consent alone/i);
-    expect(entry.off).toMatch(/desktop app/i);
-    expect(entry.off).toMatch(/no admin page/i);
-  });
 });
 
 describe('a refusal from the collector', () => {
@@ -391,7 +379,7 @@ describe('a server build', () => {
   });
 });
 
-// So a typo in the path can't quietly turn the checks above off on a machine with the repo.
-it.skipIf(process.env.CI)('finds the collector on this machine', () => {
+// So a typo in BULWARK_DASHBOARD_DIR can't quietly turn the collector checks above off.
+it.skipIf(!process.env.BULWARK_DASHBOARD_DIR)('finds the collector when BULWARK_DASHBOARD_DIR is set', () => {
   expect(collector).not.toBeNull();
 });

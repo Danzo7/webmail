@@ -1,9 +1,10 @@
 import { test, expect } from '@playwright/test';
 import { ACCOUNTS, GROUP } from './helpers/config';
-import { sendMail } from './helpers/smtp';
+import { deliverIntoSharedFolder } from './helpers/smtp';
 import { JmapClient } from './helpers/jmap';
 import {
   login,
+  showFolderTotals,
   expandSharedFolders,
   folderRow,
   openFolder,
@@ -13,6 +14,7 @@ import {
   emailContextAction,
   emailItem,
   forceSync,
+  subj,
 } from './helpers/app';
 
 /**
@@ -26,14 +28,16 @@ import {
 const { alice, carol } = ACCOUNTS;
 const SHARED = 'TeamShared';
 
-let seq = 0;
-const subj = (l: string) => `IT ${l} ${Date.now()}-${seq++}`;
-
 test.describe('Shared folder actions', () => {
   let ja: JmapClient; // owner (alice)
   let jc: JmapClient; // grantee + member of the team group account
   let sharedId: string;
   let teamAccountId: string;
+
+  // The totals these tests read are off by default.
+  test.beforeEach(async ({ page }) => {
+    await showFolderTotals(page);
+  });
 
   test.beforeEach(async () => {
     ja = await JmapClient.connect(alice.email, alice.password);
@@ -48,15 +52,9 @@ test.describe('Shared folder actions', () => {
     await ja.shareMailboxByRole('junk', carol.email);
   });
 
-  async function seedIntoShared(subject: string): Promise<void> {
-    await sendMail({ from: alice.email, authPass: alice.password, to: alice.email, subject, body: 'x' });
-    const m = await ja.waitForEmail(subject);
-    await ja.moveEmail(m.id, sharedId);
-  }
-
   test('shared folder appears with its counter and message', async ({ page }) => {
     const s = subj('sh-show');
-    await seedIntoShared(s);
+    await deliverIntoSharedFolder(ja, sharedId, s);
 
     await login(page, carol);
     await expandSharedFolders(page, alice.email);
@@ -139,7 +137,7 @@ test.describe('Shared folder actions', () => {
 
   test('mark read/unread in a shared folder updates its counter', async ({ page }) => {
     const s = subj('sh-read');
-    await seedIntoShared(s);
+    await deliverIntoSharedFolder(ja, sharedId, s);
 
     await login(page, carol);
     await expandSharedFolders(page, alice.email);
@@ -160,7 +158,7 @@ test.describe('Shared folder actions', () => {
 
   test('delete in a shared folder moves the message to the shared Trash', async ({ page }) => {
     const s = subj('sh-del');
-    await seedIntoShared(s);
+    await deliverIntoSharedFolder(ja, sharedId, s);
 
     await login(page, carol);
     await expandSharedFolders(page, alice.email);
@@ -179,7 +177,7 @@ test.describe('Shared folder actions', () => {
 
   test('mark as spam in a shared folder moves the message to the shared Junk', async ({ page }) => {
     const s = subj('sh-spam');
-    await seedIntoShared(s);
+    await deliverIntoSharedFolder(ja, sharedId, s);
 
     await login(page, carol);
     await expandSharedFolders(page, alice.email);

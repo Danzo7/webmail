@@ -31,16 +31,6 @@ const PLUGIN = {
 };
 
 describe('plugin bundle signatures', () => {
-  it('signs the bundle when it is installed', async () => {
-    const registry = await import('../plugin-registry');
-    await registry.savePlugin(PLUGIN, 'module.exports = {}');
-
-    const signature = await registry.getPluginSignature('signed-demo', 'module.exports = {}');
-
-    expect(signature).toBeTruthy();
-    expect(await verifies('module.exports = {}', signature!)).toBe(true);
-  });
-
   it('keeps the install-time signature when the file on disk changes', async () => {
     // Signing at serve time signed whatever was on disk, so a swapped
     // bundle still came with a valid signature.
@@ -49,9 +39,10 @@ describe('plugin bundle signatures', () => {
     await writeFile(path.join(dir, 'plugins', 'signed-demo.js'), 'stealEverything()', 'utf-8');
 
     const swapped = (await registry.getPluginBundle('signed-demo'))!;
-    const signature = await registry.getPluginSignature('signed-demo', swapped);
+    const signature = await (await import('../plugin-bundle-signatures')).getPluginSignature('signed-demo', swapped);
 
     expect(await verifies(swapped, signature!)).toBe(false);
+    expect(await verifies('module.exports = {}', signature!)).toBe(true);
   });
 });
 

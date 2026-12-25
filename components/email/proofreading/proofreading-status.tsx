@@ -10,18 +10,20 @@
 //   place (a textarea can't underline).
 // The count is read out politely when it settles, never each underline.
 
-import { useEffect, useId, useRef } from "react";
-import { useTranslations } from "next-intl";
-import { AlertTriangle, Loader2, Lock, SpellCheck } from "@/components/icons";
+import { useEffect, useId, useRef, useState } from "react";
+import { useLocale, useTranslations } from "next-intl";
+import { AlertTriangle, ArrowRight, Loader2, Lock, SpellCheck } from "@/components/icons";
+import { useOutsidePress } from "@/hooks/use-dismiss";
 import { ToggleSwitch } from "@/components/settings/settings-section";
 import { announce } from "@/lib/announce";
-import { cn } from "@/lib/utils";
+import { cn } from "@/lib/cn";
 import { useSettingsStore } from "@/stores/settings-store";
 import { formatShortcutCombo } from "@/lib/shortcut-keys";
 import type { Proofreading } from "./use-proofreading";
 import { IssueActions, KIND_DOT, issueListLabel } from "./issue-actions";
 import { issueNavigationKey } from "./text-check-extension";
 import { useComposerBarLabels } from "../composer-bar-labels";
+import { useAdminProofreadingNotice } from "./proofreading-notice";
 
 interface Props {
   proofreading: Proofreading;
@@ -63,16 +65,7 @@ export function ProofreadingStatus({ proofreading, plainTextMode }: Props) {
   }, [panel]);
 
   // A click outside closes the panel.
-  useEffect(() => {
-    if (!open) return;
-    const onDown = (e: MouseEvent) => {
-      const target = e.target as Node;
-      if (panelRef.current?.contains(target) || buttonRef.current?.contains(target)) return;
-      setPanel(null);
-    };
-    document.addEventListener("mousedown", onDown, true);
-    return () => document.removeEventListener("mousedown", onDown, true);
-  }, [open, setPanel]);
+  useOutsidePress(open, [panelRef, buttonRef], () => setPanel(null), { capture: true });
 
   if (!status.available) return null;
 
@@ -146,27 +139,31 @@ export function ProofreadingStatus({ proofreading, plainTextMode }: Props) {
             if (dir) { e.preventDefault(); proofreading.navigate(dir); }
           }}
         >
-          <PanelBody proofreading={proofreading} plainTextMode={plainTextMode} issues={issues} onDone={() => close(false)} onTurnedOn={focusFirst} />
+          <PanelBody proofreading={proofreading} plainTextMode={plainTextMode} issues={issues} onDone={() => close(false)} focusFirst={focusFirst} />
         </div>
       )}
     </div>
   );
 }
 
-function PanelBody({ proofreading, plainTextMode, issues, onDone, onTurnedOn }: Props & { issues: Proofreading["issues"]; onDone: () => void; onTurnedOn: () => void }) {
+function PanelBody({ proofreading, plainTextMode, issues, onDone, focusFirst }: Props & { issues: Proofreading["issues"]; onDone: () => void; focusFirst: () => void }) {
   const t = useTranslations("proofreading");
+  const locale = useLocale();
   const { status, composerOn, setComposerOn } = proofreading;
   const updateSetting = useSettingsStore((s) => s.updateSetting);
   const noticeSeen = useSettingsStore((s) => s.proofreadingNoticeSeen);
-  const checkers = (status.on ? status.activePlugins : status.availablePlugins);
-  const names = new Intl.ListFormat(undefined, { type: "conjunction" }).format(checkers.map((c) => c.label));
+  const adminNotice = useAdminProofreadingNotice();
+  // A suggestion that could not go in. Said here, as its issue may be gone from the list.
+  const [textChanged, setTextChanged] = useState(false);
+  const checkers =(status.on ? status.activePlugins : status.availablePlugins);
+  const names = new Intl.ListFormat(locale, { type: "conjunction" }).format(checkers.map((c) => c.label));
 
   const turnOn = () => {
     updateSetting("proofreading", true);
     updateSetting("proofreadingNoticeSeen", { ...noticeSeen, ...Object.fromEntries(checkers.map((c) => [c.pluginId, true])) });
     if (!composerOn) setComposerOn(true);
     // The button goes away: the focus goes to the panel's first control.
-    onTurnedOn();
+    focusFirst();
   };
 
   return (
@@ -188,7 +185,9 @@ function PanelBody({ proofreading, plainTextMode, issues, onDone, onTurnedOn }: 
 
       {!status.userOn && !status.forced && (
         <div className="flex flex-col gap-2">
-          <p className="text-sm text-muted-foreground">{t("panel.notice", { checkers: names })}</p>
+          {adminNotice
+            ? <p dir="auto" className="whitespace-pre-line break-words text-sm text-muted-foreground">{adminNotice}</p>
+            : <p className="text-sm text-muted-foreground">{t("panel.notice", { checkers: names })}</p>}
           <button
             type="button"
             data-testid="proofreading-turn-on"
@@ -213,6 +212,8 @@ function PanelBody({ proofreading, plainTextMode, issues, onDone, onTurnedOn }: 
         </p>
       )}
 
+      {textChanged && <p className="text-xs text-destructive" role="alert">{t("popup.changed")}</p>}
+
       {status.on && !status.paused && (
         issues.length === 0 ? (
           !status.trouble && <p className="text-sm text-muted-foreground">{status.checking ? t("status.checking") : t("panel.no_issues")}</p>
@@ -221,7 +222,7 @@ function PanelBody({ proofreading, plainTextMode, issues, onDone, onTurnedOn }: 
             {issues.map((issue) => (
               <li key={issue.key}>
                 {plainTextMode ? (
-                  <PlainIssue issue={issue} proofreading={proofreading} />
+                  <PlainIssue issue={issue} proofreading={proofreading} onTextChanged={setTextChanged} focusFirst={focusFirst} />
                 ) : (
                   <button
                     type="button"
@@ -234,7 +235,7 @@ function PanelBody({ proofreading, plainTextMode, issues, onDone, onTurnedOn }: 
                     <span className="min-w-0 flex-1">
                       <bdi className="font-medium">{issue.annotation.text}</bdi>
                       {issue.annotation.replacements[0] && (
-                        <> <span aria-hidden="true" className="inline-block rtl:-scale-x-100">→</span> <bdi>{issue.annotation.replacements[0]}</bdi></>
+                        <> <ArrowRight className="inline w-3 h-3 align-[-0.125em]" aria-hidden="true" /> <bdi>{issue.annotation.replacements[0]}</bdi></>
                       )}
                       <span className="block truncate text-xs text-muted-foreground">
                         {t(`kind.${issue.kind}`)} · <span dir="auto">{issue.annotation.shortMessage ?? issue.annotation.message}</span>
@@ -257,17 +258,26 @@ function PanelBody({ proofreading, plainTextMode, issues, onDone, onTurnedOn }: 
   );
 }
 
-function PlainIssue({ issue, proofreading }: { issue: Proofreading["issues"][number]; proofreading: Proofreading }) {
+function PlainIssue({ issue, proofreading, onTextChanged, focusFirst }: {
+  issue: Proofreading["issues"][number];
+  proofreading: Proofreading;
+  /** Whether a suggestion could not go in because the text is another one now. */
+  onTextChanged: (changed: boolean) => void;
+  focusFirst: () => void;
+}) {
   const t = useTranslations("proofreading");
   const ref = useRef<HTMLDivElement>(null);
   // The card goes away with its issue: the focus moves to the next card, or
   // back to the text when it was the last.
-  const thenFocusNext = (act: () => void) => {
+  const thenFocusNext = (act: () => boolean | void) => {
     const card = ref.current?.closest("li");
     const next = (card?.nextElementSibling ?? card?.previousElementSibling)?.querySelector<HTMLElement>("[data-issue-key]");
-    act();
+    const failed = act() === false;
+    onTextChanged(failed);
     requestAnimationFrame(() => {
+      if (failed && ref.current?.isConnected) return;
       if (next?.isConnected) next.focus();
+      else if (failed) focusFirst();
       else { proofreading.setPanel(null); proofreading.closePopup(true); }
     });
   };
@@ -283,7 +293,7 @@ function PlainIssue({ issue, proofreading }: { issue: Proofreading["issues"][num
       <IssueActions
         issue={issue}
         showWord
-        onApply={(i, r) => thenFocusNext(() => { proofreading.apply(i, r); })}
+        onApply={(i, r) => thenFocusNext(() => proofreading.apply(i, r))}
         onDismiss={(i, action) => thenFocusNext(() => proofreading.dismiss(i, action))}
       />
     </div>

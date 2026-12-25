@@ -1,6 +1,7 @@
 import { render, screen, fireEvent, act } from '@testing-library/react';
 import { describe, it, expect, vi } from 'vitest';
 import type { Email, Mailbox } from '@/lib/jmap/types';
+import './helpers/noop-resize-observer';
 
 // mail-7: "Show details" stayed open for every message opened after it.
 // mail-29: a mail received before it was sent showed a delivery time.
@@ -12,13 +13,6 @@ vi.mock('@/hooks/use-media-query', () => ({
 vi.mock('@/components/tour/tour-provider', () => ({
   useTour: () => ({ activeTour: null, startTour: vi.fn(), endTour: vi.fn(), registerStep: vi.fn() }),
 }));
-
-class NoopResizeObserver {
-  observe() {}
-  unobserve() {}
-  disconnect() {}
-}
-vi.stubGlobal('ResizeObserver', NoopResizeObserver);
 
 const { EmailViewer } = await import('../email-viewer');
 
@@ -62,5 +56,26 @@ describe('message details panel', () => {
     render(viewer(make('e4', '2026-11-03T20:40:00Z', '2026-11-03T21:40:00Z')));
     act(() => { fireEvent.click(screen.getAllByText('show_details')[0]); });
     expect(document.body.textContent).toMatch(/delivery_time/);
+  });
+
+  // The panel repeated what the reader shows right above and below it.
+  it('shows one date when the mail arrived in the minute it was sent', () => {
+    render(viewer(make('e5', '2026-11-03T20:40:00Z', '2026-11-03T20:40:05Z')));
+    act(() => { fireEvent.click(screen.getAllByText('show_details')[0]); });
+    expect(screen.queryByText('details.sent')).not.toBeNull();
+    expect(screen.queryByText('details.received')).toBeNull();
+  });
+
+  it('keeps Received when it differs from Sent', () => {
+    render(viewer(make('e6', '2026-11-03T20:40:00Z', '2026-11-03T21:40:00Z')));
+    act(() => { fireEvent.click(screen.getAllByText('show_details')[0]); });
+    expect(screen.queryByText('details.received')).not.toBeNull();
+  });
+
+  it('does not repeat the subject the reader shows as its heading', () => {
+    render(viewer(make('e7', '2026-11-03T20:40:00Z', '2026-11-03T20:40:05Z')));
+    act(() => { fireEvent.click(screen.getAllByText('show_details')[0]); });
+    const panel = screen.getByText('details.message_properties').closest('section')!;
+    expect(panel.textContent).not.toContain('Message e7');
   });
 });

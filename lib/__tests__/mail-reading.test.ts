@@ -27,7 +27,7 @@ describe('plainBodyFontSize', () => {
 });
 
 describe('readingCardWidth', () => {
-  it('holds the 80-character column and its gutters at the mail text size', () => {
+  it('leaves room around the 80-character column for a 600px newsletter at the mail text size', () => {
     expect(readingCardWidth(0, 'medium', 0)).toBe('calc(0.875rem * 44 + 2.5rem)');
   });
   it('grows with the mail text size, as the column does', () => {
@@ -101,8 +101,10 @@ describe('mailFrameCss', () => {
   it('is empty when nothing is asked for', () => {
     expect(mailFrameCss({ reduceMotion: false })).toBe('');
   });
+  // A 0.01ms transition still makes the dark-mode pass read the colour from
+  // before the pending class came off, so the text stays dark (#1832).
   it('stops animations and transitions for reduce motion', () => {
-    expect(mailFrameCss({ reduceMotion: true })).toMatch(/animation-duration:0\.01ms!important.*transition-duration:0\.01ms!important/);
+    expect(mailFrameCss({ reduceMotion: true })).toMatch(/animation-duration:0\.01ms!important.*transition-duration:0s!important/);
   });
 });
 

@@ -42,12 +42,35 @@ describe('quick reply addressing', () => {
   it('ignores a plugin pick that is none of the identities', () => {
     expect(quickReplyEnvelope(message, [me, team], 'id-gone').sendingIdentity?.id).toBe('id-team');
   });
+
+  // #2194: replying to a message the user sent from their personal address to a
+  // shared mailbox while viewing it in the shared mailbox replies from the
+  // shared mailbox back to the personal sender; in personal Sent it stays self-sent.
+  it('replies from shared mailbox to personal sender when scoped to shared mailbox (#2194)', () => {
+    const personalToShared = {
+      ...message,
+      from: [{ name: 'Org Alice', email: 'org-alice@example.org' }],
+      replyTo: undefined,
+      to: [{ name: 'Org Team', email: 'org-team@example.org' }],
+    } as unknown as Email;
+
+    const inShared = quickReplyEnvelope(personalToShared, [me, team], undefined, ['org-team@example.org']);
+    expect(inShared.sendingIdentity?.id).toBe('id-team');
+    expect(inShared.recipients).toEqual(['org-alice@example.org']);
+
+    // Without shared mailbox scope (e.g. personal Sent), preserves self-sent behavior (#703).
+    const inPersonalSent = quickReplyEnvelope(personalToShared, [me, team]);
+    expect(inPersonalSent.sendingIdentity?.id).toBe('id-me');
+    expect(inPersonalSent.recipients).toEqual(['org-team@example.org']);
+  });
 });
 
 describe('saving a quick reply as a draft before an automatic sign-out', () => {
   it('saves the typed text as a threaded reply draft', async () => {
     const createDraft = vi.fn().mockResolvedValue('d1');
-    await saveQuickReplyDraft({ client: { createDraft } as never, email: message, identities: [me, team], body: 'On it.', replyPrefix: 'Re:' });
+    const savedId = await saveQuickReplyDraft({ client: { createDraft } as never, email: message, identities: [me, team], body: 'On it.', replyPrefix: 'Re:' });
+    // The id, for the notice's Open action.
+    expect(savedId).toBe('d1');
 
     expect(createDraft).toHaveBeenCalledTimes(1);
     const [to, subject, body, , , identityId, fromEmail, draftId, , fromName, htmlBody, inReplyTo, references] = createDraft.mock.calls[0];

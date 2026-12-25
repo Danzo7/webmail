@@ -10,6 +10,7 @@
  * this keeps to the server's limit for what goes to the network.
  */
 
+import { isAbort } from '@/lib/error-message';
 import type { IJMAPClient } from '@/lib/jmap/client-interface';
 import { isStandInId, newStandInId } from '@/lib/jmap/stand-in-ids';
 import type { Mailbox } from '@/lib/jmap/types';
@@ -36,10 +37,6 @@ export interface LocalExportClientOptions {
 }
 
 export type LocalExportClient = ExportClient & { getMailboxes(): Promise<Mailbox[]> };
-
-function isAbort(error: unknown): boolean {
-  return (error as { name?: string } | null)?.name === 'AbortError';
-}
 
 /** A fetch that never got an answer: TypeError in every browser, whatever it says, or the client's own time-out. */
 function isNetworkFailure(error: unknown): boolean {
@@ -103,7 +100,7 @@ export function localExportClient({ account, jmap, store, online, gate = network
       if (!isNetworkFailure(error)) throw error;
       networkMisses += 1;
       // The engine tries this again; by the last try this message counts as not kept.
-      throw new Error('network failure');
+      throw new Error('network failure', { cause: error });
     }
   };
 

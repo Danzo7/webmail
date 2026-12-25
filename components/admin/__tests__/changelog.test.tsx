@@ -1,7 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { render, screen } from '@testing-library/react';
 import { ChangelogEntries, ChangelogNotes } from '../changelog';
 import { parseChangelog } from '@/lib/admin/changelog-markdown';
+
+// Admin texts come from the catalog (admin.*): render them in English.
+vi.mock('next-intl', async () => (await import('@/lib/__tests__/helpers/next-intl')).english());
 
 describe('parseChangelog', () => {
   it('reads headings, lists, paragraphs, code, bold and links', () => {

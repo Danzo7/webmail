@@ -2,8 +2,8 @@
 
 import type { ReactNode } from "react";
 import { useTranslations } from "next-intl";
-import { Input } from "@/components/ui/input";
-import { Trash2, Plus } from "@/components/icons";
+import { NumberInput } from "@/components/ui/number-input";
+import { Plus, X } from "@/components/icons";
 import type { Calendar, CalendarEvent, CalendarEventAlert } from "@/lib/jmap/types";
 import {
   describeAlert,
@@ -96,16 +96,11 @@ export function AlertListEditor({ rows, onChange, keptCount = 0, disabled = fals
           {rows.map((row) => (
             <div key={row.id} className="flex items-center gap-2">
               {row.unit !== "at_time" && (
-                <Input
-                  type="number"
+                <NumberInput
                   min={1}
-                  max={999}
                   value={row.value}
                   disabled={disabled}
-                  onChange={(e) => {
-                    const n = parseInt(e.target.value, 10);
-                    update(row.id, { value: Number.isFinite(n) ? Math.max(1, n) : 1 });
-                  }}
+                  onChange={(value) => update(row.id, { value })}
                   className="w-20"
                   aria-label={t("alerts.amount")}
                 />
@@ -143,7 +138,7 @@ export function AlertListEditor({ rows, onChange, keptCount = 0, disabled = fals
                 className="p-2 rounded-md text-muted-foreground hover:text-foreground hover:bg-muted transition-colors disabled:opacity-50"
                 aria-label={t("alerts.remove")}
               >
-                <Trash2 className="w-4 h-4" />
+                <X className="w-4 h-4" />
               </button>
             </div>
           ))}

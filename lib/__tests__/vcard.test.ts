@@ -1,5 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { parseVCard, generateVCard, detectDuplicates } from "../vcard";
+import { parseVCard } from "../vcard/parse";
+import { generateVCard } from "../vcard/generate";
+import { detectDuplicates } from "../vcard/duplicates";
 import type { ContactCard } from "@/lib/jmap/types";
 
 beforeEach(() => {
@@ -40,16 +42,6 @@ describe("parseVCard", () => {
       { kind: "surname", value: "Doe" },
       { kind: "generation", value: "Jr." },
     ]);
-  });
-
-  it("N field overrides FN when both present", () => {
-    const vcf = `BEGIN:VCARD\r\nVERSION:3.0\r\nFN:John Doe\r\nN:Doe;John;;;\r\nEMAIL:john@example.com\r\nEND:VCARD`;
-    const result = parseVCard(vcf);
-
-    // N comes after FN in raw lines, and N always sets card.name (overwrites FN)
-    const components = result[0].name?.components || [];
-    expect(components.find((c) => c.kind === "given")?.value).toBe("John");
-    expect(components.find((c) => c.kind === "surname")?.value).toBe("Doe");
   });
 
   it("preserves FN as name.full so re-export keeps the mandatory FN (#430)", () => {
@@ -588,11 +580,6 @@ describe("vCard 4.0 export (issue #1407)", () => {
     ].join("\r\n"));
   });
 
-  it("writes N before FN, which some importers need to read the name", () => {
-    const lines = linesOf(card({}));
-    expect(lines.indexOf("N:Doe;Jane;;;")).toBeLessThan(lines.indexOf("FN:Jane Doe"));
-  });
-
   it("keeps a URI UID without VALUE=text", () => {
     expect(linesOf(card({ uid: "urn:uuid:0f3c9d2e" }))).toContain("UID:urn:uuid:0f3c9d2e");
   });
@@ -631,11 +618,6 @@ describe("vCard 4.0 export (issue #1407)", () => {
     expect(lines).toContain("RELATED;TYPE=friend:urn:uuid:42");
     const [reparsed] = parseVCard(lines.join("\r\n"));
     expect(Object.keys(reparsed.relatedTo ?? {})).toEqual(["Sam Smith, Jr.", "urn:uuid:42"]);
-  });
-
-  it("writes vCard 3.0 GEO coordinates as a geo: URI", () => {
-    expect(linesOf(card({ addresses: { a0: { coordinates: "37.386013;-122.082932" } } })))
-      .toContain("GEO:geo:37.386013,-122.082932");
   });
 
   it("folds long lines at 75 octets without splitting a UTF-8 character", () => {
@@ -699,11 +681,6 @@ describe("MEMBER export", () => {
     expect(vcf).not.toContain("urn:uuid:urn:uuid:");
   });
 
-  it("prefixes a bare key with urn:uuid:", () => {
-    expect(generateVCard([group({ "0f3c9d2e": true, gone: false })]).split("\r\n").filter(l => l.startsWith("MEMBER:")))
-      .toEqual(["MEMBER:urn:uuid:0f3c9d2e"]);
-  });
-
   it("round-trips members through import and export", () => {
     const [parsed] = parseVCard([
       "BEGIN:VCARD",
@@ -751,6 +728,42 @@ describe("round-trip: parse → generate → parse", () => {
     expect(b.nicknames?.n0?.name).toBe(a.nicknames?.n0?.name);
     expect(b.notes?.n0?.note).toBe(a.notes?.n0?.note);
     expect(b.uid).toBe(a.uid);
+  });
+});
+
+describe("a TYPE written several times", () => {
+  it("keeps every type, as Apple exports them", () => {
+    const [card] = parseVCard([
+      "BEGIN:VCARD", "VERSION:3.0", "FN:Test Person",
+      "TEL;type=CELL;type=VOICE;type=pref:+1",
+      "URL;type=WORK;type=pref:https://example.com",
+      "X-SOCIALPROFILE;type=twitter;type=pref:https://example.com/x",
+      "END:VCARD",
+    ].join("\r\n"));
+    expect(card.phones?.p0).toMatchObject({ features: { mobile: true, voice: true }, pref: 1 });
+    expect(card.onlineServices?.u0).toMatchObject({ contexts: { work: true }, pref: 1 });
+    expect(card.onlineServices?.u0.label).toBeUndefined();
+    expect(card.onlineServices?.u1).toMatchObject({ service: "twitter", pref: 1 });
+  });
+});
+
+describe("escaped separators inside a value", () => {
+  it("keeps names, company, address, categories and pronouns as they were after export and import", () => {
+    const card: ContactCard = {
+      id: "c1",
+      addressBookIds: {},
+      name: { components: [{ kind: "given", value: "A;B" }, { kind: "surname", value: "C\\" }], isOrdered: true },
+      organizations: { o0: { name: "Example; Inc", units: [{ name: "R;D" }] } },
+      addresses: { a0: { street: "Main St 1; Floor 2", locality: "Town, North" } },
+      keywords: { "a,b": true, c: true },
+      speakToAs: { pronouns: { p0: { pronouns: "they; them" } } },
+    };
+    const [read] = parseVCard(generateVCard([card]));
+    expect(read.name?.components).toEqual(card.name?.components);
+    expect(read.organizations?.o0).toEqual(card.organizations?.o0);
+    expect(read.addresses?.a0).toMatchObject({ street: "Main St 1; Floor 2", locality: "Town, North" });
+    expect(read.keywords).toEqual({ "a,b": true, c: true });
+    expect(read.speakToAs?.pronouns?.p0?.pronouns).toBe("they; them");
   });
 });
 
@@ -1049,6 +1062,14 @@ describe("anniversary dates (issue #224)", () => {
     expect(Object.keys(card.anniversaries || {})).toHaveLength(2);
   });
 
+  it("keeps a birthplace without a birthday in the notes", () => {
+    const card = parseOne("ANNIVERSARY:20100601", "BIRTHPLACE:Berlin");
+    expect(Object.values(card.anniversaries || {})).toEqual([
+      { kind: "wedding", date: { year: 2010, month: 6, day: 1 } },
+    ]);
+    expect(Object.values(card.notes || {})).toEqual([{ note: "Birthplace: Berlin" }]);
+  });
+
   it("round-trips a birthday through generateVCard", () => {
     const exported = generateVCard([parseOne("BDAY:19850412")]);
     expect(exported).toContain("BDAY:19850412");
@@ -1058,11 +1079,20 @@ describe("anniversary dates (issue #224)", () => {
     });
   });
 
-  it("round-trips a day/month-only birthday", () => {
-    const exported = generateVCard([parseOne("BDAY:--0412")]);
-    expect(exported).toContain("BDAY:--0412");
-    expect(Object.values(parseVCard(exported)[0].anniversaries || {})[0]?.date)
-      .toEqual({ month: 4, day: 12 });
+  it.each([
+    ["BDAY:--0412", { month: 4, day: 12 }],
+    ["BDAY:--04", { month: 4 }],
+    ["BDAY:---12", { day: 12 }],
+  ])("round-trips a birthday without a year (%s)", (line, date) => {
+    const exported = generateVCard([parseOne(line)]);
+    expect(exported).toContain(`${line}\r\n`);
+    expect(Object.values(parseVCard(exported)[0].anniversaries || {})[0]?.date).toEqual(date);
+  });
+
+  it("leaves out a date with nothing in it", () => {
+    const card = parseOne("NOTE:x");
+    card.anniversaries = { a0: { kind: "birth", date: {} } };
+    expect(generateVCard([card])).not.toContain("BDAY");
   });
 });
 
@@ -1223,5 +1253,183 @@ describe("detectDuplicates", () => {
 
     const dupes = detectDuplicates(existing, incoming);
     expect(dupes.size).toBe(0);
+  });
+});
+
+function cardWith(...lines: string[]) {
+  const [parsed] = parseVCard(['BEGIN:VCARD', 'VERSION:3.0', 'FN:Anna Berg', ...lines, 'END:VCARD'].join('\r\n'));
+  return parsed;
+}
+
+describe('vCard import of less common properties', () => {
+  it('reads vendor IM properties as online services, a bare handle as the user', () => {
+    expect(Object.values(cardWith('X-SKYPE:anna.berg', 'X-MATRIX:matrix:u/anna:example.org').onlineServices ?? {})).toEqual([
+      { uri: 'anna.berg', service: 'Skype', pref: undefined, contexts: undefined, user: 'anna.berg' },
+      { uri: 'matrix:u/anna:example.org', service: 'Matrix', pref: undefined, contexts: undefined },
+    ]);
+  });
+
+  it('reads a social profile, naming the service by its TYPE', () => {
+    expect(Object.values(cardWith('X-SOCIALPROFILE;TYPE=mastodon:https://social.example/@anna').onlineServices ?? {})).toEqual([
+      { uri: 'https://social.example/@anna', contexts: undefined, pref: undefined, service: 'mastodon' },
+    ]);
+    expect(Object.values(cardWith('SOCIALPROFILE;TYPE=work:https://example.org/anna').onlineServices ?? {})[0].service).toBeUndefined();
+  });
+
+  it('joins the lines of a quoted-printable note in the short form', () => {
+    expect(Object.values(cardWith('NOTE;QUOTED-PRINTABLE:first=0D=0A=', 'second half =', 'and the end').notes ?? {}))
+      .toEqual([{ note: 'first\r\nsecond half and the end' }]);
+  });
+
+  it('keeps an inline PGP key with its type through an export', () => {
+    for (const line of ['KEY;ENCODING=b;TYPE=PGP:mQENBF+/AAA=', 'KEY;PGP;ENCODING=BASE64:mQENBF+/AAA=']) {
+      const parsed = cardWith(line);
+      const key = { uri: 'data:application/pgp-keys;base64,mQENBF+/AAA=', mediaType: 'application/pgp-keys', contexts: undefined };
+      expect(parsed.cryptoKeys).toEqual({ k0: key });
+      expect(parseVCard(generateVCard([parsed]))[0].cryptoKeys).toEqual({ k0: key });
+    }
+  });
+
+  it('reads keys with their media type and categories as keywords', () => {
+    const parsed = cardWith('KEY;MEDIATYPE=application/pgp-keys:https://example.org/anna.asc', 'CATEGORIES:Friends, Climbing,,');
+    expect(parsed.cryptoKeys).toEqual({ k0: { uri: 'https://example.org/anna.asc', mediaType: 'application/pgp-keys', contexts: undefined } });
+    expect(parsed.keywords).toEqual({ Friends: true, Climbing: true });
+  });
+
+  it('ignores structural properties and unknown ones', () => {
+    const parsed = cardWith('CLIENTPIDMAP:1;urn:uuid:x', 'X-UNKNOWN:value');
+    expect(Object.keys(parsed).sort()).toEqual(['addressBookIds', 'id', 'name']);
+  });
+});
+
+describe('vCard 3.0 media named by a format token', () => {
+  it('keep the format of a logo like that of a photo', () => {
+    const parsed = cardWith('PHOTO;ENCODING=b;TYPE=BMP:Qk0=', 'LOGO;ENCODING=b;TYPE=BMP:Qk0=', 'LOGO;ENCODING=b;TYPE=HEIC:AAAA');
+    expect(Object.values(parsed.media ?? {}).map((m) => [m.kind, m.mediaType, m.uri])).toEqual([
+      ['photo', 'image/bmp', 'data:image/bmp;base64,Qk0='],
+      ['logo', 'image/bmp', 'data:image/bmp;base64,Qk0='],
+      ['logo', 'image/heic', 'data:image/heic;base64,AAAA'],
+    ]);
+  });
+});
+
+// Every kind of property the export writes, in the order it writes them.
+const everyProperty = {
+  id: 'c1',
+  addressBookIds: {},
+  uid: 'urn:uuid:0b6d',
+  kind: 'individual',
+  updated: '2025-07-28T12:17:00Z',
+  created: '2024-01-02T03:04:05Z',
+  name: { components: [{ kind: 'given', value: 'Anna' }, { kind: 'surname', value: 'Berg' }, { kind: 'surname2', value: 'Lund' }], isOrdered: true },
+  nicknames: { n0: { name: 'Annie' } },
+  emails: { e0: { address: 'anna@example.org', contexts: { work: true }, pref: 1 } },
+  phones: { p0: { number: '+49 30 1234', contexts: { private: true }, features: { mobile: true }, pref: 2 } },
+  organizations: { o0: { name: 'Example; Inc', units: [{ name: 'R&D' }] } },
+  titles: { t0: { name: 'Lead', kind: 'title' }, t1: { name: 'Mentor', kind: 'role' } },
+  addresses: { a0: { street: 'Main St 1', locality: 'Berlin', postcode: '10115', country: 'Germany', countryCode: 'DE', contexts: { work: true }, coordinates: '52.52;13.40', timeZone: 'Europe/Berlin' } },
+  anniversaries: {
+    a0: { kind: 'birth', date: { year: 1985, month: 4, day: 12 }, place: { fullAddress: 'Hamburg' } },
+    a1: { kind: 'other', date: { month: 6, day: 1 } },
+  },
+  onlineServices: {
+    u0: { uri: 'xmpp:anna@example.org', service: 'Jabber', contexts: { private: true } },
+    u1: { uri: 'https://anna.example.org', contexts: { work: true }, pref: 1 },
+  },
+  keywords: { Friends: true },
+  preferredLanguages: { l0: { language: 'de', pref: 1 } },
+  relatedTo: { 'Ben Berg': { relation: { spouse: true } } },
+  cryptoKeys: { k0: { uri: 'https://example.org/anna.asc', mediaType: 'application/pgp-keys', contexts: { work: true } } },
+  personalInfo: { i0: { kind: 'expertise', value: 'Climbing', level: 'high' } },
+  directories: { d0: { uri: 'ldap://example.org', kind: 'directory' } },
+  links: { l0: { uri: 'mailto:contact@example.org', kind: 'contact', pref: 1 } },
+  notes: { n0: { note: 'Line one\nline two' } },
+  media: { m0: { kind: 'photo', uri: 'data:image/png;base64,iVBO' }, m1: { kind: 'logo', uri: 'https://example.org/logo.svg', mediaType: 'image/svg+xml' } },
+  speakToAs: { grammaticalGender: 'feminine', pronouns: { p0: { pronouns: 'she/her' } } },
+  calendarUri: 'https://example.org/cal',
+  schedulingUri: 'mailto:anna@example.org',
+  freeBusyUri: 'https://example.org/fb',
+  source: 'https://example.org/anna.vcf',
+} as unknown as ContactCard;
+
+// A group: MEMBER lines go after its notes and before its media.
+const climbingClub = {
+  id: 'g1',
+  addressBookIds: {},
+  uid: 'urn:uuid:9f2a',
+  kind: 'group',
+  name: { full: 'Climbing club' },
+  notes: { n0: { note: 'Tuesdays' } },
+  members: { 'urn:uuid:0b6d': true, 'c7e1': true, gone: false },
+  media: { m0: { kind: 'photo', uri: 'data:image/png;base64,iVBO' } },
+} as unknown as ContactCard;
+
+describe('vCard export', () => {
+  it('writes the members of a group between its notes and its media', () => {
+    expect(generateVCard([climbingClub]).split('\r\n')).toMatchInlineSnapshot(`
+      [
+        "BEGIN:VCARD",
+        "VERSION:4.0",
+        "PRODID:-//Bulwark Mail//Bulwark Webmail//EN",
+        "UID:urn:uuid:9f2a",
+        "KIND:group",
+        "N:;;;;",
+        "FN:Climbing club",
+        "NOTE:Tuesdays",
+        "MEMBER:urn:uuid:0b6d",
+        "MEMBER:urn:uuid:c7e1",
+        "PHOTO:data:image/png;base64,iVBO",
+        "END:VCARD",
+        "",
+      ]
+    `);
+  });
+
+  it('writes every property in a fixed order', () => {
+    expect(generateVCard([everyProperty]).split('\r\n')).toMatchInlineSnapshot(`
+      [
+        "BEGIN:VCARD",
+        "VERSION:4.0",
+        "PRODID:-//Bulwark Mail//Bulwark Webmail//EN",
+        "UID:urn:uuid:0b6d",
+        "KIND:individual",
+        "REV:20250728T121700Z",
+        "N:Berg;Anna;;;",
+        "FN:Anna Berg",
+        "X-MAIDENNAME:Lund",
+        "NICKNAME:Annie",
+        "EMAIL;TYPE=WORK;PREF=1:anna@example.org",
+        "TEL;TYPE=HOME,CELL;PREF=2:+49 30 1234",
+        "ORG:Example\\; Inc;R&D",
+        "TITLE:Lead",
+        "ROLE:Mentor",
+        "ADR;TYPE=WORK;CC=DE:;;Main St 1;Berlin;;10115;Germany",
+        "BDAY:19850412",
+        "BIRTHPLACE:Hamburg",
+        "X-ABDATE:--0601",
+        "IMPP;X-SERVICE-TYPE=Jabber;TYPE=HOME:xmpp:anna@example.org",
+        "URL;TYPE=WORK;PREF=1:https://anna.example.org",
+        "CATEGORIES:Friends",
+        "LANG;PREF=1:de",
+        "RELATED;VALUE=text;TYPE=spouse:Ben Berg",
+        "KEY;TYPE=WORK;MEDIATYPE=application/pgp-keys:https://example.org/anna.asc",
+        "EXPERTISE;LEVEL=expert:Climbing",
+        "ORG-DIRECTORY:ldap://example.org",
+        "CONTACT-URI;PREF=1:mailto:contact@example.org",
+        "NOTE:Line one\\nline two",
+        "PHOTO:data:image/png;base64,iVBO",
+        "LOGO;VALUE=URI;MEDIATYPE=image/svg+xml:https://example.org/logo.svg",
+        "GEO:geo:52.52,13.40",
+        "TZ:Europe/Berlin",
+        "GENDER:F;she/her",
+        "CALURI:https://example.org/cal",
+        "CALADRURI:mailto:anna@example.org",
+        "FBURL:https://example.org/fb",
+        "SOURCE:https://example.org/anna.vcf",
+        "CREATED:20240102T030405Z",
+        "END:VCARD",
+        "",
+      ]
+    `);
   });
 });

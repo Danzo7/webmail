@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 const LONG_PRESS_DURATION = 500;
 const MOVE_THRESHOLD = 10;
@@ -25,7 +25,9 @@ export function useLongPress(
 
   const onTouchStart = useCallback(
     (e: React.TouchEvent) => {
-      if (!enabled) return;
+      // Another finger on the screen: a pinch or a two-finger tap, no press.
+      cancel();
+      if (!enabled || e.touches.length > 1) return;
       const touch = e.touches[0];
       startPosRef.current = { x: touch.clientX, y: touch.clientY };
       firedRef.current = false;
@@ -37,7 +39,7 @@ export function useLongPress(
         onLongPress({ clientX: touch.clientX, clientY: touch.clientY });
       }, LONG_PRESS_DURATION);
     },
-    [enabled, onLongPress]
+    [cancel, enabled, onLongPress]
   );
 
   const onTouchMove = useCallback(
@@ -75,6 +77,9 @@ export function useLongPress(
     () => ({ onTouchStart, onTouchEnd, onTouchMove, onTouchCancel }),
     [onTouchStart, onTouchEnd, onTouchMove, onTouchCancel]
   );
+  useEffect(() => () => {
+    if (timerRef.current) clearTimeout(timerRef.current);
+  }, []);
 
   return { onTouchStart, onTouchEnd, onTouchMove, onTouchCancel, isPressed, handlers };
 }

@@ -2,7 +2,9 @@
 
 import { useState, useRef, useEffect, useMemo, useId, type ReactNode } from "react";
 import { Check, ChevronDown, Search } from '@/components/icons';
-import { cn } from '@/lib/utils';
+import { useOutsidePress } from '@/hooks/use-dismiss';
+import { cn } from '@/lib/cn';
+import { isComposingKey } from '@/lib/composing-key';
 
 export interface SearchableOption {
   value: string;
@@ -145,18 +147,10 @@ export function SearchableSelect({
     listRef.current?.querySelector<HTMLElement>(`[data-index="${active}"]`)?.scrollIntoView({ block: 'nearest' });
   }, [open, active, results]);
 
-  useEffect(() => {
-    if (!open) return;
-    function handleClick(e: MouseEvent) {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) setOpen(false);
-    }
-    // Its own document: in the desktop app a dialog has a window of its own.
-    const doc = containerRef.current?.ownerDocument ?? document;
-    doc.addEventListener("mousedown", handleClick);
-    return () => doc.removeEventListener("mousedown", handleClick);
-  }, [open]);
+  useOutsidePress(open, [containerRef], () => setOpen(false));
 
   const onInputKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (isComposingKey(e)) return;
     switch (e.key) {
       case 'ArrowDown':
         e.preventDefault();

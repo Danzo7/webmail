@@ -8,8 +8,8 @@
  * for it and then stays blocked.
  *
  * Doesn't count: a plugin that never runs on purpose, because Bulwark
- * refused it (the no-third-party mode, the admin's approval or user-plugin
- * rules, a tier it may not have). The Security page lists those for the
+ * refused it (the admin turned it off, the no-third-party mode, the admin's
+ * approval or user-plugin rules, a tier it may not have). The Security page lists those for the
  * admin. And a plugin the user turned on themselves: that is their choice.
  *
  * Which plugins guard sending: those the last start saw registering
@@ -20,7 +20,10 @@
  * send paths need no import of it (lib/outgoing/plugin-send-check.ts).
  */
 
+import { normalHash } from './plugin-sandbox/bundle-integrity';
+import { bundleOf, readBundleRecord, type PluginKey } from './plugin-sandbox/bundle-record';
 import type { InstalledPlugin } from './plugin-types';
+import { isString, writeStoredJson } from './stored-record';
 
 export interface SendGuardSource {
   snapshot(): {
@@ -40,6 +43,11 @@ export interface SendGuardSource {
     forcedIds?: readonly string[];
   };
   subscribe(listener: () => void): () => void;
+  /**
+   * Start the plugins again if their start gave up, e.g. on a 401 from a
+   * session that has been renewed since. A send asks before it waits.
+   */
+  start?(): void;
 }
 
 export type SendGuardState = 'loading' | 'failed';
@@ -52,6 +60,7 @@ export interface DownSendGuard {
 
 /** Errors that mean Bulwark refused to start the plugin, not that it broke. */
 const REFUSALS = new Set([
+  'admin-off',
   'third-party-off',
   'device-policy',
   'user-plugins-off',
@@ -78,32 +87,19 @@ export function getSendGuardSource(): SendGuardSource | null {
 
 const HOOKS_KEY_PREFIX = 'plugin-declared-hooks:';
 
-const normalHash = (hash: string | null | undefined) => (hash ?? '').replace(/^"|"$/g, '').trim().toLowerCase();
-
 /** Called by the loader once a plugin has started: the hooks it registered. */
 export function rememberDeclaredHooks(plugin: Pick<InstalledPlugin, 'id' | 'version'>, hash: string, hooks: readonly string[]): void {
-  try {
-    localStorage.setItem(HOOKS_KEY_PREFIX + plugin.id, JSON.stringify({ hash: normalHash(hash), version: plugin.version, hooks }));
-  } catch {
-    // Storage blocked or full: the permission decides until next time.
-  }
+  writeStoredJson(HOOKS_KEY_PREFIX + plugin.id, { hash: normalHash(hash), version: plugin.version, hooks });
 }
 
 export function forgetDeclaredHooks(pluginId: string): void {
   try { localStorage.removeItem(HOOKS_KEY_PREFIX + pluginId); } catch { /* ignore */ }
 }
 
-function rememberedHooks(plugin: InstalledPlugin): string[] | null {
-  try {
-    const raw = localStorage.getItem(HOOKS_KEY_PREFIX + plugin.id);
-    if (!raw) return null;
-    const rec = JSON.parse(raw) as { hash?: unknown; version?: unknown; hooks?: unknown };
-    const same = plugin.bundleHash ? rec.hash === normalHash(plugin.bundleHash) : rec.version === plugin.version;
-    if (!same || !Array.isArray(rec.hooks)) return null;
-    return rec.hooks.filter((h): h is string => typeof h === 'string');
-  } catch {
-    return null;
-  }
+/** The hooks the plugin registered at its last start with this bundle, or null when unknown. */
+export function rememberedHooks(plugin: PluginKey): string[] | null {
+  return readBundleRecord(() => localStorage.getItem(HOOKS_KEY_PREFIX + plugin.id), bundleOf(plugin), (record) =>
+    Array.isArray(record.hooks) ? record.hooks.filter(isString) : null);
 }
 
 /** Whether a plugin checks mail before it is sent. */
@@ -166,8 +162,13 @@ export async function awaitSendGuards(waitMs: number = SEND_GUARD_WAIT_MS): Prom
       unsubscribe();
       resolve(downSendGuards());
     };
-    unsubscribe = current.subscribe(() => {
+    const check = () => {
       if (!downSendGuards().some((guard) => guard.state === 'loading')) finish();
-    });
+    };
+    unsubscribe = current.subscribe(check);
+    // Nothing may be starting at all: a start that gave up isn't tried again
+    // until something asks, and sends in this tab would wait in vain (#1895).
+    current.start?.();
+    check();
   });
 }

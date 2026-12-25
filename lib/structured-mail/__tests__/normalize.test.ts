@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest';
 import { normalizeItems } from '../normalize';
 import type { LodgingBooking, Shipment, TransportBooking } from '../types';
@@ -49,6 +50,8 @@ describe('value readers', () => {
     expect(amount('1.299,00 EUR')).toBe('1299.00');
     expect(amount('$1,299.50')).toBe('1299.50');
     expect(amount('1,299')).toBeUndefined();
+    expect(amount('1.299 €')).toBeUndefined();
+    expect(amount('0.500')).toBe('0.50');
   });
 
   it('keeps only http(s) links with a real host', () => {

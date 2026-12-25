@@ -38,7 +38,6 @@ vi.mock('@/lib/global-search/providers', () => ({
 }));
 vi.mock('@/lib/global-search/accounts', () => ({
   getSearchAccounts: () => [{ localAccountId: 'login-a', label: 'Work', email: 'a@x', client: {} }],
-  getActiveLocalAccountId: () => 'login-a',
   indexAccounts: (accounts: Array<{ localAccountId: string }>) => new Map(accounts.map((a) => [a.localAccountId, a])),
 }));
 vi.mock('@/lib/global-search/open-hit', () => ({ openHit: vi.fn() }));
@@ -52,10 +51,12 @@ vi.mock('@/stores/auth-store', () => {
   const state = { activeAccountId: 'login-a', client: {}, getClientForAccount: () => undefined };
   const hook = (sel?: (s: typeof state) => unknown) => (typeof sel === 'function' ? sel(state) : state);
   hook.getState = () => state;
+  // The email store follows sign-out through the auth store.
+  hook.subscribe = () => () => {};
   return { useAuthStore: hook };
 });
 // The mail preview embeds the full email view; not under test here.
-vi.mock('@/components/pro/pro-email-tab-body', () => ({
+vi.mock('@/components/pro/pro-email-view', () => ({
   ProEmailView: () => React.createElement('div', { 'data-testid': 'mail-preview' }),
 }));
 
@@ -73,7 +74,7 @@ function Harness({ tabId }: { tabId: string }) {
 function resetTabs() {
   useProTabStore.setState(normalizeProTabState({
     tabs: [], activeTabId: '', activeSplitTabId: null, focusedPaneId: 'main',
-    splitOrientation: null, splitSide: 'right', readerTabId: null, loadedTabIds: [],
+    splitSide: 'right', loadedTabIds: [],
   } as ProTabCoreState));
 }
 

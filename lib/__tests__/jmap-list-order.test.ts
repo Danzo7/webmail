@@ -1,6 +1,13 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach, beforeAll, afterAll } from 'vitest';
 import { JMAPClient } from '../jmap/client';
 import type { SortLevel } from '../message-list-order';
+import { SessionConnection } from '../jmap/core/session';
+
+// A dropped connection is retried after a pause; the pause is not what these
+// tests are about, so it doesn't hold them up.
+const networkRetryDelay = SessionConnection.NETWORK_RETRY_DELAY_MS;
+beforeAll(() => { SessionConnection.NETWORK_RETRY_DELAY_MS = 0; });
+afterAll(() => { SessionConnection.NETWORK_RETRY_DELAY_MS = networkRetryDelay; });
 
 // Configurable message-list ordering (#718) maps onto Email/query sort
 // comparators. Stalwart 0.16.8 reads `isAscending` on hasKeyword the other
@@ -114,8 +121,8 @@ describe('JMAPClient list ordering', () => {
     ]]);
   });
 
-  it('flips the keyword comparators for a server with inverted polarity (Stalwart 0.16.8)', async () => {
-    const client = await connectedClient(undefined, { 'urn:stalwart:jmap': {} });
+  it('flips the keyword comparators for a server with inverted polarity (Stalwart)', async () => {
+    const client = await connectedClient(undefined, { 'urn:stalwart:jmap': {}, 'urn:ietf:params:jmap:principals:owner': {} });
     const sent = recordRequests(replyFor('inverted'));
 
     const { emails } = await client.getEmails('inbox', undefined, 50, 0, undefined, true, undefined, UNREAD_FIRST);
@@ -176,7 +183,7 @@ describe('JMAPClient list ordering', () => {
 
     // The first list used to wait a round trip for the probe.
     expect(sent).toHaveLength(1);
-    expect(sent[0].map(call => call[2])).toEqual(['0', '1', '2', 'asc', 'desc', 'get']);
+    expect(sent[0].map(call => call[2])).toEqual(['0', '1', '2', 'draftIds', 'draftThreads', 'draftTrash', 'asc', 'desc', 'get']);
   });
 
   it('probes on its own when the server takes too few calls per request', async () => {
@@ -191,8 +198,9 @@ describe('JMAPClient list ordering', () => {
 
   it('lets a failed first page probe again', async () => {
     const client = await connectedClient();
-    fetchSpy.mockRejectedValueOnce(new Error('offline'));
-    await expect(client.getEmails('inbox', undefined, 50, 0, undefined, true, undefined, UNREAD_FIRST)).rejects.toThrow();
+    // Every attempt fails, the retry included.
+    fetchSpy.mockRejectedValue(new Error('offline'));
+    await expect(client.getEmails('inbox', undefined, 50, 0, undefined, true, undefined, UNREAD_FIRST)).rejects.toThrow('offline');
     const sent = recordRequests(replyFor('rfc'));
 
     await client.getEmails('inbox', undefined, 50, 0, undefined, true, undefined, UNREAD_FIRST);

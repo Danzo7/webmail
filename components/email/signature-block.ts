@@ -1,16 +1,24 @@
 "use client";
 
 import { Node as TiptapNode, mergeAttributes, type Editor } from "@tiptap/core";
-import { TextSelection } from "@tiptap/pm/state";
+import { Plugin, Selection, TextSelection } from "@tiptap/pm/state";
 import { DOMParser as ProseMirrorDOMParser } from "@tiptap/pm/model";
-import { parseHtmlSafely, sanitizeComposerIslandHtml } from "@/lib/email-sanitization";
+import { CONTAINED_HTML_CSS } from "@/lib/contained-html";
+import { withoutAppOriginResources } from "@/lib/email-external-resources";
+import { sanitizeComposerIslandHtml } from "@/lib/email-sanitization";
+import { parseHtmlSafely } from "@/lib/email-text";
 
+import { userTextEnd } from "./reply-quote-collapse";
 import { SIGNATURE_BLOCK_MARKER } from "./signature-markers";
 
-// The markers and the helpers that only read or write the HTML live in
-// signature-markers.ts, so the send path and the reader can use them without
-// loading the editor (Tiptap and ProseMirror).
-export { SIGNATURE_BLOCK_MARKER, SIGNATURE_RANGE_MARKER, buildSignatureBlock, containsEmbeddedSignature } from "./signature-markers";
+/** Whether an address on the webmail's host is a page or a file rather than the app's API, however its path is written. */
+function isOutsideApi(url: URL): boolean {
+  try {
+    return !/\/api(?:\/|$)/i.test(decodeURIComponent(url.pathname));
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Force every link in the rendered signature to open in a new tab.
@@ -41,8 +49,11 @@ function forceLinksToNewTab(root: HTMLElement): void {
  * and in the sent mail (emitted by serializeEditorContent in quoted-html.ts).
  *
  * Mirrors QuotedHtml, but the inner region is read-only: a signature is meant
- * to be inserted/removed as a unit, not edited inline. Select the node and
- * press Backspace/Delete to drop the whole signature.
+ * to be inserted/removed as a unit, not edited inline. Select the node with
+ * the keyboard (Backspace from the line under it, or the arrow keys) and
+ * press Backspace/Delete to drop the whole signature. A click on it is not a
+ * selection: it puts the caret at the end of the user's text, so the next
+ * key can't replace the signature unseen.
  *
  * Read-only is the default, not a wall (#822): double-click the block to
  * dissolve it into regular editable content via
@@ -78,7 +89,9 @@ export const SignatureBlock = TiptapNode.create({
         // atom, ProseMirror does NOT descend into the children, so the rich
         // signature markup never hits (and is never mangled by) the schema.
         // Sanitized here, since a re-opened draft hands it in unsanitized.
-        parseHTML: (el) => sanitizeComposerIslandHtml(el.innerHTML),
+        // A logo may be on the webmail's own host; the app's API is not where
+        // one comes from, and asking it would be with the user's session.
+        parseHTML: (el) => withoutAppOriginResources(sanitizeComposerIslandHtml(el.innerHTML), undefined, isOutsideApi),
         // The real content round-trips via the custom serializer
         // (serializeEditorContent); renderHTML below only needs the wrapper.
         renderHTML: () => ({}),
@@ -88,6 +101,35 @@ export const SignatureBlock = TiptapNode.create({
 
   parseHTML() {
     return [{ tag: `div[${SIGNATURE_BLOCK_MARKER}]` }];
+  },
+
+  addProseMirrorPlugins() {
+    const name = this.name;
+    return [
+      new Plugin({
+        props: {
+          // ProseMirror turns a click on a selectable atom into a selection
+          // of the whole node, and the next key typed replaced the signature.
+          // A click on it means "write here": the caret goes to the end of
+          // the user's text above it. Shift+click still extends a selection.
+          handleClickOn(view, _pos, node, nodePos, event, direct) {
+            if (!direct || node.type.name !== name || event.shiftKey || !view.editable) return false;
+            const { doc } = view.state;
+            const end = userTextEnd(view.state);
+            const selection = end !== null
+              ? TextSelection.create(doc, end)
+              : Selection.near(doc.resolve(nodePos), -1);
+            view.dispatch(view.state.tr.setSelection(selection));
+            // The browser already put its caret next to the island on
+            // mousedown. When the selection above equals the old one the
+            // dispatch leaves the DOM alone, and the browser's caret won;
+            // focus() writes the editor's selection back to the page.
+            view.focus();
+            return true;
+          },
+        },
+      }),
+    ];
   },
 
   renderHTML({ HTMLAttributes }) {
@@ -101,6 +143,7 @@ export const SignatureBlock = TiptapNode.create({
       const dom = document.createElement("div");
       dom.setAttribute(SIGNATURE_BLOCK_MARKER, "");
       dom.className = "signature-block-island";
+      dom.style.cssText = CONTAINED_HTML_CSS;
       if (this.options.editHint) {
         dom.title = this.options.editHint;
       }
@@ -141,8 +184,9 @@ export const SignatureBlock = TiptapNode.create({
         dom,
         // ProseMirror must not try to reconcile the foreign shadow content.
         ignoreMutation: () => true,
-        // Let ProseMirror handle all events so clicking selects the atom and
-        // Backspace/Delete removes the whole signature.
+        // Let ProseMirror handle all events: the click goes to handleClickOn
+        // above, and Backspace/Delete on the selected atom removes the whole
+        // signature.
         stopEvent: () => false,
         update: (updatedNode) => {
           if (updatedNode.type.name !== "signatureBlock") return false;

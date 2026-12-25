@@ -1,3 +1,9 @@
+import { withoutTrailingSlashes } from '@/lib/http-url';
+import { errorMessage } from '@/lib/error-message';
+import { OAUTH_ANSWER_MAX_BYTES, TYPED_SERVER_DOCUMENT_MAX_BYTES, readJsonCapped } from '@/lib/security/capped-body';
+import type { ProviderFetch } from '@/lib/oauth/provider-fetch';
+import { setBounded } from '@/lib/bounded-map';
+
 export interface OAuthMetadata {
   issuer: string;
   authorization_endpoint: string;
@@ -10,8 +16,6 @@ export interface OAuthMetadata {
   authorization_response_iss_parameter_supported?: boolean;
 }
 
-const trimSlashes = (value: string) => value.replace(/\/+$/, '');
-
 /**
  * Whether the `iss` of an authorization callback (RFC 9207) fits the issuer
  * the sign-in was sent to. Another issuer is refused, and so is a missing one
@@ -23,7 +27,7 @@ export function callbackIssuerAccepted(iss: unknown, expected: unknown, required
   if (iss === undefined || iss === null || iss === '') return !required;
   if (typeof iss !== 'string') return false;
   if (typeof expected !== 'string' || !expected) return false;
-  return trimSlashes(iss) === trimSlashes(expected);
+  return withoutTrailingSlashes(iss) === withoutTrailingSlashes(expected);
 }
 
 /**
@@ -35,7 +39,7 @@ export function callbackIssuerAccepted(iss: unknown, expected: unknown, required
  * the default port is not identical and is refused.
  */
 export function isOwnIssuer(issuer: unknown, base: string): boolean {
-  return typeof issuer === 'string' && issuer !== '' && trimSlashes(issuer) === trimSlashes(base);
+  return typeof issuer === 'string' && issuer !== '' && withoutTrailingSlashes(issuer) === withoutTrailingSlashes(base);
 }
 
 // Validates that a discovered endpoint URL is safe to follow. Server-side
@@ -57,6 +61,8 @@ export type IssuerRule = 'own' | 'named';
 
 export interface DiscoverOAuthOptions {
   validateEndpoint?: EndpointValidator;
+  /** Reads the documents instead of `fetch`: lib/oauth/provider-fetch.ts discoveryFetch, for a server the user typed. */
+  request?: ProviderFetch;
   /** For a sign-in: which `issuer` the metadata must name. Unchecked without it. */
   issuerRule?: IssuerRule;
 }
@@ -124,23 +130,14 @@ const sleep = (ms: number): Promise<void> =>
 function rememberMetadata(serverUrl: string, metadata: OAuthMetadata): void {
   // Bound the cache so callers that can supply arbitrary serverUrl values
   // (e.g. unauthenticated routes that fall back to user input) cannot
-  // exhaust memory. Map preserves insertion order, so the oldest entry is
-  // always the first one yielded by keys().
-  if (metadataCache.size >= CACHE_MAX_ENTRIES) {
-    const oldest = metadataCache.keys().next().value;
-    if (oldest !== undefined) metadataCache.delete(oldest);
-  }
-  metadataCache.set(serverUrl, { metadata, expiresAt: Date.now() + CACHE_TTL_MS });
+  // exhaust memory.
+  setBounded(metadataCache, serverUrl, { metadata, expiresAt: Date.now() + CACHE_TTL_MS }, CACHE_MAX_ENTRIES);
 }
 
 function rememberFailure(serverUrl: string): void {
   // Bound like metadataCache: a user-supplied serverUrl must not grow this map
   // without limit.
-  if (negativeCache.size >= CACHE_MAX_ENTRIES) {
-    const oldest = negativeCache.keys().next().value;
-    if (oldest !== undefined) negativeCache.delete(oldest);
-  }
-  negativeCache.set(serverUrl, Date.now() + DISCOVERY_FAILURE_TTL_MS);
+  setBounded(negativeCache, serverUrl, Date.now() + DISCOVERY_FAILURE_TTL_MS, CACHE_MAX_ENTRIES);
 }
 
 // Endpoints come from an attacker-controllable JSON document when callers pass
@@ -171,8 +168,8 @@ async function findRejectedEndpoint(
  * followed when it stays on the same host (an http -> https upgrade or a
  * path change); anything else is an error.
  */
-async function fetchDiscoveryDocument(url: string): Promise<Response> {
-  const first = await fetch(url, { signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS), redirect: 'manual' });
+export async function fetchDiscoveryDocument(url: string, request: ProviderFetch = fetch): Promise<Response> {
+  const first = await request(url, { signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS), redirect: 'manual' });
   const status = typeof first.status === 'number' ? first.status : 200;
   if (status < 300 || status >= 400) return first;
   const location = first.headers.get('location');
@@ -184,7 +181,7 @@ async function fetchDiscoveryDocument(url: string): Promise<Response> {
   if (!sameHost || !noDowngrade) {
     throw new Error(`${url} redirects to ${next.origin}, which is another host`);
   }
-  return fetch(next.toString(), { signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS), redirect: 'error' });
+  return request(next.toString(), { signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS), redirect: 'error' });
 }
 
 // One pass over the well-known documents. Returns usable metadata, or null
@@ -193,30 +190,30 @@ async function fetchDiscoveryDocument(url: string): Promise<Response> {
 // can never hang the request (and, with it, the login page's SSO button).
 async function attemptDiscovery(
   urls: string[],
-  validate: EndpointValidator | undefined,
+  options: DiscoverOAuthOptions | undefined,
   errors: string[],
 ): Promise<OAuthMetadata | null> {
   for (const url of urls) {
     try {
-      const response = await fetchDiscoveryDocument(url);
+      const response = await fetchDiscoveryDocument(url, options?.request);
       if (!response.ok) {
         errors.push(`${url} returned HTTP ${response.status}`);
         continue;
       }
 
-      const data = await response.json();
+      const data = await readJsonCapped<OAuthMetadata>(response, options?.request ? TYPED_SERVER_DOCUMENT_MAX_BYTES : OAUTH_ANSWER_MAX_BYTES);
       if (data.authorization_endpoint && data.token_endpoint) {
         const rejected = await findRejectedEndpoint([
           data.authorization_endpoint,
           data.token_endpoint,
           data.revocation_endpoint,
           data.end_session_endpoint,
-        ], validate);
+        ], options?.validateEndpoint);
         if (rejected !== null) {
           // Name the endpoint: "unreachable" is the wrong lead when the IdP
           // answered and only the address its endpoint resolves to was refused.
           errors.push(
-            `${url} advertises ${rejected}, which is invalid or resolves to a non-public address ` +
+            `${url} advertises ${rejected.slice(0, 200)}, which is invalid or resolves to a non-public address ` +
             '(set OAUTH_ALLOW_PRIVATE_ENDPOINTS=true if that host is internal on purpose)',
           );
           continue;
@@ -239,7 +236,7 @@ async function attemptDiscovery(
       }
       errors.push(`${url} response missing required endpoints`);
     } catch (err) {
-      errors.push(`${url}: ${err instanceof Error ? err.message : String(err)}`);
+      errors.push(`${url}: ${errorMessage(err)}`);
       continue;
     }
   }
@@ -299,7 +296,7 @@ async function fetchMetadata(
   const errors: string[] = [];
   for (let attempt = 0; attempt <= DISCOVERY_RETRIES; attempt++) {
     if (attempt > 0) await sleep(DISCOVERY_RETRY_DELAY_MS);
-    const metadata = await attemptDiscovery(urls, options?.validateEndpoint, errors);
+    const metadata = await attemptDiscovery(urls, options, errors);
     if (metadata) {
       rememberMetadata(serverUrl, metadata);
       negativeCache.delete(serverUrl);

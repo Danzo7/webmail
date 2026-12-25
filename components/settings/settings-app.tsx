@@ -1,10 +1,12 @@
 "use client";
 
+import "./settings-search.css";
 import { AppMain, SkipLink } from "@/components/layout/app-landmarks";
+import { usePaneWidth } from "@/hooks/use-pane-width";
 import { LEGACY_TAB_MAP, MOVED_SECTIONS } from "@/lib/settings-tabs";
 import { useState, useEffect, useCallback, useRef, useMemo, useSyncExternalStore } from 'react';
 import { useRouter } from '@/i18n/navigation';
-import { useTranslations, useMessages } from 'next-intl';
+import { useTranslations, useMessages, useLocale } from 'next-intl';
 import {
   ArrowLeft,
   ChevronRight,
@@ -17,6 +19,7 @@ import { SETTINGS_TAB_ICONS, type SettingsTabGroup } from '@/components/settings
 import { SettingsSkeleton, SettingsSkeletonBody } from '@/components/boot-skeleton/settings-skeleton';
 import { useSkeletonLabels } from '@/components/boot-skeleton/use-skeleton-labels';
 import { writeSettingsHints } from '@/lib/boot-skeleton/hints';
+import { isEditableEventTarget } from '@/lib/keyboard';
 import { useRegisterCommands } from '@/lib/command-registry';
 import { Button } from '@/components/ui/button';
 import { IconButton } from '@/components/ui/icon-button';
@@ -35,7 +38,7 @@ import { CalendarManagementSettings } from '@/components/settings/calendar-manag
 import { AddressBookManagementSettings } from '@/components/settings/address-book-management-settings';
 import { FilterSettings } from '@/components/settings/filter-settings';
 import { AboutDataSettings, AboutSettings, TroubleshootingSettings } from '@/components/settings/about-data-settings';
-import { DesktopAppSettings } from '@/components/settings/desktop-app-settings';
+import { DesktopOsSettings } from '@/components/settings/desktop-os-settings';
 import { PrivacySettings } from '@/components/settings/privacy-settings';
 import { OfflineSettings } from '@/components/offline/offline-settings';
 import { IS_LITE } from '@/lib/lite';
@@ -47,6 +50,7 @@ import { DesktopFilesSettings } from '@/components/settings/desktop-files-settin
 import { useFilesSyncStore } from '@/stores/files-sync-store';
 import { ContactsSettings } from '@/components/settings/contacts-settings';
 import { AddonsSettings } from '@/components/settings/addons-settings';
+import { PluginSettingsPage } from '@/components/settings/plugins-settings';
 import { NotificationSettings } from '@/components/settings/notification-settings';
 import { DelegatesSettings } from '@/components/settings/delegates/delegates-settings';
 import { RecoverDeletedSettings } from '@/components/settings/recover-deleted-settings';
@@ -55,12 +59,16 @@ import { RECOVERY_SETTINGS_TAB } from '@/lib/recovery/archived-items';
 import { useRestriction } from '@/hooks/use-restriction';
 import { PluginIframeSlot } from '@/components/plugins/plugin-iframe-slot';
 import { offersForSlot as pluginOffersForSlot, subscribe as pluginRegistrySubscribe, get as getActivePlugin } from '@/lib/plugin-sandbox/registry';
+import { lookup as pluginLookup } from '@/lib/plugin-sandbox/plugin-i18n';
+import { displayDescription, displayName } from '@/lib/plugin-sandbox/plugin-display';
+import { localesOf } from '@/lib/plugin-sandbox/plugin-locales';
 import { AdvancedSettingsProvider, AdvancedSettingsSwitch, SectionNav, scrollToSettingsSection } from '@/components/settings/settings-section';
 import { appPath, buildSettingsPath, parseSettingsPath, parseSettingsSection } from '@/lib/deep-links';
-import { consumePendingDeepLink, subscribePendingDeepLink } from '@/lib/deep-link-handoff';
+import { consumePendingDeepLinkEntry, subscribePendingDeepLink } from '@/lib/deep-link-handoff';
 import { useDeepLinkUrl } from '@/hooks/use-deep-link-url';
 import { useProInterfaceActive } from '@/components/pro/pro-interface-redirect';
-import { useAuthStore, redirectToLogin, saveRedirectAfterLogin } from '@/stores/auth-store';
+import { useAuthStore } from '@/stores/auth-store';
+import { useAuthGate } from '@/hooks/use-auth-gate';
 import { useEmailStore } from '@/stores/email-store';
 import { usePluginStore } from '@/stores/plugin-store';
 import { useThemeStore } from '@/stores/theme-store';
@@ -80,12 +88,11 @@ import { ResizeHandle } from '@/components/layout/resize-handle';
 import { useConfig } from '@/hooks/use-config';
 import { productName } from '@/lib/product-name';
 import { usePolicyStore } from '@/stores/policy-store';
-import { cn } from '@/lib/utils';
+import { cn } from '@/lib/cn';
 import {
   type SettingsSearchEntry,
   type SettingsSearchTab,
   type SubResult,
-  getByPath,
   matchesAllWords,
   matchesSubResult,
   settingsSubResults,
@@ -101,12 +108,14 @@ import { useDesktopCommands } from '@/lib/desktop/commands';
 import { menuBarAvailable } from '@/lib/desktop/menu-bar';
 import { useAccountStore } from '@/stores/account-store';
 import { useMediaQuery, atLeast, PHONE_BELOW } from '@/hooks/use-media-query';
+import { usePopoutsAvailable } from '@/hooks/use-popouts-available';
 import { useLiteLinkSegments } from '@/hooks/use-lite-link-segments';
 import { useDocumentTitle } from '@/hooks/use-document-title';
 import { useDesktopWindowName } from '@/lib/desktop/window-name';
 import { MvTopBar } from "@/components/layout/mv-top-bar";
 import { useMountainViewShell } from "@/hooks/use-mountain-view-shell";
 import { scrollBehavior } from '@/lib/reduced-motion';
+import { getByPath } from '@/lib/get-by-path';
 
 type Tab = SettingsSearchTab;
 
@@ -131,10 +140,9 @@ interface TabDef {
   group: TabGroup;
   /** Indented under the entry before it (plugin pages under Add-ons). */
   sub?: boolean;
+  /** Listed only while it is open: a plugin's page, reached from Add-ons or a search result. */
+  hidden?: boolean;
 }
-
-// Shared with the boot skeleton, which draws the same nav before any script runs.
-const tabIcons = SETTINGS_TAB_ICONS;
 
 const tabGroupOrder: TabGroup[] = ['top', 'mail', 'apps', 'bottom'];
 
@@ -222,7 +230,7 @@ function targetFromDeepLink(segments: string[] | null | undefined): SettingsTarg
   const raw = parseSettingsPath(segments ?? []);
   if (!raw) return null;
   const { tab, section } = migrateTarget(raw, parseSettingsSection(segments ?? []));
-  if (tab in tabIcons || tab.startsWith('plugin:') || tab.startsWith(PLUGIN_PAGE_PREFIX)) {
+  if (tab in SETTINGS_TAB_ICONS || tab.startsWith('plugin:') || tab.startsWith(PLUGIN_PAGE_PREFIX)) {
     return { tab: tab as SettingsTabId, section };
   }
   return null;
@@ -245,20 +253,13 @@ export interface SettingsAppProps {
   linkSegments?: string[];
 }
 
-/** A field, editor or list that takes typed characters itself. */
-function isTypingTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false;
-  if (target.isContentEditable) return true;
-  return target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement;
-}
-
 /** Settings pages that share their name with an app in the palette's Go to group. */
 const APP_SETTINGS_TABS = new Set(['calendar', 'contacts', 'files']);
 
 /** A search result for a row the page shows only with Advanced on: opening it shows the row anyway. */
 function SearchResultAdvancedBadge({ label }: { label: string }) {
   return (
-    <span data-testid="settings-result-advanced" className="shrink-0 text-[0.625rem] px-1.5 py-0.5 rounded bg-accent text-accent-foreground font-medium">
+    <span data-testid="settings-result-advanced" className="shrink-0 text-3xs px-1.5 py-0.5 rounded bg-accent text-accent-foreground font-medium">
       {label}
     </span>
   );
@@ -275,13 +276,12 @@ export function SettingsApp({ linkSegments: routeSegments }: SettingsAppProps = 
   const tDelegates = useTranslations('delegates');
   const tPalette = useTranslations('command_palette');
   const skeletonLabels = useSkeletonLabels();
-  const { client, isAuthenticated, logout, checkAuth, isLoading: authLoading } = useAuthStore();
-  const { showAppsModal, inlineApp, loadedApps, handleManageApps, handleInlineApp, closeInlineApp, closeAppsModal } = useSidebarApps();
+  const { client, isAuthenticated, logout } = useAuthStore();
+  const { showAppsModal, inlineApp, handleManageApps, handleInlineApp, closeInlineApp, closeAppsModal } = useSidebarApps();
   const isEmbedded = useIsEmbedded();
   // Mountain View's desktop chrome: its top bar in place of the left rail.
   const mvShell = useMountainViewShell(isEmbedded);
-  const [initialCheckDone, setInitialCheckDone] = useState(() => useAuthStore.getState().isAuthenticated && !!useAuthStore.getState().client);
-  const { quota, isPushConnected } = useEmailStore();
+  const { quota } = useEmailStore();
   const { stalwartFeaturesEnabled, appName: configAppName } = useConfig();
   const appName = productName(configAppName);
   const { isFeatureEnabled } = usePolicyStore();
@@ -325,6 +325,13 @@ export function SettingsApp({ linkSegments: routeSegments }: SettingsAppProps = 
   );
   const pluginPageIds = useMemo(() => new Set(pluginPageOffers.map((offer) => offer.pluginId)), [pluginPageOffers]);
   const pluginSectionIds = useMemo(() => new Set(pluginSettingsOffers.map((offer) => offer.pluginId)), [pluginSettingsOffers]);
+  // A plugin's entry carries its name, translated when its locales have it.
+  const locale = useLocale();
+  const pluginTabLabel = (pluginId: string): string => {
+    const active = getActivePlugin(pluginId);
+    const installed = active?.plugin ?? usePluginStore.getState().plugins.find((p) => p.id === pluginId);
+    return (installed && displayName(installed, locale)) || pluginId;
+  };
   // Consume the one-shot deep-link key so a section gear only steers this one
   // open, never the persisted default for future Settings-button clicks.
   useEffect(() => {
@@ -334,7 +341,7 @@ export function SettingsApp({ linkSegments: routeSegments }: SettingsAppProps = 
   // through the handoff the redirect parked (#733).
   useEffect(() => {
     if (linkSegments) return;
-    const target = targetFromDeepLink(consumePendingDeepLink('settings'));
+    const target = targetFromDeepLink(consumePendingDeepLinkEntry('settings')?.segments);
     if (target) goTo(target);
   }, [linkSegments, goTo]);
   // Pro shell only: this surface stays mounted for the whole session, so links
@@ -359,7 +366,9 @@ export function SettingsApp({ linkSegments: routeSegments }: SettingsAppProps = 
   }, [isDesktop]);
 
   const messages = useMessages() as Record<string, unknown>;
-  const installedPlugins = usePluginStore((s) => s.plugins);
+  const allPlugins = usePluginStore((s) => s.plugins);
+  // As the Plugins page lists them: without those the administrator turned off.
+  const installedPlugins = useMemo(() => allPlugins.filter((p) => p.stoppedByServer !== 'admin-off'), [allPlugins]);
   const installedThemes = useThemeStore((s) => s.installedThemes);
   // Admin-pinned apps are searchable too - users can't add them, but they're listed.
   const sidebarAppsList = useResolvedSidebarApps();
@@ -370,7 +379,7 @@ export function SettingsApp({ linkSegments: routeSegments }: SettingsAppProps = 
   // tab list and a "Managing: <name>" header. null = the user's own account.
   const managedAccountId = useManagedAccountStore((s) => s.managedAccountId);
   const managedAccount = useManagedAccountStore((s) => s.managedAccount);
-  const clearManagedAccount = useManagedAccountStore((s) => s.clear);
+  const setManagedAccount = useManagedAccountStore((s) => s.setManagedAccount);
 
   // Build a per-tab haystack for fulltext search and a list of sub-results
   // (individual settings) per tab: the rows each page draws (see
@@ -379,6 +388,9 @@ export function SettingsApp({ linkSegments: routeSegments }: SettingsAppProps = 
   const touchScreen = useMediaQuery('(pointer: coarse)');
   const mountainViewLayout = useSettingsStore((s) => s.interfaceLayout === 'mountain-view');
   const multiAccount = useAccountStore((s) => s.accounts.length > 0);
+  const messagePopouts = usePopoutsAvailable('message');
+  const calendarShown = (client?.supportsCalendars?.() ?? false) && isFeatureEnabled('calendarEnabled');
+  const requireTlsOffered = client?.supportsSubmissionExtension?.('REQUIRETLS') ?? false;
   const { tabSearchHaystacks, tabSubResults } = useMemo(() => {
     const haystacks: Partial<Record<Tab, string>> = {};
     const subs: Partial<Record<Tab, SubResult[]>> = {};
@@ -396,6 +408,10 @@ export function SettingsApp({ linkSegments: routeSegments }: SettingsAppProps = 
       if (entry.when === 'desktopNotMac') return !!desktop && desktop.platform !== 'darwin';
       if (entry.when === 'desktopMenuBar') return menuBarAvailable();
       if (entry.when === 'browser') return !desktop;
+      if (entry.when === 'lite') return IS_LITE;
+      if (entry.when === 'messagePopouts') return messagePopouts && !desktop;
+      if (entry.when === 'calendar') return calendarShown;
+      if (entry.when === 'requireTls') return requireTlsOffered;
       return true;
     };
     for (const tabId of Object.keys(tabSearchEntries) as Tab[]) {
@@ -416,22 +432,28 @@ export function SettingsApp({ linkSegments: routeSegments }: SettingsAppProps = 
       ].join(' ').toLowerCase();
     }
     if (installedPlugins.length) {
+      // A plugin's texts as its page shows them: in the app's language when its locales have them.
+      const tr = (p: (typeof installedPlugins)[number], text: string | undefined) => {
+        const tables = text ? localesOf(p) : undefined;
+        return (text && tables ? pluginLookup(tables, locale, text) ?? text : text ?? '');
+      };
       const haystackText = installedPlugins.map((p) => {
         const fieldText = p.settingsSchema
           ? Object.values(p.settingsSchema)
-              .map((s) => `${s.label} ${s.description ?? ''}`)
+              .map((s) => `${tr(p, s.label)} ${tr(p, s.description)}`)
               .join(' ')
           : '';
-        return `${p.name} ${p.description} ${p.author} ${fieldText}`;
+        return `${displayName(p, locale)} ${displayDescription(p, locale)} ${p.author} ${fieldText}`;
       }).join(' ');
       haystacks.addons = `${haystacks.addons ?? ''} ${haystackText}`.toLowerCase();
       const pluginSubs: SubResult[] = installedPlugins.flatMap((p) => {
-        const items: SubResult[] = [{ label: p.name, description: p.description, keywords: p.author }];
+        // Each opens the plugin's page, where its name heads the page and its fields are rows.
+        const items: SubResult[] = [{ label: displayName(p, locale), description: displayDescription(p, locale), keywords: p.author, pluginId: p.id }];
         if (p.settingsSchema) {
           for (const schema of Object.values(p.settingsSchema)) {
             items.push({
-              label: schema.label,
-              description: schema.description,
+              label: tr(p, schema.label),
+              description: tr(p, schema.description) || undefined,
               pluginId: p.id,
             });
           }
@@ -458,33 +480,17 @@ export function SettingsApp({ linkSegments: routeSegments }: SettingsAppProps = 
       ];
     }
     return { tabSearchHaystacks: haystacks, tabSubResults: subs };
-  }, [messages, installedPlugins, installedThemes, sidebarAppsList, archiveActionEnabled, appName, touchScreen, mountainViewLayout, multiAccount]);
+  }, [messages, installedPlugins, installedThemes, sidebarAppsList, archiveActionEnabled, appName, touchScreen, mountainViewLayout, multiAccount, messagePopouts, calendarShown, requireTlsOffered, locale]);
 
   // Sidebar resize state
-  const [settingsSidebarWidth, setSettingsSidebarWidth] = useState(() => {
-    try { const v = localStorage.getItem('settings-sidebar-width'); return v ? Number(v) : 256; } catch { return 256; }
-  });
-  const [isResizing, setIsResizing] = useState(false);
-  const dragStartWidth = useRef(256);
+  const sidebarPane = usePaneWidth('settings-sidebar-width', { initial: 256, min: 180, max: 400 });
   // The phone's page list keeps its place while a page is open on top of it.
   const mobileListScrollTop = useRef(0);
   const attachMobileList = useCallback((el: HTMLElement | null) => {
     if (el) el.scrollTop = mobileListScrollTop.current;
   }, []);
 
-  // Check auth on mount – skip when already authenticated so that navigating
-  // between routes doesn't retrigger checkAuth's transient `{ client: null,
-  // isLoading: true }` reset, which was flashing the spinner on every nav.
-  useEffect(() => {
-    const state = useAuthStore.getState();
-    if (state.isAuthenticated && state.client) {
-      setInitialCheckDone(true);
-      return;
-    }
-    checkAuth().finally(() => {
-      setInitialCheckDone(true);
-    });
-  }, [checkAuth]);
+  useAuthGate();
 
   // Listen for tab change events from child components (with legacy
   // migration). The detail is a tab id, or `{ tab, section }` to land on one
@@ -539,14 +545,8 @@ export function SettingsApp({ linkSegments: routeSegments }: SettingsAppProps = 
 
   // Leaving the settings panel drops any shared-account scope so it never
   // leaks into the next visit or another session.
-  useEffect(() => () => clearManagedAccount(), [clearManagedAccount]);
+  useEffect(() => () => setManagedAccount(null), [setManagedAccount]);
 
-  useEffect(() => {
-    if (initialCheckDone && !isAuthenticated && !authLoading) {
-      saveRedirectAfterLogin();
-      redirectToLogin();
-    }
-  }, [initialCheckDone, isAuthenticated, authLoading]);
 
   // Sync the mobile submenu view with browser history so the system back
   // button (or gesture) returns to the settings list before exiting /settings.
@@ -590,17 +590,6 @@ export function SettingsApp({ linkSegments: routeSegments }: SettingsAppProps = 
     if (pendingHighlight.tab !== activeTab) return;
     if (typeof window === 'undefined') return;
 
-    // For plugin-setting sub-results, ask the plugins tab to expand the
-    // matching card so the field becomes part of the DOM. Dispatched here
-    // (not in the click handler) because PluginsSettings only mounts after
-    // the tab switches, and its listener registers in its own useEffect -
-    // child effects run before parent effects, so by the time we get here
-    // the listener is guaranteed to be in place.
-    if (pendingHighlight.pluginId) {
-      window.dispatchEvent(
-        new CustomEvent('settings-plugin-expand', { detail: { pluginId: pendingHighlight.pluginId } })
-      );
-    }
     // Collapsed lists (the theme gallery) open when the result is inside them,
     // and an advanced row shows by itself, the Advanced switch left as it is
     // (settings-p3-7). Only a row known to be advanced: any other stays as it is.
@@ -688,7 +677,7 @@ export function SettingsApp({ linkSegments: routeSegments }: SettingsAppProps = 
       if (!slash && !find) return;
       const field = searchFieldRef.current;
       if (!field || document.activeElement === field) return;
-      if (slash && isTypingTarget(event.target)) return;
+      if (slash && isEditableEventTarget(event)) return;
       // A dialog on top keeps its keys.
       if (document.querySelector('[role="dialog"][aria-modal="true"], [role="alertdialog"]')) return;
       if (focusSettingsSearch()) event.preventDefault();
@@ -749,58 +738,70 @@ export function SettingsApp({ linkSegments: routeSegments }: SettingsAppProps = 
 
   const tabs: TabDef[] = [
     // You and the app
-    { id: 'account', label: t('tabs.account'), icon: tabIcons.account, group: 'top' },
-    ...(stalwartFeaturesEnabled ? [{ id: 'security' as Tab, label: tRoot(settingsTabLabelKey('security')), icon: tabIcons.security, group: 'top' as TabGroup }] : []),
-    { id: 'privacy', label: tRoot(settingsTabLabelKey('privacy')), icon: tabIcons.privacy, group: 'top' },
-    ...(supportsSharing ? [{ id: 'sharing' as Tab, label: tDelegates('tab'), icon: tabIcons.sharing, group: 'top' as TabGroup }] : []),
-    { id: 'notifications', label: t('tabs.notifications'), icon: tabIcons.notifications, group: 'top' },
-    { id: 'general', label: t('tabs.general'), icon: tabIcons.general, group: 'top' },
+    { id: 'account', label: t('tabs.account'), icon: SETTINGS_TAB_ICONS.account, group: 'top' },
+    ...(stalwartFeaturesEnabled ? [{ id: 'security' as Tab, label: tRoot(settingsTabLabelKey('security')), icon: SETTINGS_TAB_ICONS.security, group: 'top' as TabGroup }] : []),
+    { id: 'privacy', label: tRoot(settingsTabLabelKey('privacy')), icon: SETTINGS_TAB_ICONS.privacy, group: 'top' },
+    ...(supportsSharing ? [{ id: 'sharing' as Tab, label: tDelegates('tab'), icon: SETTINGS_TAB_ICONS.sharing, group: 'top' as TabGroup }] : []),
+    { id: 'notifications', label: t('tabs.notifications'), icon: SETTINGS_TAB_ICONS.notifications, group: 'top' },
+    { id: 'general', label: t('tabs.general'), icon: SETTINGS_TAB_ICONS.general, group: 'top' },
     // The desktop app's own page: tray, start at sign-in, windows, shortcuts, mail links.
-    ...(inDesktopApp ? [{ id: 'desktop' as Tab, label: tRoot(settingsTabLabelKey('desktop')), icon: tabIcons.desktop, group: 'top' as TabGroup }] : []),
+    ...(inDesktopApp ? [{ id: 'desktop' as Tab, label: tRoot(settingsTabLabelKey('desktop')), icon: SETTINGS_TAB_ICONS.desktop, group: 'top' as TabGroup }] : []),
     // Keeping mail on this device; the static Lite build has no offline mode.
-    ...(!IS_LITE ? [{ id: 'offline' as Tab, label: tRoot(settingsTabLabelKey('offline')), icon: tabIcons.offline, group: 'top' as TabGroup }] : []),
-    { id: 'appearance', label: t('tabs.appearance'), icon: tabIcons.appearance, group: 'top' },
-    { id: 'accessibility', label: t('tabs.accessibility'), icon: tabIcons.accessibility, group: 'top' },
+    ...(!IS_LITE ? [{ id: 'offline' as Tab, label: tRoot(settingsTabLabelKey('offline')), icon: SETTINGS_TAB_ICONS.offline, group: 'top' as TabGroup }] : []),
+    { id: 'appearance', label: t('tabs.appearance'), icon: SETTINGS_TAB_ICONS.appearance, group: 'top' },
+    { id: 'accessibility', label: t('tabs.accessibility'), icon: SETTINGS_TAB_ICONS.accessibility, group: 'top' },
 
     // Mail
-    { id: 'message_list', label: t('tabs.message_list'), icon: tabIcons.message_list, group: 'mail' },
-    { id: 'reading', label: t('tabs.reading'), icon: tabIcons.reading, group: 'mail' },
-    { id: 'composing', label: t('tabs.composing'), icon: tabIcons.composing, group: 'mail' },
-    { id: 'organize', label: isFeatureEnabled('customKeywordsEnabled') ? t('tabs.organize') : t('tabs.folders'), icon: tabIcons.organize, group: 'mail' },
-    ...(supportsSieve ? [{ id: 'filters' as Tab, label: t('tabs.filters'), icon: tabIcons.filters, group: 'mail' as TabGroup }] : []),
-    ...(supportsVacation ? [{ id: 'vacation' as Tab, label: t('tabs.vacation'), icon: tabIcons.vacation, group: 'mail' as TabGroup }] : []),
-    ...(recoveryAvailable ? [{ id: RECOVERY_SETTINGS_TAB as Tab, label: tRecover('tab'), icon: tabIcons.recovery, group: 'mail' as TabGroup }] : []),
+    { id: 'message_list', label: t('tabs.message_list'), icon: SETTINGS_TAB_ICONS.message_list, group: 'mail' },
+    { id: 'reading', label: t('tabs.reading'), icon: SETTINGS_TAB_ICONS.reading, group: 'mail' },
+    { id: 'composing', label: t('tabs.composing'), icon: SETTINGS_TAB_ICONS.composing, group: 'mail' },
+    { id: 'organize', label: isFeatureEnabled('customKeywordsEnabled') ? t('tabs.organize') : t('tabs.folders'), icon: SETTINGS_TAB_ICONS.organize, group: 'mail' },
+    ...(supportsSieve ? [{ id: 'filters' as Tab, label: t('tabs.filters'), icon: SETTINGS_TAB_ICONS.filters, group: 'mail' as TabGroup }] : []),
+    ...(supportsVacation ? [{ id: 'vacation' as Tab, label: t('tabs.vacation'), icon: SETTINGS_TAB_ICONS.vacation, group: 'mail' as TabGroup }] : []),
+    ...(recoveryAvailable ? [{ id: RECOVERY_SETTINGS_TAB as Tab, label: tRecover('tab'), icon: SETTINGS_TAB_ICONS.recovery, group: 'mail' as TabGroup }] : []),
 
     // Apps
-    ...(supportsCalendar && isFeatureEnabled('calendarEnabled') ? [{ id: 'calendar' as Tab, label: t('tabs.calendar'), icon: tabIcons.calendar, group: 'apps' as TabGroup }] : []),
-    ...(isFeatureEnabled('contactsEnabled') ? [{ id: 'contacts' as Tab, label: t('tabs.contacts'), icon: tabIcons.contacts, group: 'apps' as TabGroup }] : []),
-    ...(supportsFiles && isFeatureEnabled('filesEnabled') ? [{ id: 'files' as Tab, label: t('tabs.files'), icon: tabIcons.files, group: 'apps' as TabGroup }] : []),
-    ...(filesSyncAvailable && supportsFiles && isFeatureEnabled('filesEnabled') ? [{ id: 'files_sync' as Tab, label: tRoot(settingsTabLabelKey('files_sync')), icon: tabIcons.files_sync, group: 'apps' as TabGroup }] : []),
-    ...(isFeatureEnabled('sidebarAppsEnabled') || isFeatureEnabled('pluginsEnabled') ? [{ id: 'addons' as Tab, label: t('tabs.addons'), icon: tabIcons.addons, group: 'apps' as TabGroup }] : []),
+    ...(supportsCalendar && isFeatureEnabled('calendarEnabled') ? [{ id: 'calendar' as Tab, label: t('tabs.calendar'), icon: SETTINGS_TAB_ICONS.calendar, group: 'apps' as TabGroup }] : []),
+    ...(isFeatureEnabled('contactsEnabled') ? [{ id: 'contacts' as Tab, label: t('tabs.contacts'), icon: SETTINGS_TAB_ICONS.contacts, group: 'apps' as TabGroup }] : []),
+    ...(supportsFiles && isFeatureEnabled('filesEnabled') ? [{ id: 'files' as Tab, label: t('tabs.files'), icon: SETTINGS_TAB_ICONS.files, group: 'apps' as TabGroup }] : []),
+    ...(filesSyncAvailable && supportsFiles && isFeatureEnabled('filesEnabled') ? [{ id: 'files_sync' as Tab, label: tRoot(settingsTabLabelKey('files_sync')), icon: SETTINGS_TAB_ICONS.files_sync, group: 'apps' as TabGroup }] : []),
+    ...(isFeatureEnabled('sidebarAppsEnabled') || isFeatureEnabled('pluginsEnabled') ? [{ id: 'addons' as Tab, label: t('tabs.addons'), icon: SETTINGS_TAB_ICONS.addons, group: 'apps' as TabGroup }] : []),
     // Plugin-contributed pages nest under Add-ons: a page of its own for each
     // plugin that offers one, and an entry for each plugin that offers only a
     // `settings-section` slot (e.g. S/MIME key & certificate manager). A plugin
     // with both gets the page entry only, with the section on its page.
     ...pluginPageOffers.map((offer): TabDef => ({
       id: `${PLUGIN_PAGE_PREFIX}${offer.pluginId}` as PluginPageTabId,
-      label: getActivePlugin(offer.pluginId)?.plugin.name || offer.pluginId,
+      label: pluginTabLabel(offer.pluginId),
       icon: Puzzle,
       group: 'apps',
       sub: true,
     })),
     ...pluginSettingsOffers.filter((offer) => !pluginPageIds.has(offer.pluginId)).map((offer): TabDef => ({
       id: `plugin:${offer.pluginId}` as PluginTabId,
-      label: getActivePlugin(offer.pluginId)?.plugin.name ?? offer.pluginId,
+      label: pluginTabLabel(offer.pluginId),
       icon: Puzzle,
       group: 'apps',
       sub: true,
     })),
+    // Every other installed plugin has a page too (its settings, details and
+    // Remove), opened from its row on Add-ons; it shows in the list while open.
+    ...(isFeatureEnabled('pluginsEnabled') ? installedPlugins : [])
+      .filter((plugin) => !pluginPageIds.has(plugin.id) && !pluginSectionIds.has(plugin.id))
+      .map((plugin): TabDef => ({
+        id: `plugin:${plugin.id}` as PluginTabId,
+        label: displayName(plugin, locale),
+        icon: Puzzle,
+        group: 'apps',
+        sub: true,
+        hidden: true,
+      })),
 
     // After a rule at the end, with no heading.
-    { id: 'backup', label: tRoot(settingsTabLabelKey('backup')), icon: tabIcons.backup, group: 'bottom' },
+    { id: 'backup', label: tRoot(settingsTabLabelKey('backup')), icon: SETTINGS_TAB_ICONS.backup, group: 'bottom' },
     // Listed only with advanced settings on (ADVANCED_ONLY_TABS); search and links open it anyway.
-    { id: 'troubleshooting', label: tRoot(settingsTabLabelKey('troubleshooting')), icon: tabIcons.troubleshooting, group: 'bottom' },
-    { id: 'about', label: tRoot(settingsTabLabelKey('about', inDesktopApp)), icon: tabIcons.about, group: 'bottom' },
+    { id: 'troubleshooting', label: tRoot(settingsTabLabelKey('troubleshooting')), icon: SETTINGS_TAB_ICONS.troubleshooting, group: 'bottom' },
+    { id: 'about', label: tRoot(settingsTabLabelKey('about', inDesktopApp)), icon: SETTINGS_TAB_ICONS.about, group: 'bottom' },
   ];
 
   // In scoped (shared-account) mode, restrict to the account-relevant tabs the
@@ -827,8 +828,9 @@ export function SettingsApp({ linkSegments: routeSegments }: SettingsAppProps = 
   // Troubleshooting is in the list only with "Show advanced settings" on, while
   // it is open, or when a search finds it: its rows are for when something
   // goes wrong, and a result or link still opens them.
-  const listedTabs = visibleTabs.filter((tab) => !ADVANCED_ONLY_TABS.has(tab.id as Tab)
-    || showAdvancedSettings || !!trimmedQuery || tab.id === activeTab);
+  const listedTabs = visibleTabs.filter((tab) => (!ADVANCED_ONLY_TABS.has(tab.id as Tab)
+    || showAdvancedSettings || !!trimmedQuery || tab.id === activeTab)
+    && (!tab.hidden || tab.id === activeTab));
 
   // Group tabs by category. Only Mail and Apps carry a heading.
   const groupedTabs = tabGroupOrder
@@ -904,7 +906,11 @@ export function SettingsApp({ linkSegments: routeSegments }: SettingsAppProps = 
     }
   };
 
-  const handleSubResultSelect = (tabId: SettingsTabId, sub: SubResult) => {
+  const handleSubResultSelect = (resultTab: SettingsTabId, sub: SubResult) => {
+    // A plugin's name or setting opens the plugin's page.
+    const tabId: SettingsTabId = sub.pluginId
+      ? (pluginPageIds.has(sub.pluginId) ? `${PLUGIN_PAGE_PREFIX}${sub.pluginId}` as PluginPageTabId : `plugin:${sub.pluginId}` as PluginTabId)
+      : resultTab;
     handleTabSelect(tabId);
     setPendingHighlight({ tab: tabId, label: sub.label, pluginId: sub.pluginId, advanced: sub.advanced });
   };
@@ -917,6 +923,7 @@ export function SettingsApp({ linkSegments: routeSegments }: SettingsAppProps = 
     tSidebar('settings'),
     visibleTabs.map((tab) => ({
       id: `go-${tab.id}`,
+      kind: 'place' as const,
       label: APP_SETTINGS_TABS.has(tab.id)
         ? tPalette('go_to_settings_page', { name: tab.label })
         : tPalette('go_to', { name: tab.label }),
@@ -957,7 +964,7 @@ export function SettingsApp({ linkSegments: routeSegments }: SettingsAppProps = 
         <button
           type="button"
           onClick={() => {
-            clearManagedAccount();
+            setManagedAccount(null);
             handleTabSelect('account');
           }}
           className="flex items-center gap-2 w-full mb-4 px-3 py-2 rounded-md border border-border bg-muted/40 hover:bg-muted text-start transition-colors"
@@ -999,29 +1006,20 @@ export function SettingsApp({ linkSegments: routeSegments }: SettingsAppProps = 
       {effectiveActiveTab === 'privacy' && <PrivacySettings />}
       {effectiveActiveTab === 'offline' && <OfflineSettings />}
       {effectiveActiveTab === 'backup' && <AboutDataSettings />}
-      {effectiveActiveTab === 'desktop' && <DesktopAppSettings />}
+      {effectiveActiveTab === 'desktop' && <DesktopOsSettings />}
       {effectiveActiveTab === 'troubleshooting' && <TroubleshootingSettings />}
       {effectiveActiveTab === 'about' && <AboutSettings />}
+      {/* A plugin's page: its switch, its settings and its own settings section. */}
       {effectiveActiveTab.startsWith('plugin:') && (
-        <PluginIframeSlot
-          key={effectiveActiveTab}
-          pluginId={effectiveActiveTab.slice('plugin:'.length)}
-          slot="settings-section"
-        />
+        <PluginSettingsPage key={effectiveActiveTab} pluginId={effectiveActiveTab.slice('plugin:'.length)} />
       )}
       {effectiveActiveTab.startsWith(PLUGIN_PAGE_PREFIX) && (
         <>
-          {/* The plugin's settings-section, on its page rather than as a
-              second entry with the same name. */}
-          {pluginSectionIds.has(effectiveActiveTab.slice(PLUGIN_PAGE_PREFIX.length)) && (
-            <div className="max-w-3xl mb-6" data-plugin-slot="settings-section">
-              <PluginIframeSlot
-                key={`${effectiveActiveTab}:section`}
-                pluginId={effectiveActiveTab.slice(PLUGIN_PAGE_PREFIX.length)}
-                slot="settings-section"
-              />
-            </div>
-          )}
+          {/* The same, on top of the plugin's full-width page rather than as
+              a second entry with the same name. */}
+          <div className="max-w-3xl mb-8">
+            <PluginSettingsPage key={`${effectiveActiveTab}:settings`} pluginId={effectiveActiveTab.slice(PLUGIN_PAGE_PREFIX.length)} />
+          </div>
           <div className="w-full" data-plugin-slot="settings-page">
             <PluginIframeSlot
               key={effectiveActiveTab}
@@ -1034,8 +1032,36 @@ export function SettingsApp({ linkSegments: routeSegments }: SettingsAppProps = 
     </AdvancedSettingsProvider>
   );
 
+  const searchField = (
+    <ToolbarSearch
+      ref={searchFieldRef}
+      value={searchQuery}
+      onChange={(e) => setSearchQuery(e.target.value)}
+      onClear={() => setSearchQuery('')}
+      clearLabel={t('search_clear')}
+      placeholder={t('search_placeholder')}
+      aria-label={t('search_placeholder')}
+      aria-keyshortcuts="/ Control+F"
+      autoComplete="off"
+    />
+  );
+
   // Mobile layout
   if (!isDesktop) {
+    const phoneFooter = (
+      <>
+        {!isEmbedded && (
+          <NavigationRail
+            orientation="horizontal"
+            onManageApps={handleManageApps}
+            onInlineApp={handleInlineApp}
+            onCloseInlineApp={closeInlineApp}
+            activeAppId={inlineApp?.id ?? null}
+          />
+        )}
+        <SidebarAppsModal isOpen={showAppsModal} onClose={closeAppsModal} />
+      </>
+    );
     if (mobileShowContent) {
       return (
         <div className={cn("flex flex-col bg-background pt-[var(--app-top-inset)]", isEmbedded ? "h-full" : "h-dvh")}>
@@ -1053,16 +1079,7 @@ export function SettingsApp({ linkSegments: routeSegments }: SettingsAppProps = 
             {renderTabContent()}
           </AppMain>
 
-          {!isEmbedded && (
-            <NavigationRail
-              orientation="horizontal"
-              onManageApps={handleManageApps}
-              onInlineApp={handleInlineApp}
-              onCloseInlineApp={closeInlineApp}
-              activeAppId={inlineApp?.id ?? null}
-            />
-          )}
-          <SidebarAppsModal isOpen={showAppsModal} onClose={closeAppsModal} />
+          {phoneFooter}
         </div>
       );
     }
@@ -1091,17 +1108,7 @@ export function SettingsApp({ linkSegments: routeSegments }: SettingsAppProps = 
           data-tour="settings-tabs"
         >
           <div className="px-4 pt-3 pb-1">
-            <ToolbarSearch
-              ref={searchFieldRef}
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              onClear={() => setSearchQuery('')}
-              clearLabel={t('search_clear')}
-              placeholder={t('search_placeholder')}
-              aria-label={t('search_placeholder')}
-              aria-keyshortcuts="/ Control+F"
-              autoComplete="off"
-            />
+            {searchField}
           </div>
           <div className="py-2">
             {filteredGroupedTabs.length === 0 && (
@@ -1170,16 +1177,7 @@ export function SettingsApp({ linkSegments: routeSegments }: SettingsAppProps = 
           </div>
         </AppMain>
 
-        {!isEmbedded && (
-          <NavigationRail
-            orientation="horizontal"
-            onManageApps={handleManageApps}
-            onInlineApp={handleInlineApp}
-            onCloseInlineApp={closeInlineApp}
-            activeAppId={inlineApp?.id ?? null}
-          />
-        )}
-        <SidebarAppsModal isOpen={showAppsModal} onClose={closeAppsModal} />
+        {phoneFooter}
       </div>
     );
   }
@@ -1214,7 +1212,6 @@ export function SettingsApp({ linkSegments: routeSegments }: SettingsAppProps = 
           <NavigationRail
             collapsed
             quota={quota}
-            isPushConnected={isPushConnected}
             onLogout={logout}
             onManageApps={handleManageApps}
             onInlineApp={handleInlineApp}
@@ -1225,19 +1222,20 @@ export function SettingsApp({ linkSegments: routeSegments }: SettingsAppProps = 
       )}
 
       {inlineApp && (
-        <InlineAppView apps={loadedApps} activeAppId={inlineApp!.id} onClose={closeInlineApp} className="flex-1" />
+        <InlineAppView app={inlineApp} onClose={closeInlineApp} className="flex-1" />
       )}
       {!inlineApp && (
       <>
       <div
         data-pane="sidebar"
+        data-side-pane=""
         className={cn(
           "border-e border-border bg-secondary flex flex-col",
           // A compact desktop keeps more of its width for the page.
           "max-lg:max-w-52",
-          !isResizing && "transition-[width] duration-300"
+          !sidebarPane.isResizing && "transition-[width] duration-300"
         )}
-        style={{ width: `${settingsSidebarWidth}px` }}
+        style={{ width: `${sidebarPane.width}px` }}
       >
         {!proInterface && (
           // Same h-14 box as the mail sidebar's account switcher, so the apps line up.
@@ -1256,19 +1254,9 @@ export function SettingsApp({ linkSegments: routeSegments }: SettingsAppProps = 
           </div>
         )}
 
-        <nav aria-label={t('title')} className="flex-1 overflow-y-auto py-2" data-tour="settings-tabs">
+        <nav aria-label={t('title')} className="flex-1 overflow-y-auto py-2" data-tour="settings-tabs" data-page-list="">
           <div className="px-3 pt-1 pb-1">
-            <ToolbarSearch
-              ref={searchFieldRef}
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              onClear={() => setSearchQuery('')}
-              clearLabel={t('search_clear')}
-              placeholder={t('search_placeholder')}
-              aria-label={t('search_placeholder')}
-              aria-keyshortcuts="/ Control+F"
-              autoComplete="off"
-            />
+            {searchField}
           </div>
           <div className="px-3 space-y-0.5">
             {filteredGroupedTabs.length === 0 && (
@@ -1281,7 +1269,7 @@ export function SettingsApp({ linkSegments: routeSegments }: SettingsAppProps = 
                 {groupIndex > 0 && <div className="mx-1 my-2 border-t border-border" />}
                 {group.label && (
                   <div className="px-3 pt-2.5 pb-1">
-                    <span className="text-[0.6875rem] font-semibold text-muted-foreground">
+                    <span className="text-2xs font-semibold text-muted-foreground">
                       {group.label}
                     </span>
                   </div>
@@ -1293,6 +1281,7 @@ export function SettingsApp({ linkSegments: routeSegments }: SettingsAppProps = 
                     <div key={tab.id}>
                       <button
                         data-testid={`settings-tab-${tab.id}`}
+                        data-nav-row=""
                         aria-current={effectiveActiveTab === tab.id ? 'page' : undefined}
                         onClick={() => handleTabSelect(tab.id)}
                         className={cn(
@@ -1337,16 +1326,7 @@ export function SettingsApp({ linkSegments: routeSegments }: SettingsAppProps = 
 
       <ResizeHandle
         pane="sidebar"
-        value={settingsSidebarWidth}
-        min={180}
-        max={400}
-        onResizeStart={() => { dragStartWidth.current = settingsSidebarWidth; setIsResizing(true); }}
-        onResize={(delta) => setSettingsSidebarWidth(Math.max(180, Math.min(400, dragStartWidth.current + delta)))}
-        onResizeEnd={() => {
-          setIsResizing(false);
-          localStorage.setItem('settings-sidebar-width', String(settingsSidebarWidth));
-        }}
-        onDoubleClick={() => { setSettingsSidebarWidth(256); localStorage.setItem('settings-sidebar-width', '256'); }}
+        {...sidebarPane.handleProps}
       />
 
       {/* The page under a row with its name and the plugin side panel's
@@ -1355,7 +1335,7 @@ export function SettingsApp({ linkSegments: routeSegments }: SettingsAppProps = 
           what was typed when the panel starts or stops docking. */}
       <div className="flex-1 min-w-0 flex flex-col" data-settings-side-panel-column="">
         {(sidePanel.docks || !isEmbedded) && (
-          <div data-window-only={sidePanel.docks ? undefined : ""} className={cn("items-center gap-2 h-14 box-content border-b border-border px-2 sm:px-4 lg:px-6 shrink-0", sidePanel.docks ? "flex" : "hidden")} data-settings-panel-row="">
+          <div data-window-only={sidePanel.docks ? undefined : ""} className={cn("items-center gap-2 h-14 box-content border-b border-border px-2 sm:px-4 lg:px-6 shrink-0", sidePanel.docks ? "flex" : "hidden")} data-settings-panel-row="" data-app-bar="">
             {/* The page's h1 below names it for screen readers. */}
             <div className="flex-1 min-w-0 truncate text-sm font-semibold" aria-hidden="true">{activeTabLabel}</div>
             {sidePanel.toggle}

@@ -6,14 +6,11 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import type { InstalledPlugin } from '@/lib/plugin-types';
 
-vi.mock('next-intl', () => ({
-  useTranslations: () => (key: string, values?: Record<string, unknown>) =>
-    values ? `${key} ${Object.values(values).join(' ')}` : key,
-  useLocale: () => 'en',
-}));
+vi.mock('next-intl', async () => (await import('@/lib/__tests__/helpers/next-intl')).keysWithValues());
 
 const plugins = new Map<string, InstalledPlugin>();
 vi.mock('@/lib/plugin-sandbox/registry', () => ({
+  subscribe: () => () => {},
   get: (id: string) => {
     const plugin = plugins.get(id);
     return plugin && {
@@ -38,7 +35,9 @@ vi.mock('@/lib/plugin-sandbox/host-bridge', () => ({
 vi.mock('@/lib/plugin-sandbox/host-theme', () => ({ snapshotHostTheme: () => ({}) }));
 
 import { PluginIframeSlot } from '@/components/plugins/plugin-iframe-slot';
+import { resetLocalesMemory } from '@/lib/plugin-sandbox/plugin-locales';
 import { usePluginStore } from '@/stores/plugin-store';
+import { useUIStore } from '@/stores/ui-store';
 
 const disablePlugin = vi.fn();
 
@@ -62,6 +61,8 @@ async function mount(slot: 'app-top-banner' | 'email-banner', height: number) {
 }
 
 beforeEach(() => {
+  localStorage.clear();
+  resetLocalesMemory();
   plugins.clear();
   createSlotInstance.mockClear();
   disablePlugin.mockClear();
@@ -88,6 +89,13 @@ describe('the host\'s control beside a plugin\'s top banner', () => {
     expect(menu.querySelector('[data-context-menu-header]')?.textContent).toBe('from_plugin Calendar agenda');
   });
 
+  it('names the plugin as its own translations name it, like its Settings entry', async () => {
+    install({ locales: { en: { 'Calendar agenda': 'Agenda' } } });
+    await mount('app-top-banner', 40);
+    fireEvent.click(screen.getByRole('button', { name: 'plugin_menu Agenda' }));
+    expect(screen.getByRole('menu').querySelector('[data-context-menu-header]')?.textContent).toBe('from_plugin Agenda');
+  });
+
   it('gives a plugin the administrator turned on for everyone the name only', async () => {
     install({ forceEnabled: true });
     await mount('app-top-banner', 40);
@@ -97,6 +105,23 @@ describe('the host\'s control beside a plugin\'s top banner', () => {
     // With no menu, the name itself shows at every width.
     expect(note.textContent).toBe('Calendar agenda');
     expect(note.querySelector('.hidden')).toBeNull();
+  });
+
+  it('on a phone leaves the banner the width: the plugin mark alone, its menu naming the plugin', async () => {
+    useUIStore.setState({ isMobile: true, isCompact: false });
+    try {
+      install({ forceEnabled: true });
+      await mount('app-top-banner', 40);
+      // No name beside the banner, also for a plugin the administrator keeps on.
+      const chip = screen.getByRole('button', { name: 'from_plugin Calendar agenda' });
+      expect(chip.textContent).toBe('');
+      fireEvent.click(chip);
+      expect(screen.getByRole('menu').querySelector('[data-context-menu-header]')?.textContent).toBe('from_plugin Calendar agenda');
+      // The administrator keeps it on: nothing to turn off.
+      expect(screen.queryByRole('menuitem', { name: /turn_off/ })).toBeNull();
+    } finally {
+      useUIStore.setState({ isMobile: false, isCompact: false });
+    }
   });
 
   it('names the plugin beside a banner that shows nothing too', async () => {

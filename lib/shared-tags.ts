@@ -23,10 +23,11 @@ import {
   KEYWORD_PALETTE,
   type KeywordDefinition,
   type KeywordVisibility,
-} from '@/stores/settings-store';
+} from '@/stores/settings-keywords';
 import { findUnrecognizedKeywords } from './keyword-discovery';
 import { MAX_KEYWORD_ID_LENGTH } from './keyword-nesting';
 import { MAX_METADATA_ENTRY_BYTES, MetadataTooLargeError, metadataValueBytes } from './jmap/bulwark-metadata';
+import { isRecord } from '@/lib/is-record';
 
 /** The metadata key (namespace `org.bulwarkmail.tags`). */
 export const SHARED_TAGS_KEY = 'tags';
@@ -52,9 +53,6 @@ function isKeywordSafe(id: string): boolean {
   return true;
 }
 
-const isObject = (value: unknown): value is Record<string, unknown> =>
-  !!value && typeof value === 'object' && !Array.isArray(value);
-
 /** What the server holds, as read. */
 export interface StoredSharedTags {
   /** The raw entry of each tag by id, unknown fields included. */
@@ -73,20 +71,20 @@ export const EMPTY_SHARED_TAGS: StoredSharedTags = { entries: {}, extra: {}, pat
  * first save writes the map shape).
  */
 export function readSharedTags(value: unknown): StoredSharedTags {
-  if (isObject(value) && isObject(value.tags)) {
+  if (isRecord(value) && isRecord(value.tags)) {
     const entries: Record<string, Record<string, unknown>> = {};
     for (const [id, entry] of Object.entries(value.tags)) {
-      if (isKeywordSafe(id) && isObject(entry)) entries[id] = entry;
+      if (isKeywordSafe(id) && isRecord(entry)) entries[id] = entry;
     }
     const { tags: _tags, ...extra } = value;
     void _tags;
     return { entries, extra, patchable: true };
   }
-  const items = Array.isArray(value) ? value : isObject(value) && Array.isArray(value.list) ? value.list : [];
+  const items = Array.isArray(value) ? value : isRecord(value) && Array.isArray(value.list) ? value.list : [];
   const entries: Record<string, Record<string, unknown>> = {};
   const seen = new Set<string>();
   for (const item of items) {
-    if (!isObject(item) || typeof item.id !== 'string') continue;
+    if (!isRecord(item) || typeof item.id !== 'string') continue;
     const id = item.id.trim();
     if (!isKeywordSafe(id) || seen.has(id.toLowerCase())) continue;
     seen.add(id.toLowerCase());
@@ -126,11 +124,6 @@ export function sharedDefinitions(stored: StoredSharedTags): KeywordDefinition[]
   return Object.entries(stored.entries)
     .map(([id, entry]) => definitionOf(id, entry))
     .sort((a, b) => a.label.localeCompare(b.label) || a.id.localeCompare(b.id));
-}
-
-/** The shared definitions in a metadata value (any shape). */
-export function parseSharedTags(value: unknown): KeywordDefinition[] {
-  return sharedDefinitions(readSharedTags(value));
 }
 
 /**

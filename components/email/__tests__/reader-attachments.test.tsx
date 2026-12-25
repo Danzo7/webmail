@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
-import { ReaderAttachments, splitFileName, type ReaderAttachmentItem } from '../reader-attachments';
+import { ReaderAttachments, type ReaderAttachmentItem } from '../reader-attachments';
+import { splitFileName } from '@/lib/attachment-name';
 
 // The reader's attachment bar: equal tiles that keep the extension in view,
 // a download button that needs no hover, and one row of them: the files that
@@ -24,7 +25,7 @@ function renderBar(attachments: ReaderAttachmentItem[], overrides: Partial<Param
   return props;
 }
 
-describe('the right-click menu in the desktop app', () => {
+describe('the right-click menu of a file', () => {
   afterEach(() => {
     window.bulwarkDesktop = undefined;
     cleanup();
@@ -72,17 +73,18 @@ describe('the right-click menu in the desktop app', () => {
   });
 
   it('Edit stays out with downloads off, whatever else says yes', async () => {
-    const { labels } = await openMenu({ onEdit: vi.fn(), canEdit: () => true, downloadsOff: true });
+    const { labels } = await openMenu({ onEdit: vi.fn(), canEdit: () => true, downloadsOff: true, opensPreview: () => true });
     expect(labels).not.toContain('edit');
   });
 
-  it('a browser keeps its own menu', async () => {
+  it('in a browser it is the same menu, with Download for Save as', async () => {
     window.bulwarkDesktop = undefined;
-    renderBar([file('1', 'report.pdf')], { onCopyFile: vi.fn() });
-    const event = fireEvent.contextMenu(await screen.findByTestId('attachment'));
-    // Not prevented: the browser's menu shows, and no HTML one opens.
-    expect(event).toBe(true);
-    expect(screen.queryByRole('menu')).toBeNull();
+    const onDownload = vi.fn();
+    renderBar([file('1', 'report.pdf')], { onDownload });
+    expect(fireEvent.contextMenu(await screen.findByTestId('attachment'), { clientX: 5, clientY: 5 })).toBe(false);
+    expect(screen.getAllByRole('menuitem').map((item) => item.textContent)).toEqual(['open', 'download']);
+    fireEvent.click(screen.getByRole('menuitem', { name: 'download' }));
+    expect(onDownload.mock.calls[0][0]).toMatchObject({ id: '1' });
   });
 });
 
@@ -108,11 +110,35 @@ describe('ReaderAttachments bar', () => {
     expect(ext.className).not.toContain('truncate');
   });
 
+  it('gives the hidden hover actions no width, but keeps them reachable', () => {
+    renderBar([file('a', 'google.com!teelicht.pro!1795132800!1795219199!001.json.gz')], { onSaveToFiles: vi.fn(), onRename: vi.fn() });
+    const more = screen.getByTestId('attachment-more-actions');
+    // Until hover or focus they must not take space from the name.
+    expect(more.className.split(' ')).toEqual(expect.arrayContaining(['max-w-0', 'overflow-hidden']));
+    expect(more.className).toContain('group-hover:max-w-none');
+    expect(more.className).toContain('group-focus-within:max-w-none');
+    expect(more.className).toContain('pointer-coarse:max-w-none');
+    // Collapsed, not removed: Tab and screen readers still find them.
+    expect(within(more).getAllByRole('button')).toHaveLength(2);
+    expect(more.className).not.toMatch(/(^|\s)hidden(\s|$)/);
+  });
+
   it('shows the type once, on the preview, and the size under the name', () => {
     renderBar([file('a', 'Invoice-2026-089.pdf', 'application/pdf', 51200)]);
     const tile = screen.getByTestId('attachment');
     expect(within(tile).getAllByText('PDF')).toHaveLength(1);
     expect(within(tile).getByText('50 KB').parentElement!.textContent).toBe('50 KB');
+  });
+
+  it('leaves out the summary line for a single file, whose tile shows its size', () => {
+    renderBar([file('a', 'Invoice-2026-089.pdf', 'application/pdf', 51200)]);
+    expect(screen.queryByText('attachments_count')).toBeNull();
+    expect(screen.getByTestId('attachment')).toBeTruthy();
+  });
+
+  it('keeps the summary line for several files', () => {
+    renderBar([file('a', 'one.pdf'), file('b', 'two.pdf')]);
+    expect(screen.getByText('attachments_count')).toBeTruthy();
   });
 
   it('keeps Download all and Save all to folder together at the end of the summary line', () => {
@@ -137,7 +163,9 @@ describe('ReaderAttachments bar', () => {
   });
 
   it('offers Download all only for two or more files', () => {
-    renderBar([file('a', 'one.pdf')]);
+    // The folded bar has its button for a single file too.
+    renderBar([file('a', 'one.pdf')], { bar: true });
+    expect(screen.getByTitle('download')).toBeTruthy();
     expect(screen.queryByTitle('download_all')).toBeNull();
   });
 
@@ -255,5 +283,63 @@ describe('renaming an attachment', () => {
     const item = within(menu).getAllByRole('menuitem').find((el) => el.querySelector('[data-menu-label]')?.textContent === 'rename_menu');
     fireEvent.click(item!);
     await waitFor(() => expect(onRename).toHaveBeenCalledWith(props.attachments[0]));
+  });
+});
+
+describe('the tile buttons the user picked (Settings > Reading)', () => {
+  afterEach(() => {
+    window.bulwarkDesktop = undefined;
+    cleanup();
+  });
+
+  const tileButtons = () => within(screen.getByTestId('attachment')).getAllByRole('button').map((b) => b.getAttribute('aria-label'));
+
+  it('shows every button when nothing is picked', () => {
+    renderBar([file('1', 'report.pdf')], { onSaveToFiles: vi.fn(), onRename: vi.fn() });
+    expect(tileButtons()).toEqual(['download_named', 'save_to_files.title', 'rename_named', 'download_named']);
+  });
+
+  it('leaves out the buttons that are turned off, and a click on the tile still opens the file', () => {
+    const props = renderBar([file('1', 'report.pdf')], { onSaveToFiles: vi.fn(), onRename: vi.fn(), actions: ['rename'] });
+    expect(tileButtons()).toEqual(['download_named', 'rename_named']);
+    fireEvent.click(screen.getAllByRole('button', { name: 'download_named' })[0]);
+    expect(props.onOpen).toHaveBeenCalledWith(props.attachments[0]);
+  });
+
+  it('keeps every action in the desktop app right-click menu', async () => {
+    window.bulwarkDesktop = { version: 1, platform: 'win32', menu: { setState: () => {} } } as never;
+    renderBar([file('1', 'report.pdf')], { onRename: vi.fn(), onCopyFile: vi.fn(), actions: [] });
+    fireEvent.contextMenu(await screen.findByTestId('attachment'), { clientX: 5, clientY: 5 });
+    const menu = await screen.findByRole('menu');
+    const labels = within(menu).getAllByRole('menuitem').map((item) => item.querySelector('[data-menu-label]')?.textContent);
+    expect(labels).toEqual(['open', 'save_as', 'rename_menu', 'copy']);
+  });
+});
+
+describe('as a bar below the message', () => {
+  const bar = () => document.querySelector('[data-attachment-bar]')!;
+
+  it('is folded at first and unfolds to every file', () => {
+    renderBar([file('1', 'a.pdf'), file('2', 'b.pdf')], { bar: true });
+    expect(screen.queryAllByTestId('attachment')).toHaveLength(0);
+    fireEvent.click(bar().querySelector('[data-attachment-bar-toggle]')!);
+    expect(screen.getAllByTestId('attachment')).toHaveLength(2);
+    expect(bar().getAttribute('data-attachment-bar')).toBe('open');
+  });
+
+  it('names a single file and saves it alone, all of several together', () => {
+    const one = renderBar([file('1', 'report.pdf')], { bar: true });
+    expect(bar().querySelector('[data-attachment-bar-name]')?.textContent).toBe('report.pdf');
+    fireEvent.click(bar().querySelector('[data-attachment-bar-save]')!);
+    expect(one.onDownload).toHaveBeenCalledWith(one.attachments[0]);
+    cleanup();
+    const two = renderBar([file('1', 'a.pdf'), file('2', 'b.pdf')], { bar: true });
+    fireEvent.click(bar().querySelector('[data-attachment-bar-save]')!);
+    expect(two.onDownloadAll).toHaveBeenCalledTimes(1);
+  });
+
+  it('has nothing to save while downloads are off', () => {
+    renderBar([file('1', 'report.pdf')], { bar: true, downloadsOff: true });
+    expect(bar().querySelector('[data-attachment-bar-save]')).toBeNull();
   });
 });

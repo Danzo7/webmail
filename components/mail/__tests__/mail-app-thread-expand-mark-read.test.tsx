@@ -1,13 +1,12 @@
 import React from 'react';
 import { act, fireEvent, render } from '@testing-library/react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Email, Mailbox } from '@/lib/jmap/types';
 import { useAuthStore } from '@/stores/auth-store';
 import { useEmailStore } from '@/stores/email-store';
 import { useSettingsStore } from '@/stores/settings-store';
-import { usePluginStore } from '@/stores/plugin-store';
-import { useThemeStore } from '@/stores/theme-store';
 import { DEFAULT_SEARCH_FILTERS } from '@/lib/jmap/search-utils';
+import { stubAppStart } from './helpers/app-start';
 
 // The `x` shortcut expands the selected conversation and marks it read. It has
 // to follow markAsReadDelay like the reading pane, and a delayed mark must not
@@ -45,6 +44,10 @@ vi.mock('@/components/email/email-list', () => ({ EmailList: () => <div>message 
 
 const { MailApp } = await import('../mail-app');
 
+// Advancing the read timer also starts the reader and preview preloads.
+// Let their imports finish before jsdom tears down the document.
+afterAll(() => vi.dynamicImportSettled());
+
 const inbox = { id: 'inbox', name: 'Inbox', role: 'inbox' } as Mailbox;
 const mail = (id: string, threadId: string, seen: boolean, time: string): Email => ({
   id, threadId, mailboxIds: { inbox: true }, keywords: seen ? { $seen: true } : {}, size: 1,
@@ -64,10 +67,7 @@ let client: {
 };
 
 beforeEach(() => {
-  vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('Unexpected network request')));
-  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
-  usePluginStore.setState({ initializePlugins: vi.fn().mockResolvedValue(undefined) });
-  useThemeStore.setState({ syncServerThemes: vi.fn().mockResolvedValue(undefined) });
+  stubAppStart();
   client = {
     getAccountId: () => 'acc', getUsername: () => 'me@example.com',
     getSieveAccountId: () => null, hasDelayedSend: () => false, getSession: () => null,

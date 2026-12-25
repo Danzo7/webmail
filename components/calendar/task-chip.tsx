@@ -1,7 +1,8 @@
 "use client";
 
+import { createContext, useContext } from "react";
 import { useTranslations } from "next-intl";
-import { cn } from "@/lib/utils";
+import { cn } from "@/lib/cn";
 import { Check } from "@/components/icons";
 import type { Calendar, CalendarTask } from "@/lib/jmap/types";
 import { useCvdColor } from "@/hooks/use-cvd-color";
@@ -18,6 +19,9 @@ interface CalendarTaskChipProps {
   className?: string;
 }
 
+/** The task menu of the calendar around the chips (useTaskMenu): the handlers for one task. */
+export const TaskChipMenuContext = createContext<((task: CalendarTask) => React.HTMLAttributes<HTMLElement>) | null>(null);
+
 /**
  * A task on its due day in the month and week grids (#1107). The circle
  * toggles completion; the title opens the task in the editor.
@@ -25,6 +29,7 @@ interface CalendarTaskChipProps {
 export function CalendarTaskChip({ task, calendar, onToggleComplete, onSelect, touch = false, tabbable = true, className }: CalendarTaskChipProps) {
   const t = useTranslations("calendar");
   const paint = useCvdColor();
+  const menuTarget = useContext(TaskChipMenuContext);
   const isCompleted = task.progress === "completed";
   const color = paint(calendar?.color || "#3b82f6");
   const title = task.title || t("tasks.no_title");
@@ -32,9 +37,10 @@ export function CalendarTaskChip({ task, calendar, onToggleComplete, onSelect, t
   return (
     <div
       data-calendar-task={task.id}
+      {...menuTarget?.(task)}
       className={cn(
-        "start-bar ps-[3px] rounded font-medium flex items-center overflow-hidden",
-        touch ? "min-h-11 text-xs" : "h-full text-[0.625rem]",
+        "start-bar ps-[3px] rounded-xs font-medium flex items-center overflow-hidden",
+        touch ? "min-h-11 text-xs" : "h-full text-3xs",
         className,
       )}
       style={{ backgroundColor: `${color}20`, "--start-bar": color } as React.CSSProperties}

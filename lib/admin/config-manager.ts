@@ -1,4 +1,5 @@
-import { readFile, writeFile, rename, stat } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
+import { writeJsonAtomic } from '@/lib/fs/atomic-json';
 import { configureLogger, logger } from '@/lib/logger';
 import { readFileEnv } from '@/lib/read-file-env';
 import { CONFIG_ENV_MAP, DEFAULT_FEATURE_GATES, DEFAULT_POLICY, DEFAULT_THEME_POLICY, type SettingsPolicy } from './types';
@@ -9,7 +10,8 @@ import { sanitizePolicyDefaults } from './policy-defaults';
 import { sanitizeOrganisationPolicy } from './organisation-policy';
 import { sanitizeRestrictions, sanitizeScopes } from './policy-scopes';
 import { versionOf } from '@/lib/shared-store/keys';
-import { serializeLocal } from '@/lib/shared-store/local';
+import { withLocalFileLock } from '@/lib/shared-store/local';
+import type { HeldLock } from '@/lib/shared-store/file-lock';
 import { isSharedMode, type StoredDoc } from '@/lib/shared-store';
 import { announceChange, onSharedChange } from '@/lib/shared-store/changes';
 import { adminConfigDocs } from './admin-store';
@@ -24,10 +26,6 @@ function parseEnvValue(value: string, type: string): unknown {
       } catch {
         return null;
       }
-    case 'string':
-    case 'url':
-    case 'enum':
-      return value;
     default:
       return value;
   }
@@ -68,10 +66,6 @@ export function isPolicyConflict(error: unknown): error is PolicyConflictError {
   return error instanceof Error && error.name === 'PolicyConflictError';
 }
 
-/** Policy writes in this process, one after another, so a version check and its write can't interleave. */
-const POLICY_WRITE_QUEUE = 'admin-config\0policy.json';
-/** Config read-modify-writes (updateAdminConfig) in this process, one after another. */
-const CONFIG_WRITE_QUEUE = 'admin-config\0config.json';
 
 interface ParsedDoc {
   /** null when the stored document doesn't parse (shared mode). */
@@ -115,7 +109,7 @@ async function fileStamp(filename: string): Promise<string | null> {
 
 class ConfigManager {
   private adminConfig: Record<string, unknown> = {};
-  private policyCache: SettingsPolicy = { ...DEFAULT_POLICY };
+  private policyCache: SettingsPolicy = ConfigManager.completePolicy({});
   /** Version of the stored policy the cache came from; null while none is stored. */
   private policyVersion: string | null = null;
   private loaded = false;
@@ -160,7 +154,7 @@ class ConfigManager {
   private applyPolicyDoc(policy: ParsedDoc | null): void {
     this.policyCache = policy?.data
       ? ConfigManager.completePolicy(policy.data as Partial<SettingsPolicy>)
-      : { ...DEFAULT_POLICY };
+      : ConfigManager.completePolicy({});
     this.policyVersion = policy?.version ?? null;
   }
 
@@ -345,36 +339,36 @@ class ConfigManager {
     return ConfigManager.resolve(this.adminConfig, key, defaultValue);
   }
 
+  /** The value `key` has once its admin override is removed: env var > default. */
+  getWithoutOverride<T>(key: string): T {
+    const { [key]: _override, ...rest } = this.adminConfig;
+    void _override;
+    return ConfigManager.resolve(rest, key);
+  }
+
   /** A value as get() reads it, from the admin overrides in `adminConfig`. */
   private static resolve<T>(adminConfig: Record<string, unknown>, key: string, defaultValue?: T): T {
-    // Admin override (highest priority)
+    const { value, source } = ConfigManager.resolveWithSource(adminConfig, key);
+    return (source === 'default' && defaultValue !== undefined ? defaultValue : value) as T;
+  }
+
+  /** The value of `key` and the layer it comes from: admin override > env var > default. */
+  private static resolveWithSource(adminConfig: Record<string, unknown>, key: string): { value: unknown; source: 'admin' | 'env' | 'default' } {
+    if (key in adminConfig) return { value: adminConfig[key], source: 'admin' };
     const mapping = CONFIG_ENV_MAP[key];
-    if (key in adminConfig) {
-      return adminConfig[key] as T;
-    } else if (mapping && mapping.fileKey && mapping.fileKey in adminConfig) {
+    if (!mapping) return { value: undefined, source: 'default' };
+    // A secret file that can't be read counts as not set.
+    if (mapping.fileKey && mapping.fileKey in adminConfig) {
       const fileVal = readFileEnv(<string | undefined>adminConfig[mapping.fileKey]);
-      if (fileVal !== null) {
-        return parseEnvValue(fileVal, mapping.type) as T;
-      }
+      if (fileVal !== null) return { value: parseEnvValue(fileVal, mapping.type), source: 'admin' };
     }
-
-    // Environment variable
-    if (mapping) {
-      const envVal = mapping.envVar ? process.env[mapping.envVar] : undefined;
-      if (envVal !== undefined) {
-        return parseEnvValue(envVal, mapping.type) as T;
-      }
-      if (mapping.fileEnvVar) {
-        const fileVal = readFileEnv(process.env[mapping.fileEnvVar]);
-        if (fileVal !== null) {
-          return parseEnvValue(fileVal, mapping.type) as T;
-        }
-      }
-      if (defaultValue !== undefined) return defaultValue;
-      return mapping.defaultValue as T;
+    const envVal = mapping.envVar ? process.env[mapping.envVar] : undefined;
+    if (envVal !== undefined) return { value: parseEnvValue(envVal, mapping.type), source: 'env' };
+    if (mapping.fileEnvVar) {
+      const fileVal = readFileEnv(process.env[mapping.fileEnvVar]);
+      if (fileVal !== null) return { value: parseEnvValue(fileVal, mapping.type), source: 'env' };
     }
-
-    return defaultValue as T;
+    return { value: mapping.defaultValue, source: 'default' };
   }
 
   /**
@@ -394,32 +388,8 @@ class ConfigManager {
   getAllWithSources(): Record<string, { value: unknown; source: 'admin' | 'env' | 'default' }> {
     void this.checkForChanges();
     const result: Record<string, { value: unknown; source: 'admin' | 'env' | 'default' }> = {};
-    for (const [key, mapping] of Object.entries(CONFIG_ENV_MAP)) {
-      if (key in this.adminConfig) {
-        result[key] = { value: this.adminConfig[key], source: 'admin' };
-      } else if (mapping.fileKey && mapping.fileKey in this.adminConfig) {
-        const fileVal = readFileEnv(<string | undefined>this.adminConfig[mapping.fileKey]);
-        if (fileVal !== null) {
-          result[key] = { value: parseEnvValue(fileVal, mapping.type), source: 'admin' };
-          continue;
-        }
-
-        result[key] = { value: mapping.defaultValue, source: 'default' };
-      } else {
-        const envVal = mapping.envVar ? process.env[mapping.envVar] : undefined;
-        if (envVal !== undefined) {
-          result[key] = { value: parseEnvValue(envVal, mapping.type), source: 'env' };
-          continue;
-        }
-        if (mapping.fileEnvVar) {
-          const fileVal = readFileEnv(process.env[mapping.fileEnvVar]);
-          if (fileVal !== null) {
-            result[key] = { value: parseEnvValue(fileVal, mapping.type), source: 'env' };
-            continue;
-          }
-        }
-        result[key] = { value: mapping.defaultValue, source: 'default' };
-      }
+    for (const key of Object.keys(CONFIG_ENV_MAP)) {
+      result[key] = ConfigManager.resolveWithSource(this.adminConfig, key);
     }
     return result;
   }
@@ -435,11 +405,13 @@ class ConfigManager {
       });
     }
     // Start from what is on disk, so a save here doesn't undo a change another
-    // replica saved a moment ago. Same before every write below.
-    await this.reloadIfChanged();
-    Object.assign(this.adminConfig, updates);
-    await this.writeJsonFile('config.json', this.adminConfig);
-    this.applyLoggerSettings();
+    // replica saved a moment ago, and take the change over only once it is
+    // written. Same for every write below.
+    await this.lockedWrite('config.json', async (lock) => {
+      await this.reloadIfChanged();
+      await this.saveConfig({ ...this.adminConfig, ...updates }, lock);
+      this.applyLoggerSettings();
+    });
   }
 
   /**
@@ -461,12 +433,11 @@ class ConfigManager {
       });
       return stored;
     }
-    return serializeLocal(CONFIG_WRITE_QUEUE, async () => {
+    return this.lockedWrite('config.json', async (lock) => {
       await this.reloadIfChanged();
       stored = change(ConfigManager.resolve(this.adminConfig, key, defaultValue));
       if (stored === undefined) return undefined;
-      this.adminConfig[key] = stored;
-      await this.writeJsonFile('config.json', this.adminConfig);
+      await this.saveConfig({ ...this.adminConfig, [key]: stored }, lock);
       this.applyLoggerSettings();
       return stored;
     });
@@ -482,10 +453,13 @@ class ConfigManager {
         delete config[key];
       });
     }
-    await this.reloadIfChanged();
-    delete this.adminConfig[key];
-    await this.writeJsonFile('config.json', this.adminConfig);
-    this.applyLoggerSettings();
+    await this.lockedWrite('config.json', async (lock) => {
+      await this.reloadIfChanged();
+      const next = { ...this.adminConfig };
+      delete next[key];
+      await this.saveConfig(next, lock);
+      this.applyLoggerSettings();
+    });
   }
 
   /**
@@ -508,9 +482,10 @@ class ConfigManager {
         config.setupComplete = true;
       });
     }
-    await this.reloadIfChanged();
-    this.adminConfig.setupComplete = true;
-    await this.writeJsonFile('config.json', this.adminConfig);
+    await this.lockedWrite('config.json', async (lock) => {
+      await this.reloadIfChanged();
+      await this.saveConfig({ ...this.adminConfig, setupComplete: true }, lock);
+    });
   }
 
   /**
@@ -547,15 +522,20 @@ class ConfigManager {
    */
   async setPolicy(policy: SettingsPolicy, options: { ifVersion?: string } = {}): Promise<string> {
     assertWritable('update settings policy');
+    if (process.env.ADMIN_POLICY_HISTORY === 'true') {
+      const { checkpointPolicy } = await import('./policy-history');
+      const version = await checkpointPolicy(options.ifVersion);
+      if (version === null) throw new PolicyConflictError();
+      options = { ...options, ifVersion: version };
+    }
     if (this.usesStore()) return this.setSharedPolicy(policy, options.ifVersion);
-    return serializeLocal(POLICY_WRITE_QUEUE, async () => {
+    return this.lockedWrite('policy.json', async (lock) => {
       if (options.ifVersion !== undefined) {
         // Compare with what is on disk now, not with what this process saw last.
         await this.reloadIfChanged();
         if (options.ifVersion !== this.getPolicyVersion()) throw new PolicyConflictError();
       }
-      this.policyCache = ConfigManager.completePolicy(policy);
-      await this.writeJsonFile('policy.json', this.policyCache as unknown as Record<string, unknown>);
+      await this.savePolicy(ConfigManager.completePolicy(policy), lock);
       return this.getPolicyVersion();
     });
   }
@@ -568,13 +548,12 @@ class ConfigManager {
   async updatePolicy(change: (current: SettingsPolicy) => SettingsPolicy | undefined): Promise<void> {
     assertWritable('update settings policy');
     if (this.usesStore()) return this.updateSharedPolicy(change);
-    await serializeLocal(POLICY_WRITE_QUEUE, async () => {
+    await this.lockedWrite('policy.json', async (lock) => {
       // Change what is on disk now, not what this process saw last.
       await this.reloadIfChanged();
       const next = change(this.policyCache);
       if (next === undefined) return;
-      this.policyCache = ConfigManager.completePolicy(next);
-      await this.writeJsonFile('policy.json', this.policyCache as unknown as Record<string, unknown>);
+      await this.savePolicy(ConfigManager.completePolicy(next), lock);
     });
   }
 
@@ -628,7 +607,11 @@ class ConfigManager {
       ...policy,
       restrictions: { ...(policy.restrictions || {}) },
       defaults: { ...(policy.defaults || {}) },
-      features: { ...DEFAULT_FEATURE_GATES, ...(policy.features || {}) },
+      features: {
+        ...DEFAULT_FEATURE_GATES,
+        subAddressingEnabled: process.env.SUB_ADDRESSING_ENABLED !== 'false',
+        ...policy.features,
+      },
       themePolicy: { ...DEFAULT_THEME_POLICY, ...(policy.themePolicy || {}) },
     });
   }
@@ -637,11 +620,13 @@ class ConfigManager {
    * Migrates deprecated feature gates forward. The standalone "All Mail" view
    * (`allMailViewEnabled`) was folded into the unified "All mail" entry, so an
    * admin who enabled it keeps that entry available via `crossAllViewEnabled`.
-   * Idempotent - safe to run on every load.
+   * The old gate is cleared with it: the policy page saves the policy this
+   * returns, and turning "All mail" off there must stay.
    */
   private static normalizePolicy(policy: SettingsPolicy): SettingsPolicy {
     if (policy.features.allMailViewEnabled) {
       policy.features.crossAllViewEnabled = true;
+      policy.features.allMailViewEnabled = false;
     }
     // Users pick a relay from this list, so half-filled or malformed entries
     // must never reach them as a selectable option.
@@ -662,6 +647,9 @@ class ConfigManager {
     policy.restrictions = sanitizeRestrictions(policy.restrictions);
     policy.organisation = sanitizeOrganisationPolicy(policy.organisation);
     policy.scopes = sanitizeScopes(policy.scopes);
+    // Every policy.json saved by 1.22 and older carries an approvedPlugins list
+    // nothing reads; approvals are per package (lib/admin/plugin-approvals.ts).
+    delete (policy as { approvedPlugins?: unknown }).approvedPlugins;
     policy.directorySameDomainOnly = policy.directorySameDomainOnly === true;
     policy.directoryHiddenLocalparts = [...new Set(
       (Array.isArray(policy.directoryHiddenLocalparts) ? policy.directoryHiddenLocalparts : [])
@@ -689,14 +677,6 @@ class ConfigManager {
     if (policy.defaults) delete policy.defaults.sessionTimeout;
   }
 
-  /**
-   * Reload config from disk now. Changes on disk are also picked up on their
-   * own within CHANGE_CHECK_INTERVAL_MS (see checkForChanges).
-   */
-  async reload(): Promise<void> {
-    await this.load();
-  }
-
   private async readJsonFile(filename: string): Promise<ParsedDoc | null> {
     try {
       return await this.readJsonFileOrThrow(filename);
@@ -716,14 +696,34 @@ class ConfigManager {
     }
   }
 
-  private async writeJsonFile(filename: WatchedFile, data: Record<string, unknown>): Promise<void> {
+  /**
+   * Local mode: a read-modify-write of config.json or policy.json, one at a
+   * time here and against the other container on the same volume during an
+   * update (#2256).
+   */
+  private lockedWrite<T>(filename: WatchedFile, task: (lock: HeldLock) => Promise<T>): Promise<T> {
+    return withLocalFileLock(getConfigPath(filename), async (lock) => {
+      // Before anything changes in memory: on a volume mounted read-only the save fails here.
+      await lock.check();
+      return task(lock);
+    });
+  }
+
+  private async saveConfig(next: Record<string, unknown>, lock: HeldLock): Promise<void> {
+    await this.writeJsonFile('config.json', next, lock);
+    this.adminConfig = next;
+  }
+
+  private async savePolicy(next: SettingsPolicy, lock: HeldLock): Promise<void> {
+    await this.writeJsonFile('policy.json', next as unknown as Record<string, unknown>, lock);
+    this.policyCache = next;
+  }
+
+  private async writeJsonFile(filename: WatchedFile, data: Record<string, unknown>, lock: HeldLock): Promise<void> {
     await ensureConfigDir();
-    const targetPath = getConfigPath(filename);
-    const tmpPath = targetPath + '.tmp';
-    const text = JSON.stringify(data, null, 2);
+    await lock.check();
     // Owner-only: config.json carries the session secret and OAuth client secrets.
-    await writeFile(tmpPath, text, { encoding: 'utf-8', mode: 0o600 });
-    await rename(tmpPath, targetPath);
+    const text = await writeJsonAtomic(getConfigPath(filename), data, 0o600);
     if (filename === 'policy.json') this.policyVersion = versionOf(Buffer.from(text, 'utf-8'));
     // Our own write is not a change to pick up.
     this.fileStamps[filename] = await fileStamp(filename);

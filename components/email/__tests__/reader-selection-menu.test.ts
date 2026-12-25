@@ -1,18 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { uiHooks } from '@/lib/plugin-hooks';
 import { bodyMenuPoint, selectedTextIn, watchBodySelection, watchElementSelection } from '../reader-selection-menu';
+import { bodyFrame } from './helpers/body-frame';
 
 // Selected text inside a message body, for plugins. An HTML body is a
 // sandboxed iframe: its selection never reaches the page's selectionchange,
 // so the body document itself is watched.
-
-function bodyFrame(html: string) {
-  const iframe = document.createElement('iframe');
-  document.body.appendChild(iframe);
-  const doc = iframe.contentDocument!;
-  doc.body.innerHTML = html;
-  return { iframe, doc };
-}
 
 function selectAll(doc: Document, el: Element) {
   const range = doc.createRange();
@@ -88,6 +81,22 @@ describe('watchBodySelection', () => {
     const declined = new MouseEvent('contextmenu', { clientX: 10, clientY: 20, cancelable: true, bubbles: true });
     doc.dispatchEvent(declined);
     expect(declined.defaultPrevented).toBe(false);
+  });
+
+  it('places a keyboard menu under the focused link in a scaled frame without a selection', () => {
+    const { iframe, doc } = bodyFrame('<a href="/open-link#token" data-bulwark-href="https://site.example/a">web</a>');
+    const link = doc.querySelector('a')!;
+    iframe.getBoundingClientRect = () => new DOMRect(100, 50, 300, 400);
+    link.getBoundingClientRect = () => new DOMRect(80, 120, 100, 30);
+    Object.defineProperty(doc.documentElement, 'clientWidth', { value: 600, configurable: true });
+    const onContextMenu = vi.fn().mockReturnValue(true);
+    watchBodySelection(doc, iframe, { emailId: 'e1', onContextMenu });
+    link.focus();
+    doc.getSelection()!.removeAllRanges();
+    link.dispatchEvent(new MouseEvent('contextmenu', { cancelable: true, bubbles: true }));
+    expect(onContextMenu).toHaveBeenCalledWith({ x: 140, y: 125 }, '', {
+      address: 'https://site.example/a', gated: '/open-link#token',
+    });
   });
 
   it('scales the point when the body was shrunk to fit a narrow screen', () => {

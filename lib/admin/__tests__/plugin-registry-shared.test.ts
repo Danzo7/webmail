@@ -131,6 +131,19 @@ describe('plugins in the shared store', () => {
     expect(existsSync(localPluginsDir())).toBe(false);
   });
 
+  // The URL the client asks names the bundle's hash: those bytes never change,
+  // so the browser keeps them. Any other URL is revalidated as before.
+  it('lets the browser keep a bundle asked for by its hash', async () => {
+    const a = await otherReplica();
+    const code = 'module.exports = { kept: 1 }';
+    await install(a, code);
+    const hash = createHash('sha256').update(code).digest('hex');
+    const get = (query: string) => a.bundle.GET(new NextRequest(`http://localhost/api/admin/plugins/${MANIFEST.id}/bundle${query}`), { params: Promise.resolve({ id: MANIFEST.id }) });
+    expect((await get(`?v=${hash}`)).headers.get('cache-control')).toBe('private, max-age=31536000, immutable');
+    expect((await get('')).headers.get('cache-control')).toBe('private, no-cache, must-revalidate');
+    expect((await get(`?v=${'0'.repeat(64)}`)).headers.get('cache-control')).toBe('private, no-cache, must-revalidate');
+  });
+
   it('keeps serving a bundle it already served while the store is down', async () => {
     const a = await otherReplica();
     await install(a, 'module.exports = { cached: true }');
@@ -229,15 +242,13 @@ describe('lists while the store is down', () => {
   it('answer 503 on a replica that has no copy yet, not 500', async () => {
     store.down = true;
     const r = await otherReplica();
-    const history = await import('@/app/api/admin/extensions/[kind]/[id]/history/route');
     const publicList = await import('@/app/api/plugins/route');
     const responses = await Promise.all([
       r.plugins.GET(new NextRequest('http://localhost/api/admin/plugins')),
       r.themes.GET(new NextRequest('http://localhost/api/admin/themes')),
-      history.GET(new NextRequest('http://localhost/api/admin/extensions/plugin/demo-plugin/history'), { params: Promise.resolve({ kind: 'plugin', id: 'demo-plugin' }) }),
       publicList.GET(new NextRequest('http://localhost/api/plugins')),
     ]);
-    expect(responses.map((res) => res.status)).toEqual([503, 503, 503, 503]);
+    expect(responses.map((res) => res.status)).toEqual([503, 503, 503]);
   });
 });
 

@@ -1,6 +1,6 @@
 import type { ComposerDraftData } from "@/components/email/email-composer";
 import type { ParsedMailto } from "@/lib/protocol-handlers/mailto";
-import { plainTextToComposerBody } from "@/lib/email-composer-utils";
+import { plainTextToComposerBody } from "@/lib/text-to-paragraph-html";
 
 /**
  * The composer draft for an in-app mailto: request or a plugin's
@@ -31,5 +31,10 @@ export function mailtoComposerDraft(pending: ParsedMailto, plainTextMode: boolea
     ...(isHtml ? { plainTextMode: false } : {}),
     ...(pending.attachments?.length ? { attachments: pending.attachments } : {}),
     ...(pending.linkParams ? { linkParams: pending.linkParams } : {}),
+    // A link that answers a message (RFC 6068 In-Reply-To): the composer sends
+    // these as the threading headers, as for a re-opened reply draft (#1732).
+    ...(pending.inReplyTo?.length
+      ? { inReplyTo: pending.inReplyTo, references: pending.references ?? pending.inReplyTo }
+      : {}),
   };
 }

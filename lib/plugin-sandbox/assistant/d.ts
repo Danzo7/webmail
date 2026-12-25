@@ -13,10 +13,10 @@
 // it). Nothing here deletes, shares, makes a public link or moves a file to
 // another account: those calls don't exist.
 
-import type { InstalledPlugin, Permission } from '../../plugin-types';
+import type { InstalledPlugin } from '../../plugin-types';
+import type { ApiMethods } from '../api-method';
 import type { IJMAPClient } from '../../jmap/client-interface';
 import type { FileNode } from '../../jmap/types';
-import { NOT_MINE } from './not-mine';
 import type { AttachmentImageView, AttachmentTextView } from './b.types';
 import type {
   AreaHostFeaturesD, FileAttachResult, FileCreateResult, FileFindQuery, FileInfo,
@@ -25,39 +25,23 @@ import { useAuthStore } from '@/stores/auth-store';
 import { usePolicyStore } from '@/stores/policy-store';
 import { useFileStore } from '@/stores/file-store';
 import { fileNodeKind } from '@/lib/jmap/filenode-kind';
-import { TRASH_FOLDER_NAME, findTrashFolder, trashBatchName, trashSubtreeIds } from '@/lib/files-trash';
+import { TRASH_FOLDER_NAME, findTrashFolder, subtreeIds, trashBatchName, trashSubtreeIds } from '@/lib/files-trash';
 import { fileNameProblem, type FileNameProblem } from '@/lib/file-name-rules';
-import { invalidateFileSearchCache, pathOfNode } from '@/lib/global-search/providers/files';
+import { invalidateFileSearchCache, nodesById, pathOfNode } from '@/lib/global-search/providers/files';
 import { saveBlobsToFiles } from '@/lib/files-save';
 import { emailHooks, fileHooks } from '@/lib/plugin-hooks';
 import { fileToView } from '@/lib/plugin-projection';
-import { pluginHasPermission } from '../permissions';
+import { needPermission } from '../permissions';
 import { readNamedEmail } from '../host-api-mail';
 import { doComposeOpen } from '../host-api-compose';
 import { composerHandle } from '../composer-registry';
 import {
-  isPlainRecord, readBoolean, readId, readInteger, readObject, readString, sessionClient, withinRate,
+  readId, readInteger, readObject, readString, sessionClient, assertWithinRate, withinRate,
 } from '../host-api-input';
 // The readers (pdf.js, the Office reader) load only when a file is read.
 import { DEFAULT_TEXT_CHARS, MAX_TEXT_CHARS, MAX_TEXT_SOURCE_BYTES } from '@/lib/attachment-text/types';
-import { DEFAULT_IMAGE_SIDE, MAX_IMAGE_SIDE, MIN_IMAGE_SIDE, shrinkImage, toBase64 } from '@/lib/image-shrink';
-import { readPhotoExif } from '@/lib/exif';
-
-/** Method → permission, joined into PERM_PER_METHOD. Some also need a second one, checked in the method. */
-export const PERMS: Readonly<Record<string, Permission | null>> = {
-  'files.find': 'files:read',
-  'files.list': 'files:read',
-  'files.getText': 'files:read',
-  'files.getImage': 'files:read',
-  // And compose:write (an open draft) or compose:open (a new one).
-  'files.attach': 'files:read',
-  // And email:read.
-  'files.saveAttachments': 'files:write',
-  'files.create': 'files:write',
-  'files.createFolder': 'files:write',
-  'files.move': 'files:write',
-  'files.rename': 'files:write',
-};
+import { imageView, readImageOptions } from './b.image';
+import { isRecord } from '@/lib/is-record';
 
 /** How long a listing of the user's files serves files.find and files.list. */
 export const FILE_LISTING_TTL_MS = 60_000;
@@ -122,12 +106,12 @@ function visibleNodes(nodes: FileNode[]): FileNode[] {
 
 const isFolder = (node: FileNode) => fileNodeKind(node) === 'directory';
 
-function infoOf(node: FileNode, nodes: FileNode[]): FileInfo {
+function infoOf(node: FileNode, byId: ReadonlyMap<string, FileNode>): FileInfo {
   const folder = isFolder(node);
   return {
     id: node.id,
     name: node.name,
-    path: pathOfNode(nodes, node),
+    path: pathOfNode(byId, node),
     parentId: node.parentId ?? null,
     kind: folder ? 'folder' : 'file',
     mimeType: folder ? '' : (node.type || 'application/octet-stream'),
@@ -149,15 +133,9 @@ function needFiles(method: string): IJMAPClient {
   return client;
 }
 
-function needPermission(plugin: InstalledPlugin, method: string, permission: Permission): void {
-  if (!pluginHasPermission(plugin, permission)) throw new Error(`Plugin "${plugin.id}" lacks permission "${permission}"`);
-}
-
 /** Counts a change to Files against the plugin's limit, refusing past it. */
 function countWrite(method: string, plugin: InstalledPlugin): void {
-  if (!withinRate('files-write', plugin.id, MAX_FILE_WRITES_PER_MINUTE)) {
-    throw new Error(`${method}: at most ${MAX_FILE_WRITES_PER_MINUTE} changes to Files a minute`);
-  }
+  assertWithinRate(method, 'files-write', plugin.id, MAX_FILE_WRITES_PER_MINUTE, 'changes to Files a minute');
 }
 
 // ─── Kinds of files ───
@@ -218,16 +196,13 @@ export async function doFilesFind(_plugin: InstalledPlugin, queryArg?: unknown):
   const limit = query.limit === undefined ? DEFAULT_FIND_RESULTS : readInteger(query.limit, method, 'limit', 1, MAX_FIND_RESULTS);
   const client = needFiles(method);
   const all = await allNodes(client);
+  const byId = nodesById(all);
   const nodes = visibleNodes(all);
   let below: Set<string> | null = null;
   if (folderId !== null) {
     const folder = findNode(method, nodes, folderId);
     if (!isFolder(folder)) throw new Error(`${method}: "${folder.name}" is not a folder`);
-    below = new Set([folder.id]);
-    for (let grew = true; grew;) {
-      grew = false;
-      for (const n of nodes) if (n.parentId && below.has(n.parentId) && !below.has(n.id)) { below.add(n.id); grew = true; }
-    }
+    below = subtreeIds(nodes, [folder.id]);
     below.delete(folder.id);
   }
   const hits = nodes.filter((node) => {
@@ -236,13 +211,13 @@ export async function doFilesFind(_plugin: InstalledPlugin, queryArg?: unknown):
     if (after !== null && modifiedAt(node) < after) return false;
     if (before !== null && modifiedAt(node) >= before) return false;
     if (words.length) {
-      const hay = `${node.name} ${pathOfNode(all, node)}`.toLowerCase();
+      const hay = `${node.name} ${pathOfNode(byId, node)}`.toLowerCase();
       if (!words.every((w) => hay.includes(w))) return false;
     }
     return true;
   });
   hits.sort((a, b) => modifiedAt(b) - modifiedAt(a));
-  return hits.slice(0, limit).map((n) => infoOf(n, all));
+  return hits.slice(0, limit).map((n) => infoOf(n, byId));
 }
 
 /** What a folder holds (folders first, then by name); without a folder, the top of the user's drive and what others shared with them. */
@@ -251,6 +226,7 @@ export async function doFilesList(_plugin: InstalledPlugin, folderArg?: unknown)
   const folderId = folderArg === undefined || folderArg === null ? null : readId(folderArg, method, 'folderId');
   const client = needFiles(method);
   const all = await allNodes(client);
+  const byId = nodesById(all);
   const nodes = visibleNodes(all);
   let entries: FileNode[];
   if (folderId === null) {
@@ -265,7 +241,7 @@ export async function doFilesList(_plugin: InstalledPlugin, folderArg?: unknown)
     entries = nodes.filter((n) => n.parentId === folder.id);
   }
   entries.sort((a, b) => Number(isFolder(b)) - Number(isFolder(a)) || a.name.localeCompare(b.name));
-  return entries.slice(0, MAX_LIST_ENTRIES).map((n) => infoOf(n, all));
+  return entries.slice(0, MAX_LIST_ENTRIES).map((n) => infoOf(n, byId));
 }
 
 async function readableFile(method: string, plugin: InstalledPlugin, fileArg: unknown): Promise<{ client: IJMAPClient; node: FileNode }> {
@@ -308,37 +284,18 @@ export async function doFilesGetText(plugin: InstalledPlugin, fileArg: unknown, 
   return { ...base, size: data.byteLength, ...result };
 }
 
-const IMAGE_NAME = /\.(jpe?g|png|gif|webp|bmp|avif|heic|heif|tiff?)$/i;
-
-/** A picture the browser can draw; SVG is left out (it can load remote content). */
-function isRasterImage(name: string, type: string): boolean {
-  const mediaType = type.split(';')[0].trim().toLowerCase();
-  if (mediaType === 'image/svg+xml' || /\.svgz?$/i.test(name)) return false;
-  return mediaType.startsWith('image/') || IMAGE_NAME.test(name);
-}
-
 /** A picture file, shrunk in the app as api.email.getAttachmentImage does (see AttachmentImageView). */
 export async function doFilesGetImage(plugin: InstalledPlugin, fileArg: unknown, optionsArg?: unknown): Promise<AttachmentImageView> {
   const method = 'files.getImage';
   readId(fileArg, method, 'fileId');
   const opts = readObject(optionsArg, method, 'options', ['maxSide', 'exif'], true);
-  const maxSide = opts.maxSide === undefined ? DEFAULT_IMAGE_SIDE : readInteger(opts.maxSide, method, 'maxSide', MIN_IMAGE_SIDE, MAX_IMAGE_SIDE);
-  const wantExif = opts.exif === undefined ? false : readBoolean(opts.exif, method, 'exif');
+  const image = readImageOptions(method, opts);
   const { client, node } = await readableFile(method, plugin, fileArg);
-  const name = node.name || 'image';
-  const sourceType = node.type || 'application/octet-stream';
-  const answer = (status: AttachmentImageView['status'], width = 0, height = 0): AttachmentImageView => ({ name, type: sourceType, width, height, data: '', status });
-  if (!isRasterImage(name, sourceType)) return answer('unsupported');
-  if ((node.size || 0) > MAX_TEXT_SOURCE_BYTES) return answer('too_big');
-  const data = await fetchNode(client, node);
-  if (!data) return answer('too_big');
-  const shrunk = await shrinkImage(new Blob([data], { type: sourceType }), { maxSide });
-  if (shrunk.status !== 'ok' || !shrunk.bytes || !shrunk.type) return answer(shrunk.status === 'ok' ? 'failed' : shrunk.status, shrunk.width, shrunk.height);
-  const exif = wantExif ? readPhotoExif(data) : null;
-  return {
-    name, type: shrunk.type, width: shrunk.width ?? 0, height: shrunk.height ?? 0, data: toBase64(shrunk.bytes), status: 'ok',
-    ...(exif && Object.keys(exif).length ? { exif } : {}),
-  };
+  return imageView(
+    { name: node.name || 'image', type: node.type || 'application/octet-stream', size: node.size || 0 },
+    image,
+    () => fetchNode(client, node),
+  );
 }
 
 // ─── Attaching ───
@@ -362,10 +319,10 @@ function readFileIds(method: string, value: unknown): string[] {
 export async function doFilesAttach(plugin: InstalledPlugin, idsArg: unknown, targetArg: unknown): Promise<FileAttachResult> {
   const method = 'files.attach';
   const ids = readFileIds(method, idsArg);
-  if (!isPlainRecord(targetArg)) throw new Error(`${method}: say where: { composerId } or { newDraft }`);
+  if (!isRecord(targetArg)) throw new Error(`${method}: say where: { composerId } or { newDraft }`);
   const target = readObject(targetArg, method, 'target', ['composerId', 'newDraft']);
   if ((target.composerId === undefined) === (target.newDraft === undefined)) throw new Error(`${method}: give either composerId or newDraft`);
-  needPermission(plugin, method, target.composerId !== undefined ? 'compose:write' : 'compose:open');
+  needPermission(plugin, target.composerId !== undefined ? 'compose:write' : 'compose:open');
   const client = needFiles(method);
   if (!withinRate(method, plugin.id, MAX_FILES_AT_ONCE)) throw new Error(`${method}: at most ${MAX_FILES_AT_ONCE} times a minute`);
   const nodes = visibleNodes(await allNodes(client));
@@ -464,7 +421,7 @@ function ownFolder(method: string, drive: OwnDrive, id: string | null): FileNode
   return folder;
 }
 
-const pathOf = (drive: OwnDrive, folder: FileNode | null) => (folder ? (pathOfNode(drive.nodes, folder) === '/' ? `/${folder.name}` : `${pathOfNode(drive.nodes, folder)}/${folder.name}`) : '/');
+const pathOf = (drive: OwnDrive, folder: FileNode | null) => (folder ? (pathOfNode(drive.byId, folder) === '/' ? `/${folder.name}` : `${pathOfNode(drive.byId, folder)}/${folder.name}`) : '/');
 
 function readFolderId(method: string, value: unknown, field = 'folderId'): string | null {
   return value === undefined || value === null ? null : readId(value, method, field);
@@ -510,7 +467,7 @@ const STOPPED = 'another plugin stopped this';
  */
 export async function doFilesSaveAttachments(plugin: InstalledPlugin, emailArg: unknown, blobsArg: unknown, folderArg?: unknown, optionsArg?: unknown): Promise<{ saved: FileInfo[]; stopped: string[] }> {
   const method = 'files.saveAttachments';
-  needPermission(plugin, method, 'email:read');
+  needPermission(plugin, 'email:read');
   const emailId = readId(emailArg, method, 'emailId');
   if (!Array.isArray(blobsArg) || blobsArg.length === 0) throw new Error(`${method}: blobIds must be a list of attachment blob ids`);
   if (blobsArg.length > MAX_FILES_AT_ONCE) throw new Error(`${method}: at most ${MAX_FILES_AT_ONCE} attachments at once`);
@@ -534,7 +491,7 @@ export async function doFilesSaveAttachments(plugin: InstalledPlugin, emailArg: 
   });
   if (saved.length) afterWrite();
   return {
-    saved: saved.map((node) => ({ ...infoOf(node, drive.nodes), path, parentId: folder?.id ?? null, size: node.size || 0 })),
+    saved: saved.map((node) => ({ ...infoOf(node, drive.byId), path, parentId: folder?.id ?? null, size: node.size || 0 })),
     stopped,
   };
 }
@@ -583,7 +540,7 @@ export async function doFilesCreate(plugin: InstalledPlugin, inputArg: unknown):
     const replaced: FileNode = { ...node, blobId: uploaded.blobId, size: uploaded.size ?? file.size, modified: now };
     void fileHooks.onAfterFileUpload.emit(fileToView(replaced, path));
     afterWrite();
-    return { file: infoOf(replaced, drive.nodes), kept: { trashFolder: TRASH_FOLDER_NAME, name: kept.name } };
+    return { file: infoOf(replaced, drive.byId), kept: { trashFolder: TRASH_FOLDER_NAME, name: kept.name } };
   }
 
   const name = readNewName(method, client, input.name);
@@ -596,7 +553,7 @@ export async function doFilesCreate(plugin: InstalledPlugin, inputArg: unknown):
   const node = await client.createFileNode(name, uploaded.blobId, type, uploaded.size ?? file.size, folder?.id ?? null);
   void fileHooks.onAfterFileUpload.emit(fileToView(node, path));
   afterWrite();
-  return { file: { ...infoOf(node, drive.nodes), path, parentId: folder?.id ?? null, size: node.size || uploaded.size || file.size, mimeType: type } };
+  return { file: { ...infoOf(node, drive.byId), path, parentId: folder?.id ?? null, size: node.size || uploaded.size || file.size, mimeType: type } };
 }
 
 /** A new folder in the user's own drive; a name that is taken becomes "name (2)". */
@@ -618,7 +575,7 @@ export async function doFilesCreateFolder(plugin: InstalledPlugin, inputArg: unk
   const created = await drive.client.createFileDirectory(name, parent?.id ?? null);
   void fileHooks.onDirectoryCreate.emit(fileToView(created, path));
   afterWrite();
-  return { ...infoOf(created, drive.nodes), path, parentId: parent?.id ?? null, kind: 'folder', mimeType: '', size: 0 };
+  return { ...infoOf(created, drive.byId), path, parentId: parent?.id ?? null, kind: 'folder', mimeType: '', size: 0 };
 }
 
 /**
@@ -650,7 +607,7 @@ export async function doFilesMove(plugin: InstalledPlugin, fileArg: unknown, fol
   // As the Files store reports a move: the item as it was, from where it was.
   void fileHooks.onFileMove.emit({ files: [fileToView(node, fromPath)], toPath });
   afterWrite();
-  return { file: { ...infoOf(node, drive.nodes), path: toPath, parentId: target?.id ?? null }, previousFolderId: from };
+  return { file: { ...infoOf(node, drive.byId), path: toPath, parentId: target?.id ?? null }, previousFolderId: from };
 }
 
 /** Rename a file or folder of the user's own drive. `previousName` is for an Undo. */
@@ -671,25 +628,24 @@ export async function doFilesRename(plugin: InstalledPlugin, fileArg: unknown, n
   await drive.client.updateFileNode(node.id, { name });
   void fileHooks.onFileRename.emit({ file: { ...view, name }, previousName: node.name });
   afterWrite();
-  return { file: { ...infoOf({ ...node, name }, drive.nodes), path }, previousName: node.name };
+  return { file: { ...infoOf({ ...node, name }, drive.byId), path }, previousName: node.name };
 }
 
-/** Runs a method of this area; NOT_MINE for any other. */
-export async function dispatch(plugin: InstalledPlugin, method: string, args: unknown[]): Promise<unknown> {
-  switch (method) {
-    case 'files.find': return doFilesFind(plugin, args[0]);
-    case 'files.list': return doFilesList(plugin, args[0]);
-    case 'files.getText': return doFilesGetText(plugin, args[0], args[1]);
-    case 'files.getImage': return doFilesGetImage(plugin, args[0], args[1]);
-    case 'files.attach': return doFilesAttach(plugin, args[0], args[1]);
-    case 'files.saveAttachments': return doFilesSaveAttachments(plugin, args[0], args[1], args[2], args[3]);
-    case 'files.create': return doFilesCreate(plugin, args[0]);
-    case 'files.createFolder': return doFilesCreateFolder(plugin, args[0]);
-    case 'files.move': return doFilesMove(plugin, args[0], args[1]);
-    case 'files.rename': return doFilesRename(plugin, args[0], args[1]);
-    default: return NOT_MINE;
-  }
-}
+/** This area's methods, joined into the host's method list. Some also need a second permission, checked in the method. */
+export const METHODS: ApiMethods = {
+  'files.find': { permission: 'files:read', run: (plugin, args) => doFilesFind(plugin, args[0]) },
+  'files.list': { permission: 'files:read', run: (plugin, args) => doFilesList(plugin, args[0]) },
+  'files.getText': { permission: 'files:read', run: (plugin, args) => doFilesGetText(plugin, args[0], args[1]) },
+  'files.getImage': { permission: 'files:read', run: (plugin, args) => doFilesGetImage(plugin, args[0], args[1]) },
+  // And compose:write (an open draft) or compose:open (a new one).
+  'files.attach': { permission: 'files:read', run: (plugin, args) => doFilesAttach(plugin, args[0], args[1]) },
+  // And email:read.
+  'files.saveAttachments': { permission: 'files:write', run: (plugin, args) => doFilesSaveAttachments(plugin, args[0], args[1], args[2], args[3]) },
+  'files.create': { permission: 'files:write', run: (plugin, args) => doFilesCreate(plugin, args[0]) },
+  'files.createFolder': { permission: 'files:write', run: (plugin, args) => doFilesCreateFolder(plugin, args[0]) },
+  'files.move': { permission: 'files:write', run: (plugin, args) => doFilesMove(plugin, args[0], args[1]) },
+  'files.rename': { permission: 'files:write', run: (plugin, args) => doFilesRename(plugin, args[0], args[1]) },
+};
 
 /** This area's flags in api.host.features, right now. */
 export function features(): AreaHostFeaturesD {

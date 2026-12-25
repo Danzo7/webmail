@@ -4,32 +4,38 @@ import { useState, useEffect, useMemo, useRef } from "react";
 import { useTranslations } from "next-intl";
 import { ExternalLink, Printer } from "@/components/icons";
 import { Spinner } from "@/components/ui/spinner";
-import { PreviewShell, useBackdropClose, type PreviewNeighbours } from "@/components/files/preview-shell";
+import { PreviewShell, useBackdropClose, type PreviewLayer, type PreviewNeighbours } from "@/components/files/preview-shell";
 import { IconButton } from "@/components/ui/icon-button";
 import { ZoomableImage } from "@/components/files/zoomable-image";
-import { getFilePreviewKind, imageBlobUrl, isInlineSafeBlob, previewBlobType, toInertBlob } from "@/lib/file-preview";
+import { getFilePreviewKind, imageBlobUrl, imageDataUrl, isInlineSafeBlob, previewBlobType, toInertBlob } from "@/lib/file-preview";
 import dynamic from "next/dynamic";
 import { Button } from "@/components/ui/button";
-import { EmlPreview, type EmlAttachment, type ParsedEml } from "@/components/files/eml-preview";
+import { EmlPreview, emlPrintFields, usePreviewRemoteContentBlocked, type EmlAttachment, type ParsedEml } from "@/components/files/eml-preview";
 import { FilePreviewPluginSection } from "@/components/files/file-preview-plugin-section";
 import { canOpenUrlInNewWindow } from "@/lib/standalone-display";
 import { saveBlobAs } from "@/lib/download-guard";
 import { emailExportFilename } from "@/lib/download-filename";
 import type { Email } from "@/lib/jmap/types";
-import { noMediaSavingProps } from "@/lib/device-frame";
+import { DEVICE_ACCOUNT_ATTR, noMediaSavingProps, restrictMediaControls } from "@/lib/device-frame";
+import { deviceSubjectOf } from "@/lib/device-policy";
 import { useDevicePolicy, useStrictestDevices } from "@/hooks/use-device-policy";
 import { Watermark, useWatermarkText } from "@/components/device/watermark";
-import { stripBidiControls } from "@/lib/bidi";
-import { emailIframeCsp, sanitizeEmailBodyForIframe } from "@/lib/email-sanitization";
+import { shownFileName } from "@/lib/attachment-name";
+import { inlinePieces } from "@/lib/markdown-inline";
+import { sanitizeEmailBodyForIframe } from "@/lib/email-sanitization";
+import { attachmentFrameDocument } from "@/lib/attachment-frame-document";
 import { turnOffLinks, type LinksOffText } from "@/lib/phishing-links";
 import { useSettingsStore } from "@/stores/settings-store";
 import { useCloseOnBack } from "@/hooks/use-close-on-back";
 import type { FileResourceView } from "@/lib/plugin-types";
-import { useRemoteContentHeldBackAnywhere } from "@/hooks/use-third-party-mode";
 import { printPdfUrl } from "@/lib/print-pdf";
+import { printFile } from "@/lib/print-file";
+import { printMessageInWindow } from "@/components/email/message-print-window";
+import { printLabels } from "@/components/email/conversation-print";
 
 /**
- * An HTML attachment as a document for a fully locked frame (sandbox="",
+ * The sanitised body of an HTML attachment: what the preview shows and Print
+ * prints. The preview is a document for a fully locked frame (sandbox="",
  * srcdoc): the sender's markup sanitised like a mail body, remote content
  * blocked under the same setting, and a CSP as the network backstop. It used
  * to be shown from a text/html blob: URL, which is a document of the webmail
@@ -38,11 +44,10 @@ import { printPdfUrl } from "@/lib/print-pdf";
  * (the mechanism of GHSA-xvjh-v9c6-qcvc), while nothing sanitised it or
  * stopped its remote images and meta refreshes.
  */
-export function htmlAttachmentDocument(html: string, blockRemote: boolean, linksOff?: LinksOffText): string {
+function htmlAttachmentBody(html: string, blockRemote: boolean, linksOff?: LinksOffText): string {
   const clean = sanitizeEmailBodyForIframe(html, blockRemote).html;
   // An attachment of a message reported as phishing: its links are off too.
-  const body = linksOff ? turnOffLinks(clean, linksOff) : clean;
-  return `<!DOCTYPE html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${emailIframeCsp(blockRemote)}"><meta name="referrer" content="no-referrer"></head><body>${body}</body></html>`;
+  return linksOff ? turnOffLinks(clean, linksOff) : clean;
 }
 
 // pdf.js-based inline viewer for mobile (no native inline PDF viewer). Loaded
@@ -95,9 +100,14 @@ interface FilePreviewModalProps {
    * ("Opened by the plugin X", for a file a plugin opened or printed).
    */
   source?: string;
+  /** Over plugin dialogs, for a file a plugin opened, or in a pane of its own (PreviewShell's `layer`). */
+  layer?: PreviewLayer;
+  nested?: boolean;
 }
 
-function SimpleMarkdown({ content }: { content: string }) {
+const noClose = () => {};
+
+function SimpleMarkdown({ content, containerRef }: { content: string; containerRef?: React.Ref<HTMLDivElement> }) {
   const lines = content.split("\n");
   const elements: React.ReactNode[] = [];
 
@@ -139,58 +149,28 @@ function SimpleMarkdown({ content }: { content: string }) {
     }
   }
 
-  return <div className="prose prose-sm dark:prose-invert max-w-none">{elements}</div>;
+  return <div ref={containerRef} className="prose prose-sm dark:prose-invert max-w-none">{elements}</div>;
 }
 
 function processInline(text: string): React.ReactNode {
   // Process bold, italic, code inline
-  const parts: React.ReactNode[] = [];
-  let remaining = text;
-  let key = 0;
-
-  while (remaining.length > 0) {
-    // Bold
-    const boldMatch = remaining.match(/\*\*(.+?)\*\*/);
-    // Inline code
-    const codeMatch = remaining.match(/`([^`]+)`/);
-    // Italic
-    const italicMatch = remaining.match(/(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)/);
-
-    const matches = [
-      boldMatch && { type: "bold", match: boldMatch },
-      codeMatch && { type: "code", match: codeMatch },
-      italicMatch && { type: "italic", match: italicMatch },
-    ].filter(Boolean).sort((a, b) => (a!.match.index ?? 0) - (b!.match.index ?? 0));
-
-    if (matches.length === 0) {
-      parts.push(remaining);
-      break;
+  const parts = inlinePieces(text).map((piece, key) => {
+    switch (piece.kind) {
+      case "bold": return <strong key={key}>{piece.text}</strong>;
+      case "code": return <code key={key} className="bg-muted px-1 py-0.5 rounded text-sm font-mono">{piece.text}</code>;
+      case "italic": return <em key={key}>{piece.text}</em>;
+      default: return piece.text;
     }
-
-    const first = matches[0]!;
-    const idx = first.match.index ?? 0;
-
-    if (idx > 0) {
-      parts.push(remaining.slice(0, idx));
-    }
-
-    if (first.type === "bold") {
-      parts.push(<strong key={key++}>{first.match[1]}</strong>);
-    } else if (first.type === "code") {
-      parts.push(<code key={key++} className="bg-muted px-1 py-0.5 rounded text-sm font-mono">{first.match[1]}</code>);
-    } else {
-      parts.push(<em key={key++}>{first.match[1]}</em>);
-    }
-
-    remaining = remaining.slice(idx + first.match[0].length);
-  }
-
+  });
   return parts.length === 1 ? parts[0] : <>{parts}</>;
 }
 
-export function FilePreviewModal({ name, onClose, onDownload, getFileContent, file, neighbours, linksOff, policyAccount, extraAction, autoPrint, source }: FilePreviewModalProps) {
+export function FilePreviewModal({ name, onClose, onDownload, getFileContent, file, neighbours, linksOff, policyAccount, extraAction, autoPrint, source, layer, nested }: FilePreviewModalProps) {
   const t = useTranslations("files");
+  const tUx = useTranslations("ux_pim_files");
   const tCommon = useTranslations("common");
+  const tViewer = useTranslations("email_viewer");
+  const timeFormat = useSettingsStore((state) => state.timeFormat);
   // No downloads: no download button, no new tab, no save from the
   // browser's own PDF viewer or media controls. No printing: the PDF goes
   // through pdf.js, which has no print button. The preview itself stays.
@@ -198,6 +178,11 @@ export function FilePreviewModal({ name, onClose, onDownload, getFileContent, fi
   const strictestDevices = useStrictestDevices();
   const devices = policyAccount === undefined ? strictestDevices : ownDevices;
   const downloadsOff = devices.noDownloads;
+  const mediaControls = downloadsOff ? {
+    controlsList: "nodownload",
+    disableRemotePlayback: true,
+    onContextMenu: (event: React.MouseEvent) => event.preventDefault(),
+  } : {};
   const watermark = useWatermarkText(policyAccount ?? undefined, { strictest: policyAccount === undefined });
   const tPhishing = useTranslations("phishing_report");
   const linksOffText = useMemo<LinksOffText | undefined>(
@@ -222,12 +207,13 @@ export function FilePreviewModal({ name, onClose, onDownload, getFileContent, fi
   // connect-src (#871). The URL is still what the <iframe> and the
   // open-in-new-tab fallback use.
   const [pdfBlob, setPdfBlob] = useState<Blob | null>(null);
-  const [htmlDoc, setHtmlDoc] = useState<string | null>(null);
-  // Always blocked with no third-party traffic (#903), while an
-  // organisation locks "block" in any signed-in account (the attachment's
-  // account isn't known here), and until the policy is known.
-  const remoteBlockedByOrg = useRemoteContentHeldBackAnywhere();
-  const blockRemote = useSettingsStore((state) => state.externalContentPolicy) !== "allow" || remoteBlockedByOrg;
+  // The sanitised body of an HTML attachment, which the preview's frame shows and Print prints.
+  const [htmlBody, setHtmlBody] = useState<string | null>(null);
+  // The image as its viewer shows it, for Print to make a data: URL of.
+  const [imageBlob, setImageBlob] = useState<Blob | null>(null);
+  // The rendered Markdown, which Print takes as it stands.
+  const markdownRef = useRef<HTMLDivElement>(null);
+  const blockRemote = usePreviewRemoteContentBlocked();
   // An attachment of the previewed .eml, shown in a preview of its own in
   // place of this one. It holds a Back entry of its own, so Escape and Back
   // close it first and come back here.
@@ -253,10 +239,12 @@ export function FilePreviewModal({ name, onClose, onDownload, getFileContent, fi
   }, []);
 
   // Back closes the preview instead of leaving Files.
-  useCloseOnBack({ onBack: onClose });
-  const closeFromBackdrop = useBackdropClose(onClose);
+  useCloseOnBack({ onBack: onClose, active: layer !== "pane" || nested === true });
+  const closeFromBackdrop = useBackdropClose(layer === "pane" ? noClose : onClose);
 
   const fileType = resolvedFileType;
+  // The browser's own tab for it has no watermark, and prints.
+  const newTabAllowed = !devices.noDownloads && !devices.noPrint && !devices.watermark;
   // The browser's own PDF viewer has Download and Print buttons of its own.
   const pdfViaPdfJs = devices.noDownloads || devices.noPrint;
   // Print in the header too, the same in every browser and in the desktop
@@ -264,6 +252,15 @@ export function FilePreviewModal({ name, onClose, onDownload, getFileContent, fi
   // phones, which have no PDF viewer to print from, nor where the
   // organisation turns printing off.
   const canPrintPdf = fileType === "pdf" && pdfInlineSupported && !devices.noPrint;
+  // The other kinds print as a page of their own (lib/print-file.ts), an
+  // attached message like one from the reader; on phones too. Not audio or
+  // video.
+  const canPrintFile = !devices.noPrint && (
+    (fileType === "image" && !!imageBlob)
+    || ((fileType === "text" || fileType === "markdown") && content !== null)
+    || (fileType === "html" && htmlBody !== null)
+    || (fileType === "eml" && !!emlContent)
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -275,7 +272,8 @@ export function FilePreviewModal({ name, onClose, onDownload, getFileContent, fi
     setEmlContent(null);
     setEmlBlob(null);
     setPdfBlob(null);
-    setHtmlDoc(null);
+    setHtmlBody(null);
+    setImageBlob(null);
     setLoading(true);
     setError(false);
     setResolvedFileType(getFilePreviewKind(name));
@@ -294,9 +292,9 @@ export function FilePreviewModal({ name, onClose, onDownload, getFileContent, fi
           if (!cancelled) setContent(text);
         } else if (previewType === "html") {
           // Sanitised text in a srcdoc frame, like the .eml preview; never a
-          // blob: URL of the sender's bytes (see htmlAttachmentDocument).
+          // blob: URL of the sender's bytes (see htmlAttachmentBody).
           const text = await blob.text();
-          if (!cancelled) setHtmlDoc(htmlAttachmentDocument(text, blockRemote, linksOffText));
+          if (!cancelled) setHtmlBody(htmlAttachmentBody(text, blockRemote, linksOffText));
         } else if (previewType === "eml") {
           // Parse the embedded message (postal-mime, dynamic-imported so it
           // stays off the bundle) and render it like an email via EmlPreview.
@@ -331,6 +329,7 @@ export function FilePreviewModal({ name, onClose, onDownload, getFileContent, fi
           // imageBlobUrl() mints the same type as urlBlob, or a data: URL for SVG.
           setNewTabBlob(url.startsWith("blob:") && isInlineSafeBlob(urlBlob) ? urlBlob : null);
           if (previewType === "pdf") setPdfBlob(urlBlob);
+          if (previewType === "image") setImageBlob(typedBlob);
         }
       } catch {
         if (!cancelled) setError(true);
@@ -352,7 +351,7 @@ export function FilePreviewModal({ name, onClose, onDownload, getFileContent, fi
   const openEmlAttachment = (att: EmlAttachment) => {
     if (!att.content) return;
     setNestedPreview({
-      name: att.filename ? stripBidiControls(att.filename) : "attachment",
+      name: att.filename ? shownFileName(att.filename) : "attachment",
       // content is a real ArrayBuffer/Uint8Array at runtime; cast for the
       // strict BlobPart lib type, as EmlPreview's download does.
       blob: new Blob([att.content as BlobPart], { type: att.mimeType || "application/octet-stream" }),
@@ -389,6 +388,8 @@ export function FilePreviewModal({ name, onClose, onDownload, getFileContent, fi
         getFileContent={nestedContent}
         linksOff={linksOff}
         policyAccount={policyAccount}
+        layer={layer}
+        nested
       />
     );
   }
@@ -405,6 +406,29 @@ export function FilePreviewModal({ name, onClose, onDownload, getFileContent, fi
     void onDownload();
   };
 
+  const printPreviewed = async () => {
+    if (fileType === "eml" && emlContent) {
+      printMessageInWindow(
+        emlPrintFields(emlContent, { blockRemote, fallbackSubject: emlSubject ?? name, unknownSender: tViewer("unknown_sender"), timeFormat, linksOff: linksOffText }),
+        { externalBlocked: blockRemote, watermark, labels: printLabels(tViewer) },
+      );
+    } else if (fileType === "image" && imageBlob) {
+      let src: string;
+      try {
+        src = await imageDataUrl(imageBlob);
+      } catch {
+        return;
+      }
+      await printFile(name, { kind: "image", src }, watermark);
+    } else if (fileType === "text" && content !== null) {
+      await printFile(name, { kind: "text", text: content }, watermark);
+    } else if (fileType === "markdown" && markdownRef.current) {
+      await printFile(name, { kind: "markdown", html: markdownRef.current.innerHTML }, watermark);
+    } else if (fileType === "html" && htmlBody !== null) {
+      await printFile(name, { kind: "html", html: htmlBody, blockRemote }, watermark);
+    }
+  };
+
   return (
     <PreviewShell
       name={emlSubject ?? name}
@@ -412,6 +436,8 @@ export function FilePreviewModal({ name, onClose, onDownload, getFileContent, fi
       onDownload={downloadsOff ? undefined : download}
       neighbours={neighbours}
       source={source}
+      layer={layer}
+      nested={nested}
       // An installed app hands the new window to the system browser, which
       // cannot load our blob: URL (#865): no dead button there.
       actions={(
@@ -426,7 +452,12 @@ export function FilePreviewModal({ name, onClose, onDownload, getFileContent, fi
               <Printer />
             </IconButton>
           )}
-          {objectUrl && newTabBlob && isInlineSafeBlob(newTabBlob) && !downloadsOff && canOpenUrlInNewWindow(objectUrl) && (
+          {canPrintFile && !loading && !error && (
+            <IconButton label={tCommon("print")} onClick={() => { void printPreviewed(); }} data-testid="preview-print">
+              <Printer />
+            </IconButton>
+          )}
+          {objectUrl && newTabBlob && isInlineSafeBlob(newTabBlob) && newTabAllowed && canOpenUrlInNewWindow(objectUrl) && (
             <IconButton label={t("open_in_new_tab")} onClick={() => { if (isInlineSafeBlob(newTabBlob)) window.open(objectUrl, "_blank", "noopener,noreferrer"); }}>
               <ExternalLink />
             </IconButton>
@@ -434,7 +465,11 @@ export function FilePreviewModal({ name, onClose, onDownload, getFileContent, fi
         </>
       )}
     >
-      <div className="relative flex-1 min-h-0 flex items-center justify-center overflow-auto p-4 pb-[calc(1rem+env(safe-area-inset-bottom))] pl-[calc(1rem+env(safe-area-inset-left))] pr-[calc(1rem+env(safe-area-inset-right))]">
+      <div
+        className="relative flex-1 min-h-0 flex items-center justify-center overflow-auto p-4 pb-[calc(1rem+env(safe-area-inset-bottom))] pl-[calc(1rem+env(safe-area-inset-left))] pr-[calc(1rem+env(safe-area-inset-right))]"
+        // The preview follows its account's "No downloads" (DevicePolicyHost); without one, the strictest.
+        {...(policyAccount !== undefined ? { [DEVICE_ACCOUNT_ATTR]: (typeof policyAccount === "object" && policyAccount !== null ? deviceSubjectOf(policyAccount) : policyAccount) ?? "" } : {})}
+      >
         {loading && <Spinner label={t("loading")} className="w-8 h-8 text-white/80" />}
         {!loading && !error && <Watermark text={watermark} />}
 
@@ -451,17 +486,24 @@ export function FilePreviewModal({ name, onClose, onDownload, getFileContent, fi
           </pre>
         )}
 
+        {!loading && !error && fileType === "unsupported" && (
+          <div className="bg-background rounded-lg p-8 max-w-sm w-full text-center" onClick={(e) => e.stopPropagation()}>
+            <p className="text-sm font-medium break-all" dir="auto">{name}</p>
+            <p className="mt-3 text-sm text-muted-foreground">{tUx("no_preview")}</p>
+          </div>
+        )}
+
         {!loading && !error && fileType === "markdown" && content !== null && (
           <div
             className="bg-background rounded-lg p-6 max-w-4xl w-full max-h-full overflow-auto text-sm"
             onClick={(e) => e.stopPropagation()}
           >
-            <SimpleMarkdown content={content} />
+            <SimpleMarkdown content={content} containerRef={markdownRef} />
           </div>
         )}
 
         {!loading && !error && fileType === "eml" && emlContent && (
-          <EmlPreview message={emlContent} onOpenAttachment={openEmlAttachment} linksOff={linksOff} downloadsOff={downloadsOff} />
+          <EmlPreview message={emlContent} onOpenAttachment={openEmlAttachment} linksOff={linksOff} downloadsOff={downloadsOff} printOff={devices.noPrint} />
         )}
 
         {!loading && !error && fileType === "image" && objectUrl && (
@@ -470,9 +512,9 @@ export function FilePreviewModal({ name, onClose, onDownload, getFileContent, fi
           </div>
         )}
 
-        {!loading && !error && fileType === "html" && htmlDoc && (
+        {!loading && !error && fileType === "html" && htmlBody !== null && (
           <iframe
-            srcDoc={htmlDoc}
+            srcDoc={attachmentFrameDocument(restrictMediaControls(htmlBody, downloadsOff), blockRemote, { noPrint: devices.noPrint, noDownloads: downloadsOff })}
             sandbox=""
             className="w-full max-w-5xl h-full rounded-lg bg-white"
             title={name}
@@ -501,23 +543,22 @@ export function FilePreviewModal({ name, onClose, onDownload, getFileContent, fi
             className="w-full max-w-3xl h-full overflow-auto rounded-lg bg-neutral-200 dark:bg-neutral-800 p-2"
             onClick={(e) => e.stopPropagation()}
           >
-            <PdfMobileViewer url={objectUrl} blob={pdfBlob} allowNewTab={!downloadsOff} />
+            <PdfMobileViewer url={objectUrl} blob={pdfBlob} allowNewTab={newTabAllowed} />
           </div>
         )}
 
         {!loading && !error && fileType === "audio" && objectUrl && (
           <div className="bg-background rounded-lg p-8 max-w-lg w-full" onClick={(e) => e.stopPropagation()}>
             <p className="text-sm font-medium mb-4 text-center">{name}</p>
-            <audio controls className="w-full" src={objectUrl} controlsList={downloadsOff ? "nodownload" : undefined} onContextMenu={downloadsOff ? (e) => e.preventDefault() : undefined} />
+            <audio controls className="w-full" src={objectUrl} {...mediaControls} />
           </div>
         )}
 
         {!loading && !error && fileType === "video" && objectUrl && (
           <video
             controls
-            controlsList={downloadsOff ? "nodownload" : undefined}
+            {...mediaControls}
             disablePictureInPicture={downloadsOff || undefined}
-            onContextMenu={downloadsOff ? (e) => e.preventDefault() : undefined}
             className="max-w-4xl max-h-full rounded-lg"
             src={objectUrl}
             onClick={(e) => e.stopPropagation()}

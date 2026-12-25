@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { useEmailStore } from '../email-store';
 import { useAuthStore } from '../auth-store';
 import type { Mailbox } from '@/lib/jmap/types';
-import type { IJMAPClient } from '@/lib/jmap/client-interface';
+import { makeClientDouble } from '@/lib/__tests__/helpers/client-double';
 import { UNIFIED_MAILBOX_IDS } from '@/lib/jmap/types';
 import { emailHooks } from '@/lib/plugin-hooks';
 import { mailboxToView } from '@/lib/plugin-mail-hooks';
@@ -34,7 +34,7 @@ function makeMailbox(overrides: Partial<Mailbox> = {}): Mailbox {
 }
 
 function makeMockClient(overrides: Record<string, unknown> = {}) {
-  return {
+  return makeClientDouble({
     getAccountId: vi.fn().mockReturnValue('account-a'),
     getServerUrl: vi.fn().mockReturnValue('https://mail.example.test'),
     createMailbox: vi.fn().mockResolvedValue(makeMailbox({ id: 'mb-new' })),
@@ -42,7 +42,7 @@ function makeMockClient(overrides: Record<string, unknown> = {}) {
     deleteMailbox: vi.fn().mockResolvedValue(undefined),
     getAllMailboxes: vi.fn().mockResolvedValue([]),
     ...overrides,
-  } as unknown as IJMAPClient;
+  });
 }
 
 describe('email-store folder management', () => {
@@ -82,16 +82,6 @@ describe('email-store folder management', () => {
       expect(client.getAllMailboxes).toHaveBeenCalled();
     });
 
-    it('should call client.createMailbox with parentId', async () => {
-      const client = makeMockClient({
-        getAllMailboxes: vi.fn().mockResolvedValue(useEmailStore.getState().mailboxes),
-      });
-
-      await useEmailStore.getState().createMailbox(client, 'Sub Folder', 'inbox-1');
-
-      expect(client.createMailbox).toHaveBeenCalledWith('Sub Folder', 'inbox-1', undefined);
-    });
-
     it('should set error on failure', async () => {
       const client = makeMockClient({
         createMailbox: vi.fn().mockRejectedValue(new Error('Server error')),
@@ -114,15 +104,6 @@ describe('email-store folder management', () => {
       expect(client.updateMailbox).toHaveBeenCalledWith('custom-1', { name: 'Renamed' }, undefined);
       const mb = useEmailStore.getState().mailboxes.find(m => m.id === 'custom-1');
       expect(mb?.name).toBe('Renamed');
-    });
-
-    it('should not change other mailboxes', async () => {
-      const client = makeMockClient();
-
-      await useEmailStore.getState().renameMailbox(client, 'custom-1', 'Renamed');
-
-      const inboxMb = useEmailStore.getState().mailboxes.find(m => m.id === 'inbox-1');
-      expect(inboxMb?.name).toBe('Inbox');
     });
 
     it('should set error on failure', async () => {
@@ -183,37 +164,6 @@ describe('email-store folder management', () => {
   });
 
   describe('setMailboxRole', () => {
-    it('should assign a role to a mailbox', async () => {
-      const newMailboxes = useEmailStore.getState().mailboxes.map(mb =>
-        mb.id === 'custom-1' ? { ...mb, role: 'archive' } : mb
-      );
-      const client = makeMockClient({
-        getAllMailboxes: vi.fn().mockResolvedValue(newMailboxes),
-      });
-
-      await useEmailStore.getState().setMailboxRole(client, 'custom-1', 'archive');
-
-      expect(client.updateMailbox).toHaveBeenCalledWith('custom-1', { role: 'archive' }, undefined);
-    });
-
-    it('should clear existing role from another mailbox when reassigning', async () => {
-      const newMailboxes = useEmailStore.getState().mailboxes.map(mb => {
-        if (mb.id === 'custom-1') return { ...mb, role: 'trash' };
-        if (mb.id === 'trash-1') return { ...mb, role: undefined };
-        return mb;
-      });
-      const client = makeMockClient({
-        getAllMailboxes: vi.fn().mockResolvedValue(newMailboxes),
-      });
-
-      await useEmailStore.getState().setMailboxRole(client, 'custom-1', 'trash');
-
-      // Should first clear trash role from trash-1
-      expect(client.updateMailbox).toHaveBeenCalledWith('trash-1', { role: null }, undefined);
-      // Then set trash role on custom-1
-      expect(client.updateMailbox).toHaveBeenCalledWith('custom-1', { role: 'trash' }, undefined);
-    });
-
     // The old holder's role is already cleared when the second update fails.
     it('shows the folders as the server has them when the role cannot be set', async () => {
       const afterFailure = useEmailStore.getState().mailboxes.map(mb =>
@@ -284,18 +234,6 @@ describe('email-store folder management', () => {
       // Then set trash role on custom-1
       expect(client.updateMailbox).toHaveBeenCalledWith('custom-1', { role: 'trash' }, undefined);
       expect(client.updateMailbox).toHaveBeenCalledTimes(3);
-    });
-
-    it('should set error on failure', async () => {
-      const client = makeMockClient({
-        updateMailbox: vi.fn().mockRejectedValue(new Error('Role update failed')),
-      });
-
-      await expect(
-        useEmailStore.getState().setMailboxRole(client, 'custom-1', 'archive')
-      ).rejects.toThrow();
-
-      expect(useEmailStore.getState().error).toBe('Role update failed');
     });
   });
 

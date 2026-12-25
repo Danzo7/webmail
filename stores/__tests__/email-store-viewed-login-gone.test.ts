@@ -106,7 +106,8 @@ describe('the folder of a login whose client is gone stays open in the sidebar',
 
   it('a bulk delete of its rows does not reach the active login', async () => {
     await attempt(() => useEmailStore.getState().batchDelete(asClient()));
-    await attempt(() => useEmailStore.getState().batchDelete(asClient(), true));
+    useSettingsStore.setState({ deleteAction: 'permanent' } as never);
+    await attempt(() => useEmailStore.getState().batchDelete(asClient()));
     expect(writes(active)).toEqual([]);
   });
 
@@ -141,7 +142,6 @@ describe('the folder of a login whose client is gone stays open in the sidebar',
   it('the conversation of its row is not read through the active login', async () => {
     const getThreadEmails = vi.fn().mockResolvedValue([]);
     (active as unknown as Record<string, unknown>).getThreadEmails = getThreadEmails;
-    useEmailStore.setState({ expandedThreadIds: new Set() } as never);
     await attempt(() => useEmailStore.getState().fetchThreadEmails(asClient(), 't'));
     expect(getThreadEmails).not.toHaveBeenCalled();
   });

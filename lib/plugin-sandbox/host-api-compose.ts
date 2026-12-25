@@ -5,16 +5,16 @@
 
 import { goInApp } from './page-navigation';
 import type { ComposeInput, DraftInput, InstalledPlugin } from '../plugin-types';
+import type { ApiMethods } from './api-method';
 import type { ParsedMailto } from '../protocol-handlers/mailto';
 import { requestInternalCompose } from '../protocol-handlers/mailto';
 import { notifyPendingMailto, savePendingMailto } from '../protocol-handlers/session';
-import { getPathPrefix } from '../browser-navigation';
-import { locales } from '@/i18n/routing';
+import { getPathPrefix, localeSegmentIndex } from '../browser-navigation';
 import { useIdentityStore } from '@/stores/identity-store';
 import { sanitizePluginBodyHtml } from '../email-sanitization';
 import { htmlToPlainText } from '../html-to-text';
 import {
-  readAddressList, readBlobRefs, readBoolean, readId, readObject, readString, sessionClient, withinRate,
+  readAddressList, readBlobRefs, readBoolean, readId, readObject, readString, sessionClient, assertWithinRate,
   type PluginBlobRef,
 } from './host-api-input';
 
@@ -66,7 +66,7 @@ const COMPOSE_PER_MINUTE = 5;
 /** The mail page in the current mount and locale. */
 function mailPageHref(): string {
   const segments = window.location.pathname.split('/').filter(Boolean);
-  const localeIndex = segments.findIndex((s) => (locales as readonly string[]).includes(s));
+  const localeIndex = localeSegmentIndex(segments);
   if (localeIndex >= 0) return '/' + segments.slice(0, localeIndex + 1).join('/') + '/';
   return getPathPrefix() + '/';
 }
@@ -80,9 +80,7 @@ export function doComposeOpen(plugin: InstalledPlugin, input: unknown): 'opened'
   const method = 'compose.open';
   const data = readObject(input, method, 'message', ['to', 'cc', 'bcc', 'subject', 'body', 'isHtml', 'attachments'], true) as ComposeInput & Record<string, unknown>;
   const message = readMessage(method, data);
-  if (!withinRate('compose', plugin.id, COMPOSE_PER_MINUTE)) {
-    throw new Error(`${method}: at most ${COMPOSE_PER_MINUTE} times a minute`);
-  }
+  assertWithinRate(method, 'compose', plugin.id, COMPOSE_PER_MINUTE, 'times a minute');
   const draft: ParsedMailto = {
     to: message.to,
     cc: message.cc,
@@ -103,14 +101,7 @@ export function doComposeOpen(plugin: InstalledPlugin, input: unknown): 'opened'
 
 // ─── compose.reply ────────────────────────────────────────────
 
-/** Asks the mail page to reply to the open message (components/mail/mail-app.tsx). */
-export const PLUGIN_REPLY_EVENT = 'bulwark:plugin-reply';
-
-export interface PluginReplyRequest {
-  emailId: string;
-  text: string;
-  all: boolean;
-}
+import { PLUGIN_REPLY_EVENT, type PluginReplyRequest } from './compose-events';
 
 /**
  * Reply (or reply to all) to the message open in the reader, with `text` as
@@ -124,9 +115,7 @@ export function doComposeReply(plugin: InstalledPlugin, emailId: unknown, input:
   const data = readObject(input, method, 'reply', ['text', 'all'], true);
   const text = data.text === undefined ? '' : readString(data.text, method, 'text', MAX_BODY);
   const all = data.all === undefined ? false : readBoolean(data.all, method, 'all');
-  if (!withinRate('compose', plugin.id, COMPOSE_PER_MINUTE)) {
-    throw new Error(`${method}: at most ${COMPOSE_PER_MINUTE} times a minute`);
-  }
+  assertWithinRate(method, 'compose', plugin.id, COMPOSE_PER_MINUTE, 'times a minute');
   const uncancelled = window.dispatchEvent(new CustomEvent<PluginReplyRequest>(PLUGIN_REPLY_EVENT, {
     detail: { emailId: id, text, all },
     cancelable: true,
@@ -148,9 +137,7 @@ export async function doDraftsCreate(plugin: InstalledPlugin, input: unknown): P
   const { identities, preferredPrimaryId } = useIdentityStore.getState();
   const identity = identities.find((i) => i.id === preferredPrimaryId) ?? identities[0];
   if (!identity) throw new Error(`${method}: the account has no sender address to save the draft from`);
-  if (!withinRate('drafts', plugin.id, DRAFTS_PER_MINUTE)) {
-    throw new Error(`${method}: at most ${DRAFTS_PER_MINUTE} drafts a minute`);
-  }
+  assertWithinRate(method, 'drafts', plugin.id, DRAFTS_PER_MINUTE, 'drafts a minute');
   return client.createDraft(
     message.to,
     message.subject,
@@ -165,3 +152,12 @@ export async function doDraftsCreate(plugin: InstalledPlugin, input: unknown): P
     message.html,
   );
 }
+
+export const COMPOSE_METHODS: ApiMethods = {
+  // Open the composer filled in; the user still decides whether to send.
+  'compose.open': { permission: 'compose:open', run: (plugin, args) => doComposeOpen(plugin, args[0]) },
+  // Reply to the message open in the reader, with text to start from.
+  'compose.reply': { permission: 'compose:open', run: (plugin, args) => doComposeReply(plugin, args[0], args[1]) },
+  // Save a draft without opening the composer. Nothing is sent.
+  'drafts.create': { permission: 'email:write', run: (plugin, args) => doDraftsCreate(plugin, args[0]) },
+};

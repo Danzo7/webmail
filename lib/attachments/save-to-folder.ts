@@ -9,6 +9,8 @@
  * or a test can supply its own.
  */
 
+import { numberedName, uniqueName } from '@/lib/files-sync/names';
+
 export interface WritableFile {
   write(data: Blob | BufferSource): Promise<void>;
   close(): Promise<void>;
@@ -22,6 +24,8 @@ export interface FolderFile {
 export interface FolderHandle {
   name: string;
   getFileHandle(name: string, options?: { create?: boolean }): Promise<FolderFile>;
+  /** A folder inside this one; needed for items saved into sub-folders (`dir`). */
+  getDirectoryHandle?(name: string, options?: { create?: boolean }): Promise<FolderHandle>;
   removeEntry?(name: string): Promise<void>;
 }
 
@@ -35,35 +39,27 @@ export function canPickFolder(): boolean {
 /**
  * Asks where to save. Call it straight from the click, before any await: the
  * browser only shows the picker for a user action. Rejects with an AbortError
- * when the user closes the picker (see isPickerCancelled).
+ * when the user closes the picker (isDownloadCancelled in ./download-progress tells).
  */
 export function pickFolder(): Promise<FolderHandle> {
   const picker = (window as unknown as { showDirectoryPicker: DirectoryPicker }).showDirectoryPicker;
   return picker.call(window, { mode: 'readwrite', id: 'bulwark-attachments', startIn: 'downloads' });
 }
 
-export function isPickerCancelled(error: unknown): boolean {
-  return (error as { name?: unknown } | null)?.name === 'AbortError';
-}
+/** The name's nth alternative (see numberedName), the name itself being the 0th. */
+const nthName = (base: string, n: number) => (n === 0 ? base : numberedName(base, n));
 
-/** The name's nth alternative: " (n)" before the extension, so duplicates stay recognisable. */
-function numberedName(base: string, n: number): string {
-  if (n === 0) return base;
-  const dot = base.lastIndexOf('.');
-  const stem = dot > 0 ? base.slice(0, dot) : base;
-  const ext = dot > 0 ? base.slice(dot) : '';
-  return `${stem} (${n})${ext}`;
-}
-
-/** Names unique within one batch, for the zip's entries. */
+/**
+ * Names safe and unique within one batch, for the zip's entries: what
+ * unpacks the zip may follow a path in a name, so none has one, and Windows
+ * and macOS take "Report.pdf" and "report.pdf" for the same file.
+ */
 export function createUniqueNamer(fallback = 'attachment'): (raw: string) => string {
   const used = new Set<string>();
   return (raw) => {
-    const base = raw || fallback;
-    let n = 0;
-    while (used.has(numberedName(base, n))) n++;
-    const name = numberedName(base, n);
-    used.add(name);
+    const base = safeFileName(raw, fallback);
+    const name = uniqueName(base, (taken) => used.has(taken.toLowerCase()));
+    used.add(name.toLowerCase());
     return name;
   };
 }
@@ -98,7 +94,9 @@ function truncateName(name: string): string {
  * special. Renamed, so the attachment is still saved.
  */
 function safeFileName(raw: string, fallback: string): string {
-  const leaf = raw.split(/[\\/]/).pop() ?? '';
+  // A whole path ("C:\\Users\\…", "../x") gives its last part. In a name like "Report 1/2.pdf" the slash is a character.
+  const isPath = /^(?:[\\/]|[a-z]:[\\/])|(?:^|[\\/])\.\.(?:[\\/]|$)/i.test(raw);
+  const leaf = isPath ? raw.split(/[\\/]/).pop() ?? '' : raw.replace(/[\\/]/g, '_');
   // eslint-disable-next-line no-control-regex
   const cleaned = leaf.replace(/[<>:"|?*\x00-\x1f]/g, '_').replace(/[. ]+$/, '').trim();
   if (!cleaned || cleaned === '.' || cleaned === '..') return fallback;
@@ -133,13 +131,24 @@ async function existsInFolder(folder: FolderHandle, name: string): Promise<boole
 /** The first of the name's alternatives neither this batch nor the folder has. */
 async function freeFileName(folder: FolderHandle, base: string, claimed: ReadonlySet<string>): Promise<string> {
   let n = 0;
-  while (claimed.has(numberedName(base, n)) || await existsInFolder(folder, numberedName(base, n))) n++;
-  return numberedName(base, n);
+  while (claimed.has(nthName(base, n)) || await existsInFolder(folder, nthName(base, n))) n++;
+  return nthName(base, n);
 }
 
 export interface FolderSaveItem {
   name: string;
-  /** The file's content, or null when it has none to save. Fetched only when its turn comes. */
+  /**
+   * Sub-folders to save it in, outermost first (a folder downloaded from
+   * Files). They are made as needed; a top folder whose name is taken in the
+   * chosen folder gets a free name, " (1)", so nothing is mixed into it.
+   */
+  dir?: readonly string[];
+  /** Its size, for the progress. */
+  size?: number;
+  /**
+   * The file's content, or null when it has none to save. Fetched only when
+   * its turn comes. A slow one is best stopped by the run's `signal` too.
+   */
   read: () => Promise<Blob | BufferSource | null>;
 }
 
@@ -153,6 +162,60 @@ export interface FolderSaveResult {
   stopped: 'policy' | 'write' | null;
 }
 
+export interface FolderSaveOptions {
+  /** Stops before the next file is fetched or written; the run then rejects with an AbortError. */
+  signal?: AbortSignal;
+  /** 0..1 by size (by count without sizes), and the file being saved. */
+  onProgress?: (progress: { progress: number; current?: string }) => void;
+  /** Folders to make even when no file goes in them, as `dir` paths. */
+  emptyFolders?: readonly (readonly string[])[];
+}
+
+/** Whether the name is taken in the folder, by a file or a folder. */
+async function folderNameTaken(folder: FolderHandle, name: string): Promise<boolean> {
+  if (await existsInFolder(folder, name)) return true;
+  try {
+    await folder.getDirectoryHandle!(name);
+    return true;
+  } catch (error) {
+    // Anything but "not there" (a refused name among them): not this one.
+    return (error as { name?: unknown } | null)?.name !== 'NotFoundError';
+  }
+}
+
+/**
+ * Finds or makes the sub-folders of one item. Top folders get a name not yet
+ * taken in the chosen folder, once per run; those inside are new with them.
+ */
+function folderMaker(root: FolderHandle) {
+  const made = new Map<string, Promise<FolderHandle>>();
+  const topNames = new Set<string>();
+  const get = (dir: readonly string[]): Promise<FolderHandle> => {
+    if (dir.length === 0) return Promise.resolve(root);
+    const key = dir.join('/');
+    let pending = made.get(key);
+    if (!pending) {
+      pending = (async () => {
+        const parent = await get(dir.slice(0, -1));
+        if (!parent.getDirectoryHandle) throw new TypeError('This folder takes no sub-folders');
+        let name = safeFileName(dir[dir.length - 1], 'folder');
+        if (dir.length === 1) {
+          let n = 0;
+          while (topNames.has(nthName(name, n)) || await folderNameTaken(root, nthName(name, n))) n++;
+          name = nthName(name, n);
+          topNames.add(name);
+        }
+        return parent.getDirectoryHandle(name, { create: true });
+      })();
+      made.set(key, pending);
+      // A folder that failed is tried again by the next file that needs it.
+      pending.catch(() => made.delete(key));
+    }
+    return pending;
+  };
+  return get;
+}
+
 /**
  * Writes the files one at a time. A file that can't be fetched or whose name is
  * refused is skipped, like in the zip. A write that fails stops the run, because
@@ -160,14 +223,37 @@ export interface FolderSaveResult {
  * result says how many made it. A file already in the folder is never overwritten.
  */
 export async function saveFilesToFolder(
-  folder: FolderHandle,
+  root: FolderHandle,
   items: readonly FolderSaveItem[],
   allowed: () => boolean,
+  options: FolderSaveOptions = {},
 ): Promise<FolderSaveResult> {
-  const result: FolderSaveResult = { folder: folder.name, total: items.length, saved: 0, skipped: 0, stopped: null };
-  const claimed = new Set<string>();
+  const { signal, onProgress } = options;
+  const result: FolderSaveResult = { folder: root.name, total: items.length, saved: 0, skipped: 0, stopped: null };
+  // Names this run took, per sub-folder.
+  const claimedIn = new Map<string, Set<string>>();
+  const folderFor = folderMaker(root);
+  const abortIfAsked = () => {
+    if (signal?.aborted) throw new DOMException('The download was canceled', 'AbortError');
+  };
+  const totalBytes = items.reduce((sum, item) => sum + (item.size ?? 0), 0);
+  let done = 0;
+  let doneBytes = 0;
+  const report = (current?: string) => onProgress?.({
+    progress: totalBytes > 0 ? doneBytes / totalBytes : items.length > 0 ? done / items.length : 1,
+    current,
+  });
+
+  for (const dir of options.emptyFolders ?? []) {
+    abortIfAsked();
+    // Nothing is lost when an empty folder can't be made.
+    await folderFor(dir).catch(() => {});
+  }
 
   for (const item of items) {
+    abortIfAsked();
+    report(item.dir?.length ? `${item.dir.join('/')}/${item.name}` : item.name);
+    const advance = () => { done += 1; doneBytes += item.size ?? 0; };
     if (!allowed()) {
       result.stopped = 'policy';
       return result;
@@ -179,8 +265,10 @@ export async function saveFilesToFolder(
     } catch {
       data = null;
     }
+    abortIfAsked();
     if (data === null) {
       result.skipped += 1;
+      advance();
       continue;
     }
     // The policy may have changed during the fetch, and nothing is on disk yet.
@@ -191,7 +279,12 @@ export async function saveFilesToFolder(
 
     let name: string | null = null;
     let writable: WritableFile | null = null;
+    let folder: FolderHandle | null = null;
     try {
+      folder = await folderFor(item.dir ?? []);
+      const dirKey = (item.dir ?? []).join('/');
+      const claimed = claimedIn.get(dirKey) ?? new Set<string>();
+      claimedIn.set(dirKey, claimed);
       name = await freeFileName(folder, safeFileName(item.name, 'attachment'), claimed);
       claimed.add(name);
       const file = await folder.getFileHandle(name, { create: true });
@@ -199,12 +292,14 @@ export async function saveFilesToFolder(
       await writable.write(data);
       await writable.close();
       result.saved += 1;
+      advance();
     } catch (error) {
       await writable?.abort?.().catch(() => {});
       // getFileHandle created an empty file; don't leave it looking saved.
-      if (name) await folder.removeEntry?.(name).catch(() => {});
+      if (name && folder) await folder.removeEntry?.(name).catch(() => {});
       if (isNameRefused(error)) {
         result.skipped += 1;
+        advance();
         continue;
       }
       result.stopped = 'write';

@@ -3,7 +3,8 @@ import { Plugin, PluginKey, type EditorState, type Transaction } from "@tiptap/p
 import { Decoration, DecorationSet } from "@tiptap/pm/view";
 import type { Node as PMNode } from "@tiptap/pm/model";
 import { Table, createColGroup } from "@tiptap/extension-table";
-import { decodeCssEscapes, styleHasExternalUrl } from "@/lib/email-sanitization";
+import { styleHasExternalUrl } from "@/lib/email-external-resources";
+import { boundNesting, namesTag } from "@/lib/html-nesting";
 import { TableRow } from "@tiptap/extension-table-row";
 import { TableHeader } from "@tiptap/extension-table-header";
 import { TableCell } from "@tiptap/extension-table-cell";
@@ -221,8 +222,6 @@ export const StyledTableCell = TableCell.extend({
 });
 
 const OFFICE_DOCUMENT = /<meta[^>]+name=["']?ProgId["']?[^>]+content=["']?(?:Excel\.Sheet|Word\.Document)/i;
-const HAS_TABLE = /<table[\s>]/i;
-const HAS_STYLE_BLOCK = /<style[\s>]/i;
 const FIXED_LAYOUT = /table-layout\s*:\s*fixed/i;
 
 // Only presentation properties survive, in a pasted <style> block and in a
@@ -273,14 +272,6 @@ function parseStyleRules(css: string): StyleRule[] {
   return rules;
 }
 
-// A table node's style attribute also carries what the composer itself
-// writes there: the fixed layout of a pasted grid, a wrapping mode, and the
-// min-width the table extension renders.
-const ALLOWED_ATTRIBUTE_PROPERTIES = new Set([
-  ...ALLOWED_PROPERTIES,
-  "text-decoration", "white-space", "table-layout", "min-width",
-]);
-
 const DANGEROUS_VALUE = /(url\s*\(|image-set\s*\(|expression\s*\(|behavior\s*:|@import|-moz-binding|javascript:)/i;
 // Characters a decoded escape could smuggle in to end the declaration (or
 // the attribute) and start another one.
@@ -328,16 +319,72 @@ function clampLengths(property: string, value: string): string | null {
   return dropped ? null : clamped;
 }
 
+/** A hex escape's character: U+FFFD for zero, a surrogate or a number past the last code point, as the browser reads them. */
+function codePointText(code: number): string {
+  return !code || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff) ? '\ufffd' : String.fromCodePoint(code);
+}
+
+/** Characters that end or open something when they stand unescaped: quotes, brackets, the backslash. */
+const CSS_SYNTAX_CHARS = new Set(['"', "'", '\\', '(', ')']);
+/** White space, which separates two words when it stands unescaped: kept as the hex escape of its code. */
+const CSS_SPACE_ESCAPE: Record<string, string> = { ' ': '\\20 ', '\t': '\\9 ', '\n': '\\a ', '\r': '\\a ', '\f': '\\a ' };
+
+/**
+ * Decode CSS escape sequences so escaped tracking URLs can be recognised.
+ * `\68ttp://x` and `\000068ttp://x` both decode to `http://x` (the `cssEscape`
+ * bypass). Handles the two CSS escape forms: 1-6 hex digits (optionally
+ * followed by one whitespace) and a backslash before any other character.
+ *
+ * The result is read as CSS again, so an escaped quote, bracket, backslash
+ * or white space stays escaped (`\"`, `\22 ` and `\9` come out as `\"` and
+ * `\9 `): decoded, it would end a string, a url() or a word that the
+ * browser reads on (`width:600px\9` is no width to it).
+ *
+ * Only a pasted table's styles are decoded: the editor keeps their values
+ * decoded, and the allowlist below reads them so. A mail's own CSS is never
+ * decoded; lib/style-declarations.ts reads its escapes as the browser does.
+ */
+function decodeCssEscapes(value: string): string {
+  // The one white space a hex escape takes is CSS white space only: a
+  // no-break space after it is part of the text.
+  return value.replace(/\\([0-9a-fA-F]{1,6})(?:\r\n|[ \t\n\r\f])?|\\(.)/g, (_full, hex, char) => {
+    const decoded = hex ? codePointText(parseInt(hex, 16)) : (char ?? '');
+    if (CSS_SYNTAX_CHARS.has(decoded)) return `\\${decoded}`;
+    return CSS_SPACE_ESCAPE[decoded] ?? decoded;
+  });
+}
+
+const isCssSpace = (ch: string) => ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f";
+
+/** `value` without CSS white space at its ends (a no-break space is no white space to CSS). */
+function trimCssSpace(value: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && isCssSpace(value[start])) start++;
+  while (end > start && isCssSpace(value[end - 1])) end--;
+  return value.slice(start, end);
+}
+
+/** A value without a trailing `!important`; read from the end, not with a pattern that rescans white space. */
+function withoutImportant(value: string): string {
+  const trimmed = trimCssSpace(value);
+  return trimmed.toLowerCase().endsWith("!important") ? trimCssSpace(trimmed.slice(0, -"!important".length)) : trimmed;
+}
+
 /** One declaration if its property is allowed and its value is safe, else null. */
-function safeDeclaration(declaration: string, allowed: Set<string>): string | null {
+function safeDeclaration(declaration: string): string | null {
   const colon = declaration.indexOf(":");
   if (colon <= 0) return null;
-  const property = decodeCssEscapes(declaration.slice(0, colon)).trim().toLowerCase();
-  const raw = declaration.slice(colon + 1).trim();
+  const property = trimCssSpace(decodeCssEscapes(declaration.slice(0, colon))).toLowerCase();
+  const raw = trimCssSpace(declaration.slice(colon + 1));
   // Escapes are decoded before the checks (`\75rl(` is `url(`), and the
-  // decoded value is what is kept, so no escape survives to hide one.
-  const value = decodeCssEscapes(raw).replace(/\s*!important\s*$/i, "").trim();
-  if (!allowed.has(property)) return null;
+  // decoded value is what is kept, so no escape survives to hide one. White
+  // space the decoding keeps escaped stays escaped, and BREAKS_OUT drops the
+  // declaration: the browser reads `width:600px\9` as no width at all. In a
+  // font name an escaped space is the same as a plain one, so it is plain.
+  const decoded = decodeCssEscapes(raw);
+  const value = withoutImportant(property === "font-family" ? decoded.replace(/\\(?:20|9|a) /g, " ") : decoded);
+  if (!ALLOWED_PROPERTIES.has(property)) return null;
   if (!value || BREAKS_OUT.test(value) || DANGEROUS_VALUE.test(value)) return null;
   if (styleHasExternalUrl(`${property}: ${value}`)) return null;
   const clamped = clampLengths(property, value);
@@ -345,10 +392,10 @@ function safeDeclaration(declaration: string, allowed: Set<string>): string | nu
 }
 
 /** Only whitelisted properties with safe values, `;`-separated, order kept. */
-function filterDeclarations(declarations: string, allowed: Set<string> = ALLOWED_PROPERTIES): string {
+function filterDeclarations(declarations: string): string {
   const kept: string[] = [];
   for (const declaration of declarations.split(";")) {
-    const safe = safeDeclaration(declaration, allowed);
+    const safe = safeDeclaration(declaration);
     if (safe) kept.push(safe);
   }
   return kept.join("; ");
@@ -361,7 +408,7 @@ function filterDeclarations(declarations: string, allowed: Set<string> = ALLOWED
  */
 export function sanitizeTableStyle(style: string | null): string | null {
   if (!style) return null;
-  return filterDeclarations(style, ALLOWED_ATTRIBUTE_PROPERTIES) || null;
+  return filterDeclarations(style) || null;
 }
 
 function appendStyle(el: Element, declarations: string) {
@@ -409,7 +456,7 @@ function mapLegacyAttributes(el: Element) {
   const width = el.getAttribute("width");
   if (width && /^\d+$/.test(width) && !/(^|[^-])width\s*:/i.test(style)) add.push(`width: ${width}px`);
   const height = el.getAttribute("height");
-  if (height && /^\d+$/.test(height) && !/height\s*:/i.test(style)) add.push(`height: ${height}px`);
+  if (height && /^\d+$/.test(height) && !/(^|[^-])height\s*:/i.test(style)) add.push(`height: ${height}px`);
   // Legacy align/valign: the schema's align parser reads the style, not the attribute.
   const align = el.getAttribute("align");
   if (align && /^(left|right|center|justify)$/i.test(align) && !/text-align\s*:/i.test(style)) {
@@ -473,7 +520,31 @@ function applyContentLayout(doc: Document) {
     // The spreadsheet's own grid lines are replaced by the composer's.
     stripStyleProperties(cell, /^border/i);
     stripNoWrap(cell);
+    completePadding(cell);
   }
+}
+
+const PADDING_SIDES = ["top", "right", "bottom", "left"] as const;
+
+/**
+ * A cell that sets the padding of some sides (Excel: top, right and left,
+ * 1px) had the side it leaves out take the composer's default 6px, which
+ * made every row taller than in the sheet (#2008). In the sheet that side
+ * is the table's cellpadding (Excel writes 0), or the browser's 1px.
+ */
+function completePadding(cell: Element) {
+  const style = cell.getAttribute("style");
+  if (!style) return;
+  const properties = style
+    .split(";")
+    .map((d) => d.slice(0, d.indexOf(":")).trim().toLowerCase())
+    .filter(Boolean);
+  if (properties.includes("padding")) return;
+  const missing = PADDING_SIDES.filter((side) => !properties.includes(`padding-${side}`));
+  if (missing.length === 0 || missing.length === PADDING_SIDES.length) return;
+  const cellpadding = cell.closest("table")?.getAttribute("cellpadding")?.trim() ?? "";
+  const fallback = /^\d{1,3}$/.test(cellpadding) ? Number(cellpadding) : 1;
+  setStyleDeclarations(cell, missing.map((side) => `padding-${side}: ${fallback}px`));
 }
 
 /**
@@ -693,11 +764,13 @@ function dropDefaultTextColour(doc: Document) {
  * Moves clipboard class rules onto the elements they style, maps legacy
  * bgcolor/width/height attributes, and returns HTML the table schema can
  * parse with its style attribute. Non-Office HTML without a style block is
- * returned unchanged.
+ * returned unchanged. Every paste comes through here before anything parses
+ * it, so CSS nested too deep for the browser is taken out first.
  */
-export function inlineClipboardStyles(html: string): string {
-  if (!HAS_TABLE.test(html)) return html;
-  if (!OFFICE_DOCUMENT.test(html) && !HAS_STYLE_BLOCK.test(html) && !FIXED_LAYOUT.test(html)) return html;
+export function inlineClipboardStyles(pasted: string): string {
+  const html = boundNesting(pasted);
+  if (!namesTag(html, "table")) return html;
+  if (!OFFICE_DOCUMENT.test(html) && !namesTag(html, "style") && !FIXED_LAYOUT.test(html)) return html;
 
   const doc = new DOMParser().parseFromString(html, "text/html");
   const styleText = Array.from(doc.querySelectorAll("style"))
@@ -814,17 +887,18 @@ function copyStyleToFreshCells(
     // "before" shifts the reference row one further down in the new doc.
     const refRow = side === "after" ? rect.bottom - 1 : rect.top + 1;
     if (refRow < 0 || refRow >= map.height) return;
-    let rowPos = rect.tableStart;
-    for (let i = 0; i < insertRow; i++) rowPos += newTable.child(i).nodeSize;
-    const row = newTable.child(insertRow);
-    let col = 0;
-    row.forEach((cell, offset) => {
+    for (let col = 0; col < map.width; col++) {
+      const index = insertRow * map.width + col;
+      const pos = map.map[index];
+      // A cell that starts here, not one a merged cell covers from above or before.
+      if (insertRow > 0 && map.map[index - map.width] === pos) continue;
+      if (col > 0 && map.map[index - 1] === pos) continue;
+      const cell = newTable.nodeAt(pos);
       const ref = newTable.nodeAt(map.map[refRow * map.width + col]);
-      if (ref?.attrs.style != null) {
-        tr.setNodeMarkup(rowPos + 1 + offset, null, { ...cell.attrs, style: ref.attrs.style });
+      if (cell && ref?.attrs.style != null) {
+        tr.setNodeMarkup(rect.tableStart + pos, null, { ...cell.attrs, style: ref.attrs.style });
       }
-      col += cell.attrs.colspan;
-    });
+    }
   } else {
     const insertCol = side === "after" ? rect.right : rect.left;
     const refCol = side === "after" ? rect.right - 1 : rect.left + 1;

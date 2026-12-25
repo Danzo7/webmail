@@ -4,7 +4,7 @@ import { useTranslations } from 'next-intl';
 import { AlertTriangle } from '@/components/icons';
 import { useConfig } from '@/hooks/use-config';
 import { productName } from '@/lib/product-name';
-import { cn } from '@/lib/utils';
+import { cn } from '@/lib/cn';
 import { HIGH_RISK_PERMISSIONS, permissionKey, visiblePermissions } from '@/lib/plugin-sandbox/permission-text';
 
 interface PluginPermissionListProps {
@@ -46,7 +46,7 @@ export function PluginPermissionList({ permissions, httpOrigins, apiPostPaths, c
                 {targets && targets.length > 0 && (
                   <ul className="mt-1 space-y-0.5">
                     {targets.map((target) => (
-                      <li key={target} className="break-all font-mono text-[0.6875rem] text-foreground">{target}</li>
+                      <li key={target} className="break-all font-mono text-2xs text-foreground">{target}</li>
                     ))}
                   </ul>
                 )}

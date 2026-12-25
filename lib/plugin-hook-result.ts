@@ -4,26 +4,9 @@
 // changed in place has no effect: plugin handlers run in a sandboxed iframe
 // and receive a copy.
 
-import { uiHooks, type HookBus } from './plugin-hooks';
+import { uiHooks } from './plugin-hooks';
 import type { ExternalLinkContext } from './plugin-types';
-import { isOpenableLinkHref } from './email-sanitization';
-
-export type InterceptResult<V> = { allowed: false } | { allowed: true; value: V };
-
-/**
- * Ask every handler of an intercept bus once, in order. `false` stops the
- * action; any other return value goes through `accept`. See
- * HookBus.interceptWithValue.
- */
-export async function interceptWithResult<V>(
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  bus: HookBus<any>,
-  value: V,
-  accept: (result: unknown, current: V) => V | undefined,
-): Promise<InterceptResult<V>> {
-  if (!(bus && bus.size > 0)) return { allowed: true, value };
-  return bus.interceptWithValue(value, accept);
-}
+import { isOpenableLinkHref } from './email-links';
 
 /**
  * `accept` for onBeforeExternalLink: a handler may return `{ href }` to send
@@ -124,7 +107,8 @@ export function gateLinkClick(event: { target: EventTarget | null; button: numbe
   if (event.type === 'auxclick' ? event.button !== 1 : event.button !== 0) return;
   const link = (event.target as Element | null)?.closest?.('a[href]') as HTMLAnchorElement | null;
   if (!link) return;
-  const href = link.getAttribute('href') ?? '';
+  // A page link gatePageLinks pointed at the open-link page keeps its own address aside.
+  const href = link.getAttribute('data-link-href') ?? link.getAttribute('href') ?? '';
   if (!/^https?:/i.test(href.trim())) return;
   event.preventDefault();
   event.stopPropagation();

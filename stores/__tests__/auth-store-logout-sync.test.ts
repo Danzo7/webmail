@@ -6,29 +6,7 @@ import { createConfig } from '@/lib/__tests__/fixtures/config';
 // the server copy overwrote them on the next load.
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-vi.mock('@/lib/jmap/client', () => {
-  class JMAPClient {
-    constructor(public serverUrl: string, public username: string, public password: string) {}
-    static withBearer() { throw new Error('not used'); }
-    async connect() {}
-    getSessionUsername() { return this.username; }
-    getUsername() { return this.username; }
-    async getIdentities() { return [{ id: 'a', email: this.username, name: this.username, mayDelete: false }]; }
-    getAuthHeader() { return 'Basic eA=='; }
-    onConnectionChange() {}
-    onRateLimit() {}
-    getRateLimitRemainingMs() { return 0; }
-    supportsContacts() { return false; }
-    supportsPrincipals() { return false; }
-    supportsVacationResponse() { return false; }
-    supportsCalendars() { return false; }
-    supportsSieve() { return false; }
-    disconnect() {}
-    getAccountId() { return 'acct'; }
-  }
-  class RateLimitError extends Error {}
-  return { JMAPClient, RateLimitError };
-});
+vi.mock('@/lib/jmap/client', () => import('./helpers/login-client'));
 vi.mock('@/lib/stalwart/principal', () => ({ fetchPrincipalDisplayName: async () => null }));
 
 import { useAuthStore } from '@/stores/auth-store';
@@ -73,8 +51,14 @@ it('after signing out of A, settings edits made in B are synced', async () => {
   await useAuthStore.getState().logout();   // "Sign out" of A; the app stays signed in as B
   await sleep(50);
   posts.length = 0;
-  useSettingsStore.getState().updateSetting('fontSize', 'small' as never);
-  await sleep(2300);
+  // The push waits out the sync's debounce.
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  try {
+    useSettingsStore.getState().updateSetting('fontSize', 'small' as never);
+    await vi.advanceTimersByTimeAsync(2_000);
+  } finally {
+    vi.useRealTimers();
+  }
   expect(useAuthStore.getState().activeAccountId).toBe(B.id);
-  expect(posts).toContain('b@x.test');
-}, 15000);
+  await vi.waitFor(() => expect(posts).toContain('b@x.test'));
+});

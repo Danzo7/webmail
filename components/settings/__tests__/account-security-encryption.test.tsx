@@ -4,15 +4,14 @@ import { AccountSecuritySettings } from '@/components/settings/account-security-
 import { useAccountSecurityStore, type EncryptionType } from '@/stores/account-security-store';
 import { useAuthStore } from '@/stores/auth-store';
 
-// Settings > Security, encryption at rest: Stalwart 1.0.2 and later report
-// `Enabled` and take the cipher from the key; 1.0.0 and 1.0.1 report the
-// per-account cipher (Aes128 / Aes256).
+// Settings > Security, encryption at rest: Stalwart reports `Enabled` and
+// takes the cipher from the key.
 
 function renderWith(type: EncryptionType) {
   useAuthStore.setState({ isAuthenticated: false, authMode: 'basic', client: null } as never);
   useAccountSecurityStore.setState({
     isStalwart: true, isProbing: false, otpEnabled: false, isSaving: false,
-    isLoadingAuth: false, isLoadingPrincipal: false, displayName: 'Ann',
+    isLoadingAuth: false, displayName: 'Ann',
     appPasswords: [], apiKeys: [],
     publicKeys: [
       { id: 'k1', description: 'Used key', key: 'ARMORED-1', emailAddresses: [] },
@@ -30,20 +29,24 @@ function openConfigureForOtherKey() {
 }
 
 describe('encryption at rest settings', () => {
-  it('labels the key in use without the raw Enabled type (Stalwart 1.0.2 and later)', () => {
+  it('labels the key in use without the raw Enabled type, and offers no cipher', () => {
     renderWith('Enabled');
     expect(screen.queryByText('Enabled')).toBeNull();
     expect(screen.getByText(/encryption\.in_use/)).toBeTruthy();
 
     openConfigureForOtherKey();
-    expect(screen.queryByLabelText(/encryption\.algorithm_label/)).toBeNull();
+    expect(screen.queryByRole('combobox')).toBeNull();
   });
 
-  it('shows the cipher and the cipher picker when the server reports one (Stalwart 1.0.0 and 1.0.1)', () => {
-    renderWith('Aes256');
-    expect(screen.getByText('AES-256', { selector: 'span' })).toBeTruthy();
-
-    openConfigureForOtherKey();
-    expect(screen.getByLabelText(/encryption\.algorithm_label/)).toBeTruthy();
+  it('keeps the section title while the keys load', () => {
+    useAuthStore.setState({ isAuthenticated: false, authMode: 'basic', client: null } as never);
+    useAccountSecurityStore.setState({
+      isStalwart: true, isProbing: false, otpEnabled: false, isSaving: false,
+      isLoadingAuth: true, displayName: 'Ann',
+      appPasswords: [], apiKeys: [], publicKeys: [], encryptionConfig: null,
+    } as never);
+    render(<AccountSecuritySettings />);
+    expect(screen.getByRole('heading', { name: /encryption\.section_title/ })).toBeTruthy();
+    expect(screen.queryByRole('heading', { name: /public_keys\.title/ })).toBeNull();
   });
 });

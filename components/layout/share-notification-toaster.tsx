@@ -4,6 +4,8 @@ import { useEffect, useRef } from "react";
 import { useTranslations } from "next-intl";
 import type { IJMAPClient } from "@/lib/jmap/client-interface";
 import type { ShareNotification } from "@/lib/jmap/types";
+import { buildCalendarPath, buildSharedFilesPath, mailDeepLinkPath } from "@/lib/deep-links";
+import { recordNotification } from "@/stores/notification-center-store";
 import { useShareNotificationStore } from "@/stores/share-notification-store";
 import { useEmailStore } from "@/stores/email-store";
 import { useCalendarStore } from "@/stores/calendar-store";
@@ -24,6 +26,23 @@ const OBJECT_KEYS: Record<string, string> = {
   AddressBook: "address_book",
   FileNode: "files",
 };
+
+/** Where the notice's entry in the bell leads. Nowhere once the share is gone. */
+export function shareNotificationPath(n: ShareNotification): string | undefined {
+  if (shareNotificationKind(n) === "revoked") return undefined;
+  switch (n.objectType) {
+    case "Mailbox":
+      return mailDeepLinkPath({ kind: "folder", ref: n.objectId, ownerAccountId: n.objectAccountId });
+    case "Calendar":
+      return buildCalendarPath({ view: "month", date: null });
+    case "AddressBook":
+      return "/contacts";
+    case "FileNode":
+      return buildSharedFilesPath(`${n.objectAccountId}:${n.objectId}`);
+    default:
+      return undefined;
+  }
+}
 
 /** From this many notifications by one person, one toast says how many. */
 export const SUMMARY_FROM = 3;
@@ -91,8 +110,9 @@ function storedName(n: ShareNotification): string | undefined {
 export function ShareNotificationToaster({ client }: { client: IJMAPClient | null }) {
   const t = useTranslations("share_notifications");
   const pending = useShareNotificationStore((s) => s.pending);
+  const owner = useShareNotificationStore((s) => s.owner);
   const acknowledge = useShareNotificationStore((s) => s.acknowledge);
-  const handled = useRef(new Set<string>());
+  const handled = useRef(new WeakSet<ShareNotification>());
 
   // Initial pull; pushes call fetch() from the email store's state handler.
   useEffect(() => {
@@ -101,10 +121,10 @@ export function ShareNotificationToaster({ client }: { client: IJMAPClient | nul
   }, [client]);
 
   useEffect(() => {
-    if (!client || pending.length === 0) return;
-    const fresh = pending.filter((n) => !handled.current.has(n.id));
+    if (!client || owner !== client || pending.length === 0) return;
+    const fresh = pending.filter((n) => !handled.current.has(n));
     if (fresh.length === 0) return;
-    for (const n of fresh) handled.current.add(n.id);
+    for (const n of fresh) handled.current.add(n);
     const touched = new Set(fresh.map((n) => n.objectType));
     const names = new Map(fresh.map((n) => [n.id, n.name || storedName(n)]));
     const refreshes: Promise<unknown>[] = [];
@@ -116,6 +136,8 @@ export function ShareNotificationToaster({ client }: { client: IJMAPClient | nul
     if (touched.has("FileNode")) refreshes.push(useFileStore.getState().refresh());
     void (async () => {
       await Promise.allSettled(refreshes);
+      // Switched to another login meanwhile: they are shown on the way back.
+      if (useShareNotificationStore.getState().owner !== client) return;
       for (const n of fresh) if (!names.get(n.id)) names.set(n.id, storedName(n));
       for (const item of shareNotificationToasts(fresh, (n) => names.get(n.id))) {
         if (item.type === "summary") {
@@ -133,12 +155,16 @@ export function ShareNotificationToaster({ client }: { client: IJMAPClient | nul
           object: item.object,
           kind: objectKey ? t(`object.${objectKey}`) : n.objectType,
         });
-        if (kind === "revoked") toast.warning(message);
-        else toast.info(message);
+        const path = shareNotificationPath(n);
+        if (kind === "revoked") toast.warning(message, path ? { path } : undefined);
+        else {
+          toast.info(message);
+          if (path) recordNotification({ level: "info", title: message, body: "", path });
+        }
       }
       await acknowledge(client, fresh.map((n) => n.id));
     })();
-  }, [client, pending, acknowledge, t]);
+  }, [client, owner, pending, acknowledge, t]);
 
   return null;
 }

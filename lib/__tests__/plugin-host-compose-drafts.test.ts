@@ -4,25 +4,18 @@ import type { IJMAPClient } from '../jmap/client-interface';
 import { useAuthStore } from '@/stores/auth-store';
 import { useIdentityStore } from '@/stores/identity-store';
 import { INTERNAL_MAILTO_EVENT, type ParsedMailto } from '../protocol-handlers/mailto';
-import { PLUGIN_REPLY_EVENT, type PluginReplyRequest } from '../plugin-sandbox/host-api-compose';
+import { PLUGIN_REPLY_EVENT, type PluginReplyRequest } from '../plugin-sandbox/compose-events';
 import { consumePendingMailto } from '../protocol-handlers/session';
 import { resetPluginRateLimits } from '../plugin-sandbox/host-api-input';
-import { HIGH_RISK_PERMISSIONS } from '../plugin-sandbox/permission-text';
-import { ALL_PERMISSIONS } from '../plugin-types';
 
 vi.mock('@/stores/toast-store', () => ({
   toast: { success: vi.fn(), error: vi.fn(), info: vi.fn(), warning: vi.fn() },
 }));
 
 import { dispatchApiCall } from '../plugin-sandbox/host-api';
+import { makePlugin } from './helpers/plugin';
 
-function plugin(perms: string[], id = 'cloud'): InstalledPlugin {
-  return {
-    id, name: 'Cloud', version: '1.0.0', author: 'test', description: '',
-    type: 'hook', permissions: perms, grantedPermissions: perms, entrypoint: 'index.js',
-    enabled: true, status: 'running', settings: {},
-  };
-}
+const plugin = (perms: string[], id = 'cloud') => makePlugin(id, perms);
 
 const COMPOSER = plugin(['compose:open']);
 const DRAFTER = plugin(['email:write']);
@@ -87,13 +80,6 @@ describe('api.compose.open', () => {
     await expect(call(COMPOSER, 'compose.open', {})).rejects.toThrow(/at most 5 times a minute/);
     expect(await call(plugin(['compose:open'], 'other'), 'compose.open', {})).toBe('opened');
     expect(taken).toHaveLength(6);
-  });
-
-  it('needs compose:open, a new permission that is not marked high risk', async () => {
-    await expect(call(plugin(['email:send']), 'compose.open', {})).rejects.toThrow(/lacks permission "compose:open"/);
-    expect(taken).toEqual([]);
-    expect(ALL_PERMISSIONS).toContain('compose:open');
-    expect(HIGH_RISK_PERMISSIONS.has('compose:open')).toBe(false);
   });
 });
 

@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import type { Email, Mailbox } from '@/lib/jmap/types';
 import { clearAllHooks } from '@/lib/plugin-hooks';
 import { composerHandle } from '@/lib/plugin-sandbox/composer-registry';
+import './helpers/noop-resize-observer';
 
 // A quick reply that a pre-send question stopped (Back on the external
 // recipient confirm) must keep the typed text; one that went out clears it.
@@ -16,13 +17,6 @@ vi.mock('@/components/tour/tour-provider', () => ({
 }));
 vi.mock('@/components/plugins/plugin-slot', () => ({ PluginSlot: () => null }));
 vi.mock('@/hooks/use-plugin-slot-offers', () => ({ usePluginSlotOffers: () => [] }));
-
-class NoopResizeObserver {
-  observe() {}
-  unobserve() {}
-  disconnect() {}
-}
-vi.stubGlobal('ResizeObserver', NoopResizeObserver);
 
 const { EmailViewer } = await import('../email-viewer');
 
@@ -47,7 +41,7 @@ async function typeAndSend(onQuickReply: (body: string, extra?: { composerId?: s
   fireEvent.focus(box);
   fireEvent.change(box, { target: { value: 'My answer' } });
   fireEvent.click(screen.getByRole('button', { name: 'send' }));
-  await waitFor(() => expect(onQuickReply).toHaveBeenCalledWith('My answer', { composerId: expect.any(String) }));
+  await waitFor(() => expect(onQuickReply).toHaveBeenCalledWith('My answer', { composerId: expect.any(String), quickReplyKey: expect.any(String) }));
   await act(async () => { await new Promise((r) => setTimeout(r, 10)); });
   return box;
 }
@@ -77,16 +71,15 @@ describe('quick reply', () => {
 // mail-p2-8: Undo send on a quick reply brings its text back into this box.
 describe('quick reply after Undo send', () => {
   it('takes the undone text back into the box of the message it answered', async () => {
-    const { useQuickReplyRestoreStore } = await import('@/stores/quick-reply-restore-store');
-    useQuickReplyRestoreStore.setState({ pending: null });
+    const { quickReplyBoxFor } = await import('@/lib/quick-reply-boxes');
+    const { messageIdentity, messageKeyOf } = await import('@/lib/message-identity');
     render(<EmailViewer email={message} isLoading={false} mailboxes={mailboxes} selectedMailbox="inbox" currentMailboxRole="inbox" onQuickReply={vi.fn()} />);
     await act(async () => { await new Promise((r) => setTimeout(r, 10)); });
     const box = screen.getByPlaceholderText('quick_reply_to') as HTMLTextAreaElement;
-    act(() => { useQuickReplyRestoreStore.getState().restore('other', 'Not for this one'); });
-    expect(box.value).toBe('');
-    act(() => { useQuickReplyRestoreStore.getState().restore('m1', 'My answer'); });
+    const keyOf = (id: string) => messageKeyOf(messageIdentity(null, { ...message, id }), { id });
+    expect(quickReplyBoxFor(keyOf('other'))).toBeNull();
+    act(() => { quickReplyBoxFor(keyOf('m1'))!.keep('My answer', null); });
     await waitFor(() => expect(box.value).toBe('My answer'));
-    expect(useQuickReplyRestoreStore.getState().pending).toBeNull();
   });
 });
 

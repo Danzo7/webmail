@@ -5,6 +5,8 @@ import { useManagedSidebarApps } from '@/hooks/use-resolved-sidebar-apps';
 import { appUrlToFrameOrigin, inlineAppFrameOrigins } from '@/lib/security/app-frame-origins';
 import { readAppFrameOrigins, writeAppFrameOrigins } from '@/lib/security/app-frame-origins-client';
 import { sidebarAppHooks } from '@/lib/plugin-hooks';
+import { useSidebarAppFramesStore } from '@/stores/sidebar-app-frames-store';
+import { useIsEmbedded } from '@/hooks/use-is-embedded';
 
 export interface InlineAppState {
   id: string;
@@ -32,10 +34,12 @@ function takePendingInlineApp(): InlineAppState | null {
   }
 }
 
-export function useSidebarApps() {
+let nextHost = 0;
+
+/** `onOpen`: shows an app somewhere else than in the page's own pane (a tab in Pro). */
+export function useSidebarApps({ onOpen }: { onOpen?: (app: InlineAppState) => void } = {}) {
   const [showAppsModal, setShowAppsModal] = useState(false);
   const [inlineApp, setInlineApp] = useState<InlineAppState | null>(null);
-  const [loadedApps, setLoadedApps] = useState<InlineAppState[]>([]);
   const keepAppsLoaded = useSettingsStore((s) => s.keepAppsLoaded);
   const sidebarApps = useSettingsStore((s) => s.sidebarApps);
   const managedApps = useManagedSidebarApps();
@@ -59,11 +63,33 @@ export function useSidebarApps() {
     return () => { void sidebarAppHooks.onSidebarAppClose.emit({ appId: inlineAppId }); };
   }, [inlineAppId]);
 
-  const openInlineApp = useCallback((app: InlineAppState) => {
-    setInlineApp(app);
-    setLoadedApps((prev) => (prev.some((a) => a.id === app.id) ? prev : [...prev, app]));
+  // A link to an admin app opens it in the newest page that can show it
+  // (openLinkInSidebarApp). A page embedded in another (a Pro pane) is not
+  // one: the page around it shows the app.
+  const [hostId] = useState(() => ++nextHost);
+  const onOpenRef = useRef(onOpen);
+  onOpenRef.current = onOpen;
+  const showApp = useCallback((app: InlineAppState) => {
+    if (onOpenRef.current) onOpenRef.current(app);
+    else setInlineApp(app);
   }, []);
+  const embedded = useIsEmbedded();
+  useEffect(() => {
+    if (embedded) return;
+    const store = useSidebarAppFramesStore.getState();
+    store.addHost({ id: hostId, show: (app) => showApp({ id: app.id, url: app.url, name: app.name }) });
+    return () => useSidebarAppFramesStore.getState().removeHost(hostId);
+  }, [embedded, hostId, showApp]);
 
+  // The frames themselves live in the layout (SidebarAppFramesHost), so an app
+  // keeps its document when the user moves to another page. Each page starts
+  // with no app open.
+  const openInlineApp = useCallback((app: InlineAppState) => {
+    showApp(app);
+    useSidebarAppFramesStore.getState().open(app, useSettingsStore.getState().keepAppsLoaded);
+  }, [showApp]);
+
+  // First: what this document's CSP allows is read before the effect below writes the cookie.
   useEffect(() => {
     if (appliedOriginsRef.current === null) {
       appliedOriginsRef.current = readAppFrameOrigins();
@@ -75,9 +101,6 @@ export function useSidebarApps() {
   // Keep the cookie in step with the configured apps so the next document load
   // gets a CSP that covers them.
   useEffect(() => {
-    if (appliedOriginsRef.current === null) {
-      appliedOriginsRef.current = readAppFrameOrigins();
-    }
     writeAppFrameOrigins(inlineAppFrameOrigins(sidebarApps));
   }, [sidebarApps]);
 
@@ -120,9 +143,7 @@ export function useSidebarApps() {
   }, [sidebarApps, managedOrigins, openInlineApp]);
 
   const closeInlineApp = useCallback(() => {
-    if (!keepAppsLoaded) {
-      setLoadedApps((prev) => prev.filter((a) => a.id !== inlineApp?.id));
-    }
+    if (inlineApp) useSidebarAppFramesStore.getState().close(inlineApp.id, keepAppsLoaded);
     setInlineApp(null);
   }, [keepAppsLoaded, inlineApp]);
 
@@ -133,7 +154,6 @@ export function useSidebarApps() {
   return {
     showAppsModal,
     inlineApp,
-    loadedApps: keepAppsLoaded ? loadedApps : (inlineApp ? [inlineApp] : []),
     handleManageApps,
     handleInlineApp,
     closeInlineApp,

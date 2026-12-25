@@ -7,7 +7,6 @@ import {
   mergeSidebarApps,
   sanitizeDefaultSidebarApps,
 } from '@/lib/sidebar-apps';
-import { inlineAppFrameOrigins } from '@/lib/security/app-frame-origins';
 
 const app = (over: Record<string, unknown> = {}) => ({
   id: 'admin-app-1',
@@ -185,16 +184,6 @@ describe('mergeSidebarApps', () => {
   });
 });
 
-describe('CSP origins for admin apps', () => {
-  it('covers only the inline ones, which are the ones that get framed', () => {
-    const apps = sanitizeDefaultSidebarApps([
-      app({ id: 'a', url: 'https://framed.example.com/app', openMode: 'inline' }),
-      app({ id: 'b', url: 'https://newtab.example.com', openMode: 'tab' }),
-    ]);
-    expect(inlineAppFrameOrigins(apps)).toEqual(['https://framed.example.com']);
-  });
-});
-
 describe('sidebar app frame rights', () => {
   const chat = app({ id: 'admin-app-chat', url: 'https://chat.example.com/team', openMode: 'inline' });
   const base = 'allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox';
@@ -252,5 +241,20 @@ describe('sidebar app frame rights', () => {
     expect(managedAppOriginsWith(defaults, 'camera')).toEqual(['https://chat.example.com']);
     expect(managedAppOriginsWith(defaults, 'microphone')).toEqual(['https://chat.example.com', 'https://talk.example.com']);
     expect(managedAppOriginsWith(undefined, 'camera')).toEqual([]);
+  });
+});
+
+describe('an app of the policy that reports its count', () => {
+  const base = { id: 'chat', name: 'Chat', url: 'https://chat.example.com/', icon: 'Globe', showOnMobile: false };
+
+  it('keeps badge: true for an inline app only, absent otherwise', () => {
+    const [inline, tab, off] = sanitizeDefaultSidebarApps([
+      { ...base, openMode: 'inline', badge: true },
+      { ...base, id: 'tab', openMode: 'tab', badge: true },
+      { ...base, id: 'off', openMode: 'inline', badge: 'yes' },
+    ]);
+    expect(inline.badge).toBe(true);
+    expect(tab).not.toHaveProperty('badge');
+    expect(off).not.toHaveProperty('badge');
   });
 });

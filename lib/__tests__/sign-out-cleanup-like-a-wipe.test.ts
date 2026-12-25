@@ -72,6 +72,12 @@ describe('a full sign-out and what the next person in this tab finds', () => {
     for (const key of ['webdav-recent-files', 'webdav-favorites', 'webdav-last-path']) expect([key, localStorage.getItem(key)]).toEqual([key, null]);
   });
 
+  it('takes which team notes each login has seen, kept here where the server could not', async () => {
+    localStorage.setItem('bulwark-team-seen:login-1', JSON.stringify({ v: 1, a: { g: {} } }));
+    await signOut();
+    expect(localStorage.getItem('bulwark-team-seen:login-1')).toBeNull();
+  });
+
   it('closes the notifications still on screen with a sender and subject, or an event', async () => {
     await signOut();
     await vi.waitFor(() => {
@@ -83,10 +89,11 @@ describe('a full sign-out and what the next person in this tab finds', () => {
     sessionStorage.setItem('bulwark:pending-mailto', JSON.stringify({ to: ['secret@example.org'], body: 'Secret text', createdAt: Date.now() }));
     sessionStorage.setItem('bulwark:pending-webcal', JSON.stringify({ url: 'https://example.org/secret.ics', createdAt: Date.now() }));
     sessionStorage.setItem('plugin-oauth-callback', JSON.stringify({ code: 'c0de', state: 's' }));
+    sessionStorage.setItem('bulwark:pending-event-draft', JSON.stringify({ draft: { title: 'Diagnosis', description: 'Secret text' }, createdAt: Date.now() }));
     localStorage.setItem('plugin-oauth-callback', JSON.stringify({ code: 'c0de', state: 's' }));
     localStorage.setItem('dismissed-unsub-banners', JSON.stringify(['<secret-id@example.org>']));
     await signOut();
-    for (const key of ['bulwark:pending-mailto', 'bulwark:pending-webcal', 'plugin-oauth-callback']) expect([key, sessionStorage.getItem(key)]).toEqual([key, null]);
+    for (const key of ['bulwark:pending-mailto', 'bulwark:pending-webcal', 'plugin-oauth-callback', 'bulwark:pending-event-draft']) expect([key, sessionStorage.getItem(key)]).toEqual([key, null]);
     for (const key of ['plugin-oauth-callback', 'dismissed-unsub-banners']) expect([key, localStorage.getItem(key)]).toEqual([key, null]);
   });
 

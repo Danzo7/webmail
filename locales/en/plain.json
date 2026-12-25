@@ -12,7 +12,8 @@
       "totp_invalid": "This code is wrong or too old. Type the code your authenticator app shows right now.",
       "oauth_discovery_failed": "Sign-in through your organisation does not work right now. Try again later or ask your administrator.",
       "oauth_issuer_mismatch": "Sign-in through your organisation is not set up correctly. Ask your administrator to fix it.",
-      "token_exchange_failed": "Your password and code are correct, but the mail server did not let this app in. Ask your administrator to check the sign-in settings for this app."
+      "token_exchange_failed": "Your password and code are correct, but the mail server did not let this app in. Ask your administrator to check the sign-in settings for this app.",
+      "login_refused": "The mail server did not let this app sign you in. It did not check your code. Ask your administrator to check the sign-in settings for this app."
     },
     "token_hint": "Some mail providers give you a token instead of a password. Create one in your mail provider's settings, copy it, and paste it here.",
     "config_error": {
@@ -34,12 +35,6 @@
     "max_message": "Your organisation signs you out {hours, plural, one {# hour} other {# hours}} after you sign in. You will be signed out in {seconds, plural, one {# second} other {# seconds}}. Messages you are writing are saved as drafts.",
     "reason_max": "You were signed out because you were signed in for {hours, plural, one {# hour} other {# hours}}. That is the longest time your organisation allows.",
     "drafts_not_saved": "Some messages you were writing could not be saved as drafts."
-  },
-  "totp_reauth": {
-    "title": "Enter a new code",
-    "description": "Your last code is no longer valid. Open your authenticator app and type the new code to continue.",
-    "oauth_hint": "This question comes back from time to time. Your administrator can stop it by turning on a different way to sign in (OAuth).",
-    "code_label": "Code from your authenticator app"
   },
   "email_list": {
     "permanent_delete_confirm_message": "This message will be deleted for good. You can't get it back.",
@@ -90,7 +85,6 @@
     "submission_limit": "The server did not send the message because you reached a limit: {reason}",
     "send_plugin_failed": "Not sent. An add-on that sends the message did not work or took too long. Look in your Sent folder before you send it again.",
     "schedule_send_invalid": "Enter a date and a time.",
-    "schedule_send_cleanup_warning": "The message will be sent at the chosen time. But the draft could not be removed, so it is still in Drafts.",
     "invalid_recipient": "This is not a correct email address",
     "send_filing_warning": "Sent. But an old draft of this message may still be in Drafts.",
     "send_guard_failed": "Not sent. An add-on that checks messages before sending did not work or did not answer.",
@@ -110,10 +104,6 @@
     "copy_failed": "Could not copy. Try again.",
     "move_error": "The messages could not be moved to this folder. Try again.",
     "tag_failed": "The label could not be added. Try again.",
-    "identity_create_failed": "The sender address could not be added: {error}",
-    "identity_update_failed": "The sender address could not be changed: {error}",
-    "identity_delete_failed": "The sender address could not be deleted: {error}",
-    "identity_unauthorized": "You are not allowed to send from this email address. Ask your administrator if you need it.",
     "vacation_save_failed": "Your automatic reply could not be saved. Try again.",
     "filters_save_failed": "Your filter rules could not be saved. Try again.",
     "export_email_error": "The message could not be saved as a file. Try again.",
@@ -156,10 +146,6 @@
       "hide_account_switcher": {
         "description": "Hide the account list at the top of the folder list. You can still change accounts at the bottom of the left bar."
       },
-      "compose_placement": {
-        "description": "Where the button to write a new message is on a computer. On a phone it is always over the message list.",
-        "rail": "Top of the left bar"
-      },
       "show_rail_account_list": {
         "label": "Show your accounts in the left bar",
         "description": "Show a circle for each account at the bottom of the left bar, so you can change accounts quickly. A button to sign out is below them."
@@ -182,13 +168,8 @@
       "show_folder_total_count": {
         "description": "Show how many messages a folder or tag has in total, next to the number of unread ones."
       },
-      "favicon_unread_badge": {
-      },
       "show_shared_mail_accounts": {
         "description": "Show the folders of mailboxes that others share with you, under Shared in the folder list. Turn this off to hide them all, or hide single accounts below. Their calendars and contacts stay."
-      },
-      "pro_interface": {
-        "description": "A layout for large screens with many tabs and several accounts at once. You can go back to the normal layout at any time."
       },
       "account_marker": {
         "description": "In the combined folders, mark each message with the colour of its account."
@@ -215,7 +196,6 @@
         "relay_label": "Notification service",
         "relay_desc": "The service that passes notifications on to your device. Your administrator decides which ones you can choose.",
         "relay_locked_desc": "Your administrator chose the notification service. You can't change it.",
-        "status_unsupported": "This browser can't show notifications when the website is closed",
         "status_lite": "This version of the webmail can't send notifications when it is closed.",
         "reenable": "Turn on again",
         "ios_hint": "On iPhone and iPad, first add this website to your home screen. Safari only sends notifications for websites on the home screen.",
@@ -232,8 +212,7 @@
         "error_over_quota": "Too many devices get notifications for this account (the limit is usually 15). Remove devices you don't use any more, then try again."
       },
       "push_all": {
-        "description": "Turn notifications on or off for several accounts at once.",
-        "result_partial": "Turned on for {enabled} accounts. For {failed} accounts, it did not work."
+        "description": "Turn notifications on or off for several accounts at once."
       },
       "sound_selection": {
         "choose_desc": "Choose a sound. Click the speaker to hear it."
@@ -295,7 +274,7 @@
         "description": "Ask before several selected messages go to the Trash. Deleting for good always asks."
       },
       "list_columns": {
-        "description": "Show the list as a table with the columns From, Subject, Date and Size."
+        "description": "Show the list as a table. You can sort the columns and change their width."
       },
       "show_verification_codes": {
         "description": "When a message contains a sign-in or confirmation code, show a button to copy it. In the list, the button stays for one day."
@@ -360,9 +339,23 @@
       "mention_adds_recipient": {
         "description": "When you type @, you can also pick people from your contacts. If they are not a recipient yet, they are added to the message."
       },
+      "shared_sent_recipients": {
+        "description": "When you send from the address of a shared mailbox, you also get suggestions for people that mailbox has sent mail to. To find them, the app looks at the latest mail in the Sent folder of each shared mailbox when you sign in."
+      },
+      "collect_recipient_addresses": {
+        "description": "When you send mail to someone who is not in your contacts, the app keeps their address in an address book called \"Collected Addresses\". Next time you write, you get them as a suggestion. If you turn this off, no new addresses are kept. You can delete the ones that are there in Contacts."
+      },
       "hide_inline_image_attachments": {
         "label": "Don't list pictures in the text as attachments",
         "description": "Pictures that are part of the message text are not shown again in the list of attachments"
+      },
+      "attachment_actions": {
+        "label": "Buttons on attachments",
+        "description": "Pick the buttons you see on a file above the message. You can still click the file to open it",
+        "download": "Download",
+        "save_to_files": "Save to Files",
+        "rename": "Rename",
+        "copy_as_file": "Copy as file"
       },
       "attachment_image_previews": {
         "description": "Show small pictures of attached images instead of a file icon"
@@ -455,7 +448,6 @@
         "label": "Store mail encrypted",
         "description": "The server stores your mail in a locked form. Only your key can unlock it.",
         "error": "The encryption setting could not be changed. Try again.",
-        "algorithm_label": "Type of encryption",
         "encrypt_on_append": "Also encrypt mail that apps add to your mailbox",
         "allow_spam_training": "Let the spam filter learn from new mail before it is encrypted",
         "disable_message": "From now on, the server stores new mail without encryption."
@@ -482,11 +474,6 @@
       }
     },
     "identities": {
-      "description": "The email addresses you can send from",
-      "identities_count": {
-        "label": "Your sender addresses",
-        "description": "Addresses you can send mail from"
-      },
       "sub_addressing": {
         "label": "Addresses with a tag",
         "description": "Add a tag to your address, like user+shop@domain.com. Mail to it still reaches you, and you can sort it by the tag."
@@ -509,7 +496,6 @@
       "warnings": {
         "end_before_start": "The end date must come after the start date",
         "invalid_date": "Enter a start and end date with a time, or leave the field empty",
-        "empty_body": "The message is empty. People would get a reply with no text.",
         "subject_too_long": "The subject is too long for the server. Make it shorter (at most {max} bytes).",
         "body_too_long": "The message is too long for the server. Make it shorter (at most {max} bytes, with formatting).",
         "forward_address": "Enter the email address to forward to",
@@ -527,7 +513,6 @@
       "reorder": "Drag up or down to change the order. Drag left or right to put the folder in another folder.",
       "move_partial_error": "{count, plural, one {# folder} other {# folders}} could not be moved. Try again.",
       "confirm_delete": "Delete \"{name}\"? The messages in this folder go to the Trash.",
-      "cannot_delete_role": "This folder has a special job, like Inbox or Trash. Remove the job first, then you can delete it.",
       "error_delete_has_children": "The folder was not deleted because there are other folders inside it. Delete or move them first.",
       "error_delete_has_email": "The folder was not deleted because there are still messages in it. Move or delete them first.",
       "error_role": "The job of the folder could not be changed. Try again."
@@ -610,7 +595,6 @@
     },
     "filters": {
       "description": "Rules that sort new mail by themselves, for example into a folder",
-      "no_rules_description": "Make a rule, and new mail is sorted by itself",
       "vacation_active_description": "New mail gets an automatic reply",
       "delete_confirm": "Delete this rule?",
       "raw_editor": "Edit rules as code (Sieve)",
@@ -618,8 +602,6 @@
       "not_supported": "Your mail server can't use filter rules.",
       "match_all": "All conditions must be true",
       "match_any": "One condition is enough",
-      "stop_processing": "Don't check the rules below this one",
-      "value_placeholder_multi": "Value (put commas between several)",
       "condition_fields": {
         "header": "Other header line",
         "body": "Message text"
@@ -632,7 +614,6 @@
       "header_name": "Name of the header line",
       "opaque_warning": "These rules were changed in another app. You can only edit them here as code.",
       "open_sieve_editor": "Edit rules as code (Sieve)",
-      "expanded_view_description": "Show each rule with all its conditions and actions",
       "reset_warning": "This deletes all your current rules and starts again with none.",
       "validation_empty_conditions": "Add at least one condition and fill in its value",
       "validation_empty_actions": "Add at least one action",
@@ -649,11 +630,9 @@
         "validation_failed": "The code could not be checked. Try again."
       },
       "managed_by_tooltip": "{source} manages this. Change it in that app, or edit the rules as code.",
-      "apply_existing_unsupported": "Only some rules can also run on messages that are already here: rules that check the sender, recipients, subject or header lines, and that move, copy, mark as read, star or tag.",
       "validation_period_order": "The end date must come after the start date",
       "period_hint": "The rule works for messages that arrive in this time. Leave a field empty if there is no start or no end.",
-      "validation_period_invalid": "Enter a date with a time, or leave the field empty",
-      "apply_existing_period": "A rule with a time period only works for messages that arrive in that time. So it can't run on messages that are already here."
+      "validation_period_invalid": "Enter a date with a time, or leave the field empty"
     },
     "templates": {
       "description": "Save messages you write often and use them again. They can have gaps that you fill in each time.",
@@ -690,18 +669,8 @@
     "settings_error_description": "Your settings could not be loaded. Changes you make now may not be saved."
   },
   "identities": {
-    "delete_confirm": "Delete this sender address? You can't undo this.",
-    "cannot_delete": "You can't delete this sender address",
     "validation_errors": {
       "invalid_emails": "These email addresses are not correct: {emails}"
-    },
-    "form": {
-      "email_invalid": "Enter a correct email address",
-      "email_immutable": "You can't change the email address after you add it",
-      "signature_byte_limit_reached": "The signature is too long for the server"
-    },
-    "sub_address": {
-      "invalid_tag": "Use only letters, numbers and dashes (-) in the tag"
     }
   },
   "calendar": {
@@ -742,27 +711,6 @@
     "rights_keep_hint": "What they already have stays the same. Anything new gets the same rights as the rest of its kind, or read only.",
     "send_note": "People you give access can read and sort your mail and calendar. They can't send mail as you or for you. If several people need one address, ask your administrator for a shared mailbox.",
     "partial_title": "Some things could not be changed. Everything else is done."
-  },
-  "smime": {
-    "your_certificates_desc": "Add and manage your certificates. You need one to sign or encrypt mail with S/MIME.",
-    "recipient_certificates_desc": "Certificates of other people. With them, you can send encrypted mail to these people.",
-    "identity_bindings_desc": "Choose which certificate belongs to which of your sender addresses",
-    "defaults_desc": "Choose if new messages are signed or encrypted from the start",
-    "encrypt_by_default_desc": "Encrypt a message by itself when you have a certificate for every recipient",
-    "remember_unlocked_desc": "Keep your keys unlocked until you close this browser",
-    "p12_passphrase_desc": "Enter the password of this certificate file",
-    "storage_passphrase_desc": "Choose a password. It protects this key while it is saved in your browser.",
-    "unlock_key_desc": "Enter the password of this key to sign or open messages",
-    "cert_expired": "This certificate is no longer valid",
-    "status_encrypted_no_key": "This message is encrypted, but you don't have the key to open it",
-    "status_encrypted_failed": "This message is locked, and it could not be unlocked. You may not have the right key.",
-    "status_signed_invalid": "The signature is not valid. The message may have been changed.",
-    "status_signed_expired_cert": "Signed with a certificate that is no longer valid",
-    "status_signed_self_signed": "The signature is valid. But the sender made the certificate themselves, so nobody has checked who they are.",
-    "status_signed_mismatch": "The signature is valid, but it belongs to someone other than the sender",
-    "auto_import_signer_certs_desc": "When a signed message is checked, save the sender's certificate. Then you can send them encrypted mail later.",
-    "export_passphrase_desc": "Choose a password to protect the file you save",
-    "export_storage_desc": "Enter the password of this key to save it as a file"
   },
   "recover_deleted": {
     "load_failed": "Deleted mail could not be loaded. Try again."

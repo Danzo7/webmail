@@ -2,11 +2,18 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getPlugin } from '@/lib/admin/plugin-registry';
 import { getDevPlugin } from '@/lib/admin/plugin-dev';
 import { getPluginConfig, setPluginConfig, deletePluginConfigKey } from '@/lib/admin/plugin-config';
-import { requireAdminAuth } from '@/lib/admin/session';
-import { getStalwartCredentials } from '@/lib/stalwart/credentials';
-import { configReadOnlyResponse } from '@/lib/admin/config-read-only-response';
-import { storeUnavailableResponse } from '@/lib/admin/store-unavailable-response';
-import { adminSettings, declarationOf, isOrdinarySetting, ordinarySettings } from '@/lib/plugin-secrets/sealed';
+import { getClientIP, requireAdminAuth } from '@/lib/admin/session';
+import { auditLog } from '@/lib/admin/audit';
+import { getLiveStalwartCredentials } from '@/lib/stalwart/credentials';
+import { configWriteErrorResponse } from '@/lib/admin/config-read-only-response';
+import { storedDataUnavailableResponse } from '@/lib/stored-data-errors';
+import { SECRET_MASK, adminSettings, declarationOf, isOrdinarySetting, ordinarySettings } from '@/lib/plugin-secrets/sealed';
+import { EXTENSION_ID_RE } from '@/lib/admin/extension-id';
+import { notAuthenticated } from '@/lib/api/responses';
+import { readJsonBody } from '@/lib/api/json-body';
+import { credentialOriginProblem } from '@/lib/plugin-secrets/credentials';
+import { noStore } from '@/lib/api/no-store';
+import { internalServerError } from '@/lib/api/responses';
 
 /** Resolve a plugin from the persisted registry first, then PLUGIN_DEV_DIR. */
 async function resolvePlugin(id: string) {
@@ -19,8 +26,7 @@ async function resolvePlugin(id: string) {
 /**
  * GET /api/admin/plugins/[id]/config - Read plugin config
  *
- * - Admin sessions receive every field, including those declared
- *   `type: 'secret'` in the plugin's configSchema.
+ * - Admin sessions receive only a presence mask for secret fields.
  * - Authenticated mailbox users (the plugin running in their browser)
  *   receive only non-secret fields.
  * - A value that was stored as a secret is never among the non-secret
@@ -29,14 +35,14 @@ async function resolvePlugin(id: string) {
  * - Anonymous callers are rejected so unauthenticated visitors cannot
  *   enumerate plugin secrets.
  */
-export async function GET(
+export const GET = noStore(async function GET(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> },
 ) {
   try {
     const { id } = await params;
 
-    if (!/^[a-z0-9][a-z0-9-]*[a-z0-9]$/.test(id)) {
+    if (!EXTENSION_ID_RE.test(id)) {
       return NextResponse.json({ error: 'Invalid plugin ID' }, { status: 400 });
     }
 
@@ -48,10 +54,8 @@ export async function GET(
     const isAdmin = !publicOnly && !('error' in adminAuth);
 
     if (!isAdmin) {
-      const creds = await getStalwartCredentials(request);
-      if (!creds) {
-        return NextResponse.json({ error: 'Not authenticated' }, { status: 401 });
-      }
+      const creds = await getLiveStalwartCredentials(request);
+      if (!creds) return notAuthenticated();
     }
 
     const plugin = await resolvePlugin(id);
@@ -62,21 +66,19 @@ export async function GET(
     const config = await getPluginConfig(id);
 
     // A value stored as a secret stays one whatever the installed version
-    // declares for its key: users never get it, and the admin's page only
+    // declares for its key: users never get it, and the admin's page gets a mask only
     // while the field is still a secret (lib/plugin-secrets/sealed.ts).
     const response = isAdmin
       ? adminSettings(config, plugin.configSchema)
       : ordinarySettings(config, plugin.configSchema);
 
-    return NextResponse.json(response, {
-      headers: { 'Cache-Control': 'no-store' },
-    });
+    return NextResponse.json(response);
   } catch (error) {
-    const unavailable = storeUnavailableResponse(error);
+    const unavailable = storedDataUnavailableResponse(error);
     if (unavailable) return unavailable;
-    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
+    return internalServerError('Plugin config read error', error);
   }
-}
+});
 
 /**
  * PUT /api/admin/plugins/[id]/config - Set a config key
@@ -84,7 +86,7 @@ export async function GET(
  * Body: { key: string, value: unknown }
  * Requires admin authentication (checked via admin session).
  */
-export async function PUT(
+export const PUT = noStore(async function PUT(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> },
 ) {
@@ -94,7 +96,7 @@ export async function PUT(
 
     const { id } = await params;
 
-    if (!/^[a-z0-9][a-z0-9-]*[a-z0-9]$/.test(id)) {
+    if (!EXTENSION_ID_RE.test(id)) {
       return NextResponse.json({ error: 'Invalid plugin ID' }, { status: 400 });
     }
 
@@ -103,12 +105,8 @@ export async function PUT(
       return NextResponse.json({ error: 'Plugin not found' }, { status: 404 });
     }
 
-    let body: { key?: string; value?: unknown };
-    try {
-      body = await request.json();
-    } catch {
-      return NextResponse.json({ error: 'Invalid request body' }, { status: 400 });
-    }
+    const body: { key?: string; value?: unknown } = await readJsonBody(request);
+    if (body === undefined) return NextResponse.json({ error: 'Invalid request body' }, { status: 400 });
 
     if (!body.key || typeof body.key !== 'string') {
       return NextResponse.json({ error: 'key is required and must be a string' }, { status: 400 });
@@ -126,25 +124,37 @@ export async function PUT(
       );
     }
 
+    const declaration = declarationOf(plugin.configSchema, body.key);
+    if (declaration?.type === 'secret' && body.value === SECRET_MASK) {
+      return NextResponse.json({ ok: true });
+    }
+
+    // A server the proxy could never reach would leave the plugin's users
+    // with "not set up": refuse it and say how to fix it.
+    const originProblem = credentialOriginProblem(plugin.credentials, body.key, body.value);
+    if (originProblem) return NextResponse.json({ error: originProblem }, { status: 400 });
+
     // Stored with how the field is declared now: plain only into a field of
     // an ordinary kind, a secret otherwise, and it stays what it was stored as
     // when a later version declares the key differently.
-    const kind = isOrdinarySetting(declarationOf(plugin.configSchema, body.key)) ? 'plain' : 'secret';
+    const kind = isOrdinarySetting(declaration) ? 'plain' : 'secret';
     await setPluginConfig(id, body.key, body.value, kind);
+    // The setting's name only: any value may be a secret, or name one.
+    await auditLog('plugin.config', { id, setting: body.key }, getClientIP(request));
     return NextResponse.json({ ok: true });
   } catch (error) {
-    const readOnly = configReadOnlyResponse(error);
+    const readOnly = configWriteErrorResponse(error);
     if (readOnly) return readOnly;
-    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
+    return internalServerError('Plugin config save error', error);
   }
-}
+});
 
 /**
  * DELETE /api/admin/plugins/[id]/config - Delete a config key
  *
  * Body: { key: string }
  */
-export async function DELETE(
+export const DELETE = noStore(async function DELETE(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> },
 ) {
@@ -154,26 +164,24 @@ export async function DELETE(
 
     const { id } = await params;
 
-    if (!/^[a-z0-9][a-z0-9-]*[a-z0-9]$/.test(id)) {
+    if (!EXTENSION_ID_RE.test(id)) {
       return NextResponse.json({ error: 'Invalid plugin ID' }, { status: 400 });
     }
 
-    let body: { key?: string };
-    try {
-      body = await request.json();
-    } catch {
-      return NextResponse.json({ error: 'Invalid request body' }, { status: 400 });
-    }
+    const body: { key?: string } = await readJsonBody(request);
+    if (body === undefined) return NextResponse.json({ error: 'Invalid request body' }, { status: 400 });
 
     if (!body.key || typeof body.key !== 'string') {
       return NextResponse.json({ error: 'key is required' }, { status: 400 });
     }
 
-    await deletePluginConfigKey(id, body.key);
+    if (await deletePluginConfigKey(id, body.key)) {
+      await auditLog('plugin.config', { id, setting: body.key, removed: true }, getClientIP(request));
+    }
     return NextResponse.json({ ok: true });
   } catch (error) {
-    const readOnly = configReadOnlyResponse(error);
+    const readOnly = configWriteErrorResponse(error);
     if (readOnly) return readOnly;
-    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
+    return internalServerError('Plugin config delete error', error);
   }
-}
+});

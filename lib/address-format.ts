@@ -94,7 +94,7 @@ export function countryCodeFromName(country: string | undefined | null): string 
 // The country a UI language most likely means, for addresses without one.
 const LANGUAGE_COUNTRY: Record<string, string> = {
   de: "DE", nl: "NL", it: "IT", es: "ES", ca: "ES", pt: "PT", da: "DK", nb: "NO", nn: "NO", sv: "SE", fi: "FI",
-  pl: "PL", cs: "CZ", sk: "SK", hu: "HU", ro: "RO", tr: "TR", et: "EE", lv: "LV", lt: "LT", ru: "RU",
+  pl: "PL", cs: "CZ", sk: "SK", sl: "SI", hu: "HU", ro: "RO", tr: "TR", et: "EE", lv: "LV", lt: "LT", ru: "RU",
   uk: "UA", el: "GR", fr: "FR", en: "US",
 };
 
@@ -117,7 +117,8 @@ export function joinStreet(name: string, number: string, order: StreetOrder): st
 
 const HOUSE_NUMBER = String.raw`\d+\s?[a-zA-Z]?(?:\s?[-–/]\s?\d+\s?[a-zA-Z]?)?`;
 const NUMBER_LAST = new RegExp(String.raw`^(.*\S)\s+(${HOUSE_NUMBER})$`);
-const NUMBER_FIRST = new RegExp(String.raw`^(${HOUSE_NUMBER})\s+(\S.*)$`);
+// In front of the street a letter after a space is a direction: "123 N Main St".
+const NUMBER_FIRST = /^(\d+[a-zA-Z]?(?:\s?[-–/]\s?\d+[a-zA-Z]?)?)\s+(\S.*)$/;
 
 /**
  * Splits a typed street line into street name and house number where the

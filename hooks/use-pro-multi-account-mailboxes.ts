@@ -3,7 +3,7 @@
 import { useEffect, useRef } from "react";
 import { useAccountStore } from "@/stores/account-store";
 import { useAuthStore } from "@/stores/auth-store";
-import { invalidateUnifiedMailboxes, loadAccountMailboxes } from "@/stores/email-store";
+import { invalidateUnifiedMailboxes, loadAccountMailboxes, unifiedMailboxMatchesState } from "@/stores/email/account-clients";
 import { useSettingsStore } from "@/stores/settings-store";
 import { useIsEmbedded } from "@/hooks/use-is-embedded";
 import type { IJMAPClient } from "@/lib/jmap/client-interface";
@@ -32,7 +32,7 @@ import { changesAnyType, subscribePushStateChanges } from "@/lib/push-events";
  * user moving between mailboxes expects fresh counters. Adding or removing an
  * account in another tab is still reflected without a reload.
  */
-export function useProMultiAccountMailboxes(): void {
+export function useProMultiAccountMailboxes(enabled = true): void {
   const isEmbedded = useIsEmbedded();
   const proInterface = useSettingsStore((s) => s.proInterface);
   // The ids of the connected logins, as one string: `accounts` itself changes
@@ -45,6 +45,7 @@ export function useProMultiAccountMailboxes(): void {
   const lastActive = useRef<string | null>(null);
 
   useEffect(() => {
+    if (!enabled) return;
     const connected = connectedSignature ? connectedSignature.split("\n") : [];
     if (!proInterface && !isEmbedded && connected.length < 2) return;
     if (connected.length === 0) return;
@@ -53,8 +54,13 @@ export function useProMultiAccountMailboxes(): void {
     const withShared = proInterface || isEmbedded;
 
     if (lastActive.current !== null && lastActive.current !== activeAccountId) {
-      invalidateUnifiedMailboxes();
-      loaded.current.clear();
+      for (const [id, client] of [...loaded.current]) {
+        const known = client.isPushStreamLive?.() ? client.getKnownState?.("Mailbox") : undefined;
+        if (!known || !unifiedMailboxMatchesState(client, withShared, known)) {
+          invalidateUnifiedMailboxes(client);
+          loaded.current.delete(id);
+        }
+      }
     }
     lastActive.current = activeAccountId;
 
@@ -71,7 +77,7 @@ export function useProMultiAccountMailboxes(): void {
         if (!ok && loaded.current.get(id) === client) loaded.current.delete(id);
       });
     }
-  }, [proInterface, isEmbedded, connectedSignature, activeAccountId]);
+  }, [enabled, proInterface, isEmbedded, connectedSignature, activeAccountId]);
 
   // The active login's counts live in `mailboxes` and follow its push there.
   // A background login's change re-reads its list. The mail view's own push
@@ -79,6 +85,7 @@ export function useProMultiAccountMailboxes(): void {
   // push itself, so this is a fetch, or nothing when the all-accounts views
   // have already read and published the list again.
   useEffect(() => {
+    if (!enabled) return;
     const timers = new Map<string, ReturnType<typeof setTimeout>>();
     const stop = subscribePushStateChanges((change, client, role) => {
       if (role === "active" || !changesAnyType(change, ["Mailbox", "Email"])) return;
@@ -95,7 +102,7 @@ export function useProMultiAccountMailboxes(): void {
       stop();
       for (const timer of timers.values()) clearTimeout(timer);
     };
-  }, [isEmbedded]);
+  }, [enabled, isEmbedded]);
 }
 
 /** How long a background login's changes are gathered before its folders are read again. */

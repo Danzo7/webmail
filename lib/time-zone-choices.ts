@@ -1,4 +1,5 @@
 import { canonicalTimeZone } from './timezone';
+import { setBounded } from './bounded-map';
 
 /**
  * The time zone list in Settings: each zone by its city and UTC offset
@@ -74,9 +75,34 @@ export function timeZoneCity(id: string): string {
   return parts.length > 2 ? `${city}, ${parts[1].replace(/_/g, ' ')}` : city;
 }
 
-function offsetOf(id: string, now: Date): { offset: string; minutes: number } {
+const MAX_FORMATTER_CACHE = 4096;
+const MAX_CHOICES_CACHE = 32;
+const CHOICES_BUCKET_MS = 60_000;
+
+const formatters = new Map<string, Intl.DateTimeFormat | null>();
+const choicesCache = new Map<string, { common: TimeZoneChoice[]; all: TimeZoneChoice[] }>();
+
+/** A formatter for zone `id` in `locale`, kept for the next call; null for a zone the browser refuses. */
+function zoneFormatter(id: string, locale: string | undefined, timeZoneName: 'longOffset' | 'longGeneric'): Intl.DateTimeFormat | null {
+  const key = `${timeZoneName}\0${locale ?? ''}\0${id}`;
+  const cached = formatters.get(key);
+  if (cached !== undefined) return cached;
+  let fmt: Intl.DateTimeFormat | null = null;
   try {
-    const part = new Intl.DateTimeFormat('en-US', { timeZone: id, timeZoneName: 'longOffset' })
+    fmt = new Intl.DateTimeFormat(locale, { timeZone: id, timeZoneName });
+  } catch {
+    // Not a zone of this browser.
+  }
+  if (formatters.size >= MAX_FORMATTER_CACHE) formatters.clear();
+  formatters.set(key, fmt);
+  return fmt;
+}
+
+function offsetOf(id: string, now: Date): { offset: string; minutes: number } {
+  const fmt = zoneFormatter(id, 'en-US', 'longOffset');
+  if (!fmt) return { offset: 'GMT', minutes: 0 };
+  try {
+    const part = fmt
       .formatToParts(now)
       .find((p) => p.type === 'timeZoneName')?.value ?? 'GMT';
     const m = /GMT([+-])(\d{2}):(\d{2})/.exec(part);
@@ -89,8 +115,10 @@ function offsetOf(id: string, now: Date): { offset: string; minutes: number } {
 }
 
 function zoneName(id: string, locale: string | undefined, now: Date): string | undefined {
+  const fmt = zoneFormatter(id, locale, 'longGeneric');
+  if (!fmt) return undefined;
   try {
-    return new Intl.DateTimeFormat(locale, { timeZone: id, timeZoneName: 'longGeneric' })
+    return fmt
       .formatToParts(now)
       .find((p) => p.type === 'timeZoneName')?.value;
   } catch {
@@ -109,8 +137,15 @@ export function timeZoneChoices(
   opts: { locale?: string; now?: Date; extra?: string[] } = {},
 ): { common: TimeZoneChoice[]; all: TimeZoneChoice[] } {
   const now = opts.now ?? new Date();
+  const extra = (opts.extra ?? []).filter(Boolean);
+  const ts = now.getTime();
+  const bucket = Number.isFinite(ts) ? Math.floor(ts / CHOICES_BUCKET_MS) : 'NaN';
+  const cacheKey = `${opts.locale ?? ''}\x1f${bucket}\x1f${extra.join('\0')}\x1f${zones.join('\0')}`;
+  const cached = choicesCache.get(cacheKey);
+  if (cached) return { common: cached.common.slice(), all: cached.all.slice() };
+
   const listed = new Set(zones);
-  for (const id of opts.extra ?? []) if (id) listed.add(id);
+  for (const id of extra) listed.add(id);
 
   const byCity = new Map<string, TimeZoneChoice>();
   for (const id of listed) {
@@ -119,7 +154,7 @@ export function timeZoneChoices(
     const key = `${city}|${minutes}`;
     const existing = byCity.get(key);
     // Keep an id the caller asked for (the stored one) over its alias.
-    if (existing && !(opts.extra ?? []).includes(id)) continue;
+    if (existing && !extra.includes(id)) continue;
     byCity.set(key, { value: id, city, offset, offsetMinutes: minutes, name: zoneName(id, opts.locale, now), common: false });
   }
   const all = [...byCity.values()].sort((a, b) => a.offsetMinutes - b.offsetMinutes || a.city.localeCompare(b.city));
@@ -132,7 +167,10 @@ export function timeZoneChoices(
       ?? all.find((c) => c.city === timeZoneCity(id));
     if (choice && !common.includes(choice)) common.push({ ...choice, common: true });
   }
-  return { common, all };
+
+  const result = { common, all };
+  setBounded(choicesCache, cacheKey, result, MAX_CHOICES_CACHE);
+  return { common: common.slice(), all: all.slice() };
 }
 
 

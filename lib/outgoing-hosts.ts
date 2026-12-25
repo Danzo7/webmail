@@ -7,30 +7,25 @@
  * true while the mode is on and while the config isn't known yet.
  */
 
+import { hostnameOf } from './http-url';
 import { noThirdPartyTraffic } from './third-party-mode';
 
 /** Exact host names of the built-in outside hosts (the registry repeats them; a test keeps both equal). */
 export const BUILT_IN_HOSTNAMES: readonly string[] = [
   'telemetry.bulwarkmail.org',
   'version.telemetry.bulwarkmail.org',
+  'license.bulwarkmail.org',
   'notifications.relay.bulwarkmail.org',
   'extensions.bulwarkmail.org',
   'connector.bulwarkmail.org',
   'icons.duckduckgo.com',
-  'api.mymemory.translated.net',
   'www.google.com',
+  'www.openstreetmap.org',
+  'cartes.app',
   'randomuser.me',
   'img.freepik.com',
   'redirector.gvt1.com',
 ];
-
-function hostnameOf(url: string): string | null {
-  try {
-    return new URL(url).hostname.toLowerCase();
-  } catch {
-    return null;
-  }
-}
 
 /** Whether a URL points at one of the built-in outside hosts. */
 export function isBuiltInHost(url: string): boolean {
@@ -45,11 +40,6 @@ export function relayAllowed(url: string): boolean {
 
 /** Sender icons through /api/favicon. */
 export function senderFaviconsAllowed(): boolean {
-  return !noThirdPartyTraffic();
-}
-
-/** The Google Maps link on an event's address. */
-export function mapsLinksAllowed(): boolean {
   return !noThirdPartyTraffic();
 }
 

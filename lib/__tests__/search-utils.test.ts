@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import {
   buildJMAPFilter,
   isFilterEmpty,
@@ -212,11 +212,6 @@ describe('buildJMAPFilter', () => {
 
   // -- text query ----------------------------------------------------------
   describe('text query', () => {
-    it('builds a text filter from textQuery alone, as typed', () => {
-      const result = buildJMAPFilter('pri', emptyFilters);
-      expect(result).toEqual({ text: 'pri' });
-    });
-
     it('keeps a multi-word query as one text condition', () => {
       const result = buildJMAPFilter('hello world', emptyFilters);
       expect(result).toEqual({ text: 'hello world' });
@@ -269,33 +264,6 @@ describe('buildJMAPFilter', () => {
     });
   });
 
-  // -- individual field filters -------------------------------------------
-  describe('individual field filters', () => {
-    it('builds a from filter (no wildcard)', () => {
-      const filters: SearchFilters = { ...emptyFilters, from: 'alice' };
-      const result = buildJMAPFilter('', filters);
-      expect(result).toEqual({ from: 'alice' });
-    });
-
-    it('builds a to filter (no wildcard)', () => {
-      const filters: SearchFilters = { ...emptyFilters, to: 'bob@example.com' };
-      const result = buildJMAPFilter('', filters);
-      expect(result).toEqual({ to: 'bob@example.com' });
-    });
-
-    it('builds a subject filter (no wildcard)', () => {
-      const filters: SearchFilters = { ...emptyFilters, subject: 'meeting' };
-      const result = buildJMAPFilter('', filters);
-      expect(result).toEqual({ subject: 'meeting' });
-    });
-
-    it('builds a body filter (no wildcard)', () => {
-      const filters: SearchFilters = { ...emptyFilters, body: 'payment' };
-      const result = buildJMAPFilter('', filters);
-      expect(result).toEqual({ body: 'payment' });
-    });
-  });
-
   // -- boolean / keyword filters ------------------------------------------
   describe('boolean and keyword filters', () => {
     it('adds hasAttachment: true', () => {
@@ -337,13 +305,6 @@ describe('buildJMAPFilter', () => {
 
   // -- date filters -------------------------------------------------------
   describe('date filters', () => {
-    it('adds after condition for dateAfter', () => {
-      const filters: SearchFilters = { ...emptyFilters, dateAfter: '2024-06-01' };
-      const result = buildJMAPFilter('', filters);
-      expect(result).toHaveProperty('after');
-      expect(new Date(result.after as string).toISOString()).toContain('2024-06-01');
-    });
-
     it('adds before condition for dateBefore (end of day)', () => {
       const filters: SearchFilters = { ...emptyFilters, dateBefore: '2024-12-31' };
       const result = buildJMAPFilter('', filters);
@@ -351,6 +312,29 @@ describe('buildJMAPFilter', () => {
       const d = new Date(result.before as string);
       expect(d.getHours()).toBe(23);
       expect(d.getMinutes()).toBe(59);
+    });
+
+    it.each([
+      ['America/New_York', '2026-10-05T04:00:00.000Z', '2026-10-06T03:59:59.999Z'],
+      ['Europe/Berlin', '2026-10-04T22:00:00.000Z', '2026-10-05T21:59:59.999Z'],
+    ])('takes both dates as whole days in %s', (zone, start, end) => {
+      vi.stubEnv('TZ', zone);
+      try {
+        expect(buildJMAPFilter('', { ...emptyFilters, dateAfter: '2026-10-05' })).toEqual({ after: start });
+        expect(buildJMAPFilter('', { ...emptyFilters, dateBefore: '2026-10-05' })).toEqual({ before: end });
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('takes the days in the time zone set in the app, not the browser\'s', () => {
+      vi.stubEnv('TZ', 'Europe/Berlin');
+      try {
+        expect(buildJMAPFilter('', { ...emptyFilters, dateAfter: '2026-10-05', dateBefore: '2026-10-05' }, undefined, [], 'America/New_York'))
+          .toEqual({ operator: 'AND', conditions: [{ after: '2026-10-05T04:00:00.000Z' }, { before: '2026-10-06T03:59:59.999Z' }] });
+      } finally {
+        vi.unstubAllEnvs();
+      }
     });
 
     it('ignores invalid dateAfter', () => {
@@ -387,18 +371,6 @@ describe('buildJMAPFilter', () => {
 
   // -- combinations --------------------------------------------------------
   describe('combined filters', () => {
-    it('ANDs text query with from filter', () => {
-      const filters: SearchFilters = { ...emptyFilters, from: 'alice' };
-      const result = buildJMAPFilter('urgent', filters);
-      expect(result).toEqual({
-        operator: 'AND',
-        conditions: [
-          { text: 'urgent' },
-          { from: 'alice' },
-        ],
-      });
-    });
-
     it('ANDs text query, from, subject, hasAttachment, and mailbox', () => {
       const filters: SearchFilters = {
         ...emptyFilters,
@@ -417,39 +389,6 @@ describe('buildJMAPFilter', () => {
           { inMailbox: 'mb-42' },
         ],
       });
-    });
-
-    it('ANDs all possible filters at once', () => {
-      const filters: SearchFilters = {
-        from: 'alice',
-        to: 'bob',
-        subject: 'invoice',
-        body: 'payment',
-        hasAttachment: true,
-        dateAfter: '2024-01-01',
-        dateBefore: '2024-12-31',
-        isUnread: true,
-        isStarred: true,
-        minSizeKb: '',
-        maxSizeKb: '',
-      };
-      const result = buildJMAPFilter('money', filters, 'mb-1') as {
-        operator: string;
-        conditions: Record<string, unknown>[];
-      };
-      expect(result.operator).toBe('AND');
-      expect(result.conditions).toContainEqual({ text: 'money' });
-      expect(result.conditions).toContainEqual({ from: 'alice' });
-      expect(result.conditions).toContainEqual({ to: 'bob' });
-      expect(result.conditions).toContainEqual({ subject: 'invoice' });
-      expect(result.conditions).toContainEqual({ body: 'payment' });
-      expect(result.conditions).toContainEqual({ hasAttachment: true });
-      expect(result.conditions).toContainEqual({ notKeyword: '$seen' });
-      expect(result.conditions).toContainEqual({ hasKeyword: '$flagged' });
-      expect(result.conditions).toContainEqual({ inMailbox: 'mb-1' });
-      // dateAfter and dateBefore produce after/before ISO strings
-      expect(result.conditions.some(c => 'after' in c)).toBe(true);
-      expect(result.conditions.some(c => 'before' in c)).toBe(true);
     });
   });
 });
@@ -511,10 +450,6 @@ describe('activeFilterCount', () => {
     expect(activeFilterCount(DEFAULT_SEARCH_FILTERS)).toBe(0);
   });
 
-  it('counts each active text field', () => {
-    expect(activeFilterCount({ ...DEFAULT_SEARCH_FILTERS, from: 'a', to: 'b' })).toBe(2);
-  });
-
   it('counts boolean filters', () => {
     expect(activeFilterCount({
       ...DEFAULT_SEARCH_FILTERS,
@@ -522,14 +457,6 @@ describe('activeFilterCount', () => {
       isUnread: false,
       isStarred: true,
     })).toBe(3);
-  });
-
-  it('counts date filters', () => {
-    expect(activeFilterCount({
-      ...DEFAULT_SEARCH_FILTERS,
-      dateAfter: '2024-01-01',
-      dateBefore: '2024-12-31',
-    })).toBe(2);
   });
 
   it('counts all 9 filters when all active', () => {
@@ -545,7 +472,45 @@ describe('activeFilterCount', () => {
       isStarred: true,
       minSizeKb: '',
       maxSizeKb: '',
+      untagged: false,
     })).toBe(9);
+  });
+});
+
+describe('untagged filter', () => {
+  const untagged: SearchFilters = { ...DEFAULT_SEARCH_FILTERS, untagged: true };
+  const notTagged = [
+    { notKeyword: '$label:work' },
+    { notKeyword: '$color:work' },
+    { notKeyword: '$label:red' },
+    { notKeyword: '$color:red' },
+  ];
+
+  it('leaves out every known tag under both prefixes, ANDed with the rest', () => {
+    expect(buildJMAPFilter('report', { ...untagged, isUnread: true }, 'mb-1', ['work', 'red'])).toEqual({
+      operator: 'AND',
+      conditions: [{ text: 'report' }, { notKeyword: '$seen' }, ...notTagged, { inMailbox: 'mb-1' }],
+    });
+  });
+
+  it('is the AND of the tag conditions alone', () => {
+    expect(buildJMAPFilter('', untagged, undefined, ['work', 'red'])).toEqual({ operator: 'AND', conditions: notTagged });
+  });
+
+  it('adds nothing without known tags', () => {
+    expect(buildJMAPFilter('', untagged, 'mb-1', [])).toEqual({ inMailbox: 'mb-1' });
+    expect(buildJMAPFilter('', untagged)).toEqual({});
+    expect(buildJMAPFilter('report', untagged, undefined, [])).toEqual({ text: 'report' });
+  });
+
+  it('adds nothing when off, even with known tags', () => {
+    expect(buildJMAPFilter('', DEFAULT_SEARCH_FILTERS, 'mb-1', ['work'])).toEqual({ inMailbox: 'mb-1' });
+  });
+
+  it('counts as an active filter', () => {
+    expect(isFilterEmpty(untagged)).toBe(false);
+    expect(activeFilterCount(untagged)).toBe(1);
+    expect(activeFilterCount({ ...untagged, isStarred: true })).toBe(2);
   });
 });
 

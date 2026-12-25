@@ -1,24 +1,13 @@
 import { isValidEmail } from "@/lib/validation";
-import { splitMailbox } from "@/lib/rfc5322-mailbox";
+import { splitMailbox, unquoteDisplayName } from "@/lib/rfc5322-mailbox";
+import { boundNesting } from "@/lib/html-nesting";
+import { parseHtmlSafely } from "@/lib/email-text";
 import { htmlToPlainText } from "@/lib/html-to-text";
-import { hasMeaningfulHtmlBody } from "@/lib/signature-utils";
-import { emailHooks } from "@/lib/plugin-hooks";
+import { hasMeaningfulHtmlBody } from "@/lib/meaningful-html";
+import { isPlainQuoteLine } from "@/lib/compose/plain-quote";
 import { Ellipsis, Lock, TriangleAlert } from "@/components/icons";
 import type { Email } from "@/lib/jmap/types";
-
-const HTML_ESCAPE_MAP = {
-  "&": "&amp;",
-  "<": "&lt;",
-  ">": "&gt;",
-  '"': "&quot;",
-  "'": "&#39;",
-} as const;
-
-function escapeHtml(value: string): string {
-  return value.replace(/[&<>"']/g, (char) =>
-    HTML_ESCAPE_MAP[char as keyof typeof HTML_ESCAPE_MAP]
-  );
-}
+import { blobToDataUri } from "@/lib/data-uri";
 
 /**
  * Picks the plain-text and HTML bodies of an original message for seeding a
@@ -81,18 +70,9 @@ function quoteBodiesOf(
     && textPart?.partId !== htmlPart?.partId && !hasMeaningfulHtmlBody(htmlValue);
   return {
     body,
-    htmlBody: htmlPartIsHtml && !bareHtmlBesideText ? htmlValue || undefined : undefined,
+    // The composer and the editor parse it: a quote, or a draft another client wrote.
+    htmlBody: htmlPartIsHtml && !bareHtmlBesideText && htmlValue ? boundNesting(htmlValue) : undefined,
   };
-}
-
-export function plainTextToComposerBody(text: string): string {
-  if (!text) return "";
-
-  return text
-    .replace(/\r\n?/g, "\n")
-    .split(/\n{2,}/)
-    .map((paragraph) => `<p>${escapeHtml(paragraph).replace(/\n/g, "<br>")}</p>`)
-    .join("");
 }
 
 // Transparent 1x1 GIF used as a stand-in src while the real inline image is
@@ -142,6 +122,22 @@ export function sniffImageMime(bytes: Uint8Array): string | null {
 }
 
 /**
+ * The bytes of an inline image part as a data: URL, with the type to send it
+ * under again: the declared one when it is image/*, else the one sniffed from
+ * the bytes (#543). Null when the bytes are no image.
+ */
+export async function inlineImageDataUrl(
+  buffer: ArrayBuffer,
+  declaredType: string | undefined,
+): Promise<{ dataUrl: string; type: string } | null> {
+  const type = (declaredType || "").startsWith("image/")
+    ? declaredType!
+    : sniffImageMime(new Uint8Array(buffer));
+  if (!type) return null;
+  return { dataUrl: await blobToDataUri(new Blob([buffer], { type })), type };
+}
+
+/**
  * Rewrites `<img src="cid:xxx">` references into `<img src="<placeholder>" data-cid="xxx">`
  * so TipTap can render the editor (the original cid: URL would 404) while still
  * carrying the cid through edits. The placeholder is swapped to the actual
@@ -149,7 +145,7 @@ export function sniffImageMime(bytes: Uint8Array): string | null {
  */
 export function rewriteCidImagesForEditor(html: string): string {
   if (!html || html.indexOf("cid:") === -1) return html;
-  const doc = new DOMParser().parseFromString(`<body>${html}</body>`, "text/html");
+  const doc = parseHtmlSafely(`<body>${html}</body>`);
   let touched = false;
   doc.querySelectorAll("img").forEach((img) => {
     const src = img.getAttribute("src") || "";
@@ -178,7 +174,7 @@ export function rewriteCidImagesForEditor(html: string): string {
 export function collectInlineImageCids(html: string): Set<string> {
   const cids = new Set<string>();
   if (!html || html.indexOf("data-cid") === -1) return cids;
-  const doc = new DOMParser().parseFromString(`<body>${html}</body>`, "text/html");
+  const doc = parseHtmlSafely(`<body>${html}</body>`);
   doc.querySelectorAll("img[data-cid]").forEach((img) => {
     const cid = img.getAttribute("data-cid");
     if (cid) cids.add(cid);
@@ -195,7 +191,7 @@ export function collectInlineImageCids(html: string): Set<string> {
  * the default keyword list is broad and multilingual (#570). We strip:
  *   - HTML mode: the QuotedHtml island ([data-quoted-html]) and any <blockquote>
  *     (the wrapper used when the original had no HTML part), then convert to text.
- *   - Plain-text mode: lines prefixed with ">" (the reply quote).
+ *   - Plain-text mode: quote lines (isPlainQuoteLine), the reply quote.
  *   - Both modes: everything from the "Forwarded message" separator onward, which
  *     also removes the forwarded From/Date/Subject header lines and the bare
  *     forwarded original (which carries no blockquote/island wrapper).
@@ -213,10 +209,10 @@ export function extractUserAuthoredText(
   if (plainTextMode) {
     text = body
       .split("\n")
-      .filter((line) => !/^\s*>/.test(line))
+      .filter((line) => !isPlainQuoteLine(line))
       .join("\n");
   } else {
-    const doc = new DOMParser().parseFromString(`<body>${body}</body>`, "text/html");
+    const doc = parseHtmlSafely(`<body>${body}</body>`);
     doc
       .querySelectorAll("[data-quoted-html], blockquote")
       .forEach((el) => el.remove());
@@ -266,11 +262,6 @@ export type Recipient = {
     icon?: IconName; // optional icon for display purposes. May be populated by plugins via the onRecipientChipsChange hook.
     enriched?: boolean; // optional flag to indicate if the recipient has been enriched by plugins via the onRecipientChipsChange hook.
   };
-};
-
-/** Enriches recipient chips with colors and icons. */
-export async function enrichChipsWithColorsAndIcons(chips: Recipient[]): Promise<Recipient[]> {
-  return await emailHooks.onRecipientChipsChange.transform(chips);
 };
 
 /**
@@ -376,15 +367,6 @@ export function formatRecipient(name: string | undefined, email: string): string
   return `${quoted} <${email}>`;
 }
 
-/** Strips a surrounding quoted-string (and its escapes) from a display name. */
-function unquoteName(name: string): string {
-  const trimmed = name.trim();
-  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
-    return trimmed.slice(1, -1).replace(/\\(["\\])/g, '$1');
-  }
-  return trimmed;
-}
-
 /** Index of the first colon outside quotes/angle brackets, or -1. */
 function findTopLevelColon(value: string): number {
   let inQuotes = false;
@@ -417,13 +399,13 @@ export function parseRecipient(s: string): Recipient {
       // Only accept the group form when at least one member is an address -
       // typed garbage like "Subject: hello;" stays a plain (invalid) recipient.
       if (members.some((m) => isValidEmail(m.email))) {
-        return { name: unquoteName(trimmed.slice(0, colon)), email: '', group: { members } };
+        return { name: unquoteDisplayName(trimmed.slice(0, colon)), email: '', group: { members } };
       }
     }
   }
   const angleMatch = trimmed.match(/^(.+?)\s*<([^>]+)>$/);
   if (angleMatch) {
-    return { name: unquoteName(angleMatch[1]), email: angleMatch[2].trim() };
+    return { name: unquoteDisplayName(angleMatch[1]), email: angleMatch[2].trim() };
   }
   return { email: trimmed };
 }
@@ -512,8 +494,11 @@ export function invalidRecipientAddresses(recipients: Recipient[]): string[] {
  * because pasted lists also use `;` and line breaks as separators.
  */
 function splitPasteEntries(value: string): string[] {
-  return splitRecipients(value, ',;\n\r');
+  return splitRecipients(value.replace(HEADER_LABEL, ''), ',;\n\r');
 }
+
+/** The label of a copied header line ("To:", "Cc:", "An:", "mailto:"): a word and a colon ahead of an address. */
+const HEADER_LABEL = /^[ \t]*[\p{L}\p{M}-]+[ \t\u00a0]*:(?=[^\n\r]*@)/gmu;
 
 /** True when a whitespace/semicolon token of `value` is an address in its own right. */
 function carriesAddress(value: string): boolean {
@@ -563,7 +548,7 @@ export function splitPastedRecipients(
     // 1. Structured: `Name <email>`, a bare address, or the whole
     //    `Name <email>` wrapped in quotes (unwrap once and retry).
     if (tryAdd(parseRecipient(entry))) continue;
-    const unwrapped = unquoteName(entry);
+    const unwrapped = unquoteDisplayName(entry);
     if (unwrapped !== entry && tryAdd(parseRecipient(unwrapped))) continue;
 
     // 2. `Name <email` with the closing bracket lost - splitMailbox tolerates
@@ -580,8 +565,8 @@ export function splitPastedRecipients(
 
     // 3. Fallback: a bare-address run (`a@x.com b@y.com`) or a
     //    `John Doe <j@x.com>` fragment where only the <addr> is valid.
-    //    Whitespace/semicolon-tokenize; leftover tokens stay behind.
-    for (const token of entry.split(/[\s;]+/).map((t) => t.trim()).filter(Boolean)) {
+    //    Tokenize at whitespace and separators; leftover tokens stay behind.
+    for (const token of entry.split(/[\s,;]+/).map((t) => t.trim()).filter(Boolean)) {
       if (!tryAdd({ email: token.replace(/^<|>$/g, '') })) invalid.push(token);
     }
   }
@@ -600,7 +585,7 @@ export function replaceInlineImagePlaceholders(
 ): string {
   if (!html || cidToDataUrl.size === 0) return html;
   if (html.indexOf("data-cid") === -1) return html;
-  const doc = new DOMParser().parseFromString(`<body>${html}</body>`, "text/html");
+  const doc = parseHtmlSafely(`<body>${html}</body>`);
   let changed = false;
   doc.querySelectorAll("img[data-cid]").forEach((img) => {
     const cid = img.getAttribute("data-cid");

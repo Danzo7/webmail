@@ -1,22 +1,13 @@
-import { createHash, createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { logger } from '@/lib/logger';
-import { getSessionSecret } from '@/lib/auth/session-secret';
+import { isSessionPayload } from '@/lib/auth/crypto';
+import { ENVELOPE_MIN_LENGTH, openEnvelope, sealEnvelope, sessionKey } from '@/lib/auth/envelope';
 import { getStore, type CollectionOptions } from '@/lib/shared-store';
 import { isStoreUnavailable, isStoredDataUnreadable, StoredDataUnreadableError } from '@/lib/stored-data-errors';
 import { moveUnreadableAside } from '@/lib/stored-data-quarantine';
 
-const ALGORITHM = 'aes-256-gcm';
-const IV_LENGTH = 12;
-const TAG_LENGTH = 16;
-
 type Settings = Record<string, unknown>;
-
-function getKey(): Buffer {
-  const secret = getSessionSecret();
-  if (!secret) throw new Error('SESSION_SECRET not configured');
-  return createHash('sha256').update(secret).digest();
-}
 
 export function getSettingsDir(): string {
   return process.env.SETTINGS_DATA_DIR || path.join(process.cwd(), 'data', 'settings');
@@ -46,39 +37,36 @@ function collection() {
   return getStore().collection('settings', SETTINGS_COLLECTION);
 }
 
+/**
+ * What the document is, in its `p` field: a user picks everything else in
+ * it, and it must never open as a remembered session, which is sealed the
+ * same way (isSessionPayload in lib/auth/crypto.ts). Set over whatever the
+ * settings hold under that name, and taken off when they are read.
+ */
+const SETTINGS_PURPOSE = 'synced-settings';
+
 function encryptSettings(settings: Settings): Buffer {
-  const iv = randomBytes(IV_LENGTH);
-  const cipher = createCipheriv(ALGORITHM, getKey(), iv);
-  const encrypted = Buffer.concat([cipher.update(JSON.stringify(settings), 'utf8'), cipher.final()]);
-  return Buffer.concat([iv, cipher.getAuthTag(), encrypted]);
+  return sealEnvelope(sessionKey(), JSON.stringify({ ...settings, p: SETTINGS_PURPOSE }));
 }
 
 /**
  * Settings from stored bytes. Too short to hold anything reads as nothing
- * stored, as it always has; bytes that don't decrypt throw
- * StoredDataUnreadableError.
+ * stored, as it always has; bytes that don't decrypt, or hold a remembered
+ * session, throw StoredDataUnreadableError.
  */
 function decryptSettings(data: Buffer): Settings | null {
-  if (data.length < IV_LENGTH + TAG_LENGTH) return null;
-  const key = getKey();
+  if (data.length < ENVELOPE_MIN_LENGTH) return null;
+  const key = sessionKey();
   try {
-    const iv = data.subarray(0, IV_LENGTH);
-    const tag = data.subarray(IV_LENGTH, IV_LENGTH + TAG_LENGTH);
-    const encrypted = data.subarray(IV_LENGTH + TAG_LENGTH);
-
-    const decipher = createDecipheriv(ALGORITHM, key, iv);
-    decipher.setAuthTag(tag);
-
-    const decrypted = Buffer.concat([decipher.update(encrypted), decipher.final()]);
-    return JSON.parse(decrypted.toString('utf8'));
+    const opened: unknown = JSON.parse(openEnvelope(key, data));
+    if (isSessionPayload(opened)) throw new Error('Not settings');
+    if (!opened || typeof opened !== 'object' || (opened as Settings).p !== SETTINGS_PURPOSE) return opened as Settings | null;
+    const { p: _purpose, ...settings } = opened as Settings;
+    return settings;
   } catch (error) {
     logger.warn('Failed to decrypt user settings', { error: error instanceof Error ? error.message : 'Unknown error' });
     throw new StoredDataUnreadableError('settings', { cause: error });
   }
-}
-
-export async function saveUserSettings(username: string, serverUrl: string, settings: Settings): Promise<void> {
-  await collection().put(settingsId(username, serverUrl), encryptSettings(settings));
 }
 
 /**
@@ -104,6 +92,12 @@ export async function loadUserSettings(username: string, serverUrl: string): Pro
     if (isStoredDataUnreadable(error)) return null;
     throw error;
   }
+}
+
+/** How much is stored for the user's settings, in bytes; 0 for nothing, or when it can't be read. */
+export async function storedSettingsBytes(username: string, serverUrl: string): Promise<number> {
+  const stored = await collection().get(settingsId(username, serverUrl)).catch(() => null);
+  return stored?.data.length ?? 0;
 }
 
 /**

@@ -1,6 +1,6 @@
 import type { ConfigData } from '@/hooks/use-config';
 
-/** A complete server response; callers override only the behavior under test. */
+/** All required server fields. Tests for optional capabilities pass them as overrides. */
 export function createConfig(overrides: Partial<ConfigData> = {}): ConfigData {
   return {
     appName: 'Example Mail',
@@ -27,6 +27,7 @@ export function createConfig(overrides: Partial<ConfigData> = {}): ConfigData {
     loginPrivacyPolicyUrl: '',
     loginWebsiteUrl: '',
     loginUsernamePlaceholder: '',
+    loginForgotPasswordUrl: '',
     loginLogoMaxHeight: '',
     loginLogoMaxWidth: '',
     loginShowHeading: true,
@@ -36,7 +37,6 @@ export function createConfig(overrides: Partial<ConfigData> = {}): ConfigData {
     desktopBrowserSignIn: true,
     loginShowRememberMe: false,
     browserSessionSignIn: false,
-    loginShowVersion: true,
     demoMode: false,
     autoSsoEnabled: false,
     allowCustomJmapEndpoint: false,

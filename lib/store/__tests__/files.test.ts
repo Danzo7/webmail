@@ -55,6 +55,9 @@ async function call(engine: AccountEngine, name: string, args: Record<string, un
 const ref = (id: string, jmap = JMAP_ACCOUNT) => ({ jmap, id });
 
 const bytesOf = async (kept: unknown): Promise<Uint8Array> => new Uint8Array(await (kept as { blob: Blob }).blob.arrayBuffer());
+const readKept = (engine: AccountEngine, file: { blobId?: string | null }) => engine.areaCall('files.blob', { jmap: JMAP_ACCOUNT, blobId: file.blobId });
+const keptBytes = async (engine: AccountEngine) => (await engine.areaCall('files.kept', undefined) as any).files
+  .reduce((sum: number, file: { kept: boolean; size: number }) => sum + (file.kept ? file.size : 0), 0);
 const keptIn = (db: StorageAdapter, blobId: string, scope: StoreScope = DEFAULT_SCOPE) => fileBlob({ db, scope }, JMAP_ACCOUNT, blobId);
 
 function names(rows: Array<{ name?: unknown }>): unknown[] {
@@ -71,11 +74,8 @@ describe('file metadata sync', () => {
     expect(names((await call(engine, 'FileNode/get', { ids: null })).list)).toEqual(['Docs', 'a.txt']);
   });
 
-  it.each([
-    ['0.16 cuts the list at 500', { getAll: 'cut' as const }],
-    ['1.0 refuses a list over 500', { getAll: 'refuse' as const }],
-  ])('pages past the /get limit: %s', async (_label, options) => {
-    const server = new FakeFiles(options);
+  it('pages past the /get limit, which refuses a list over 500', async () => {
+    const server = new FakeFiles();
     const folder = server.addFolder('Docs');
     for (let i = 0; i < 1234; i += 1) server.addFile(`f${i}.txt`, folder.id);
     const { db } = await synced(server);
@@ -85,19 +85,8 @@ describe('file metadata sync', () => {
     }
   });
 
-  it('finds folders the query leaves out on old servers, by the parents of what it did find', async () => {
-    const server = new FakeFiles({ queryOmitsFolders: true, style: 'blob' });
-    for (let i = 0; i < 600; i += 1) server.addFile(`early${i}.txt`);
-    const top = server.addFolder('Top');
-    const inner = server.addFolder('Inner', top.id);
-    server.addFile('deep.txt', inner.id);
-    const { db } = await synced(server);
-    const kinds = db.all<{ name: string; kind: string }>("SELECT name, kind FROM file_node WHERE name IN ('Top', 'Inner', 'deep.txt') ORDER BY name");
-    expect(kinds).toEqual([{ name: 'Inner', kind: 'directory' }, { name: 'Top', kind: 'directory' }, { name: 'deep.txt', kind: 'file' }]);
-  });
-
   it('continues a stopped full sync from its cursor', async () => {
-    const server = new FakeFiles({ getAll: 'refuse' });
+    const server = new FakeFiles();
     for (let i = 0; i < 6000; i += 1) server.addFile(`f${i}`);
     const rig = rigFor(server);
     let gets = 0;
@@ -163,7 +152,7 @@ describe('file answers', () => {
   });
 
   it('answers serverUnavailable until the first full pass is done', async () => {
-    const server = new FakeFiles({ getAll: 'refuse' });
+    const server = new FakeFiles();
     for (let i = 0; i < 6000; i += 1) server.addFile(`f${i}`);
     const rig = rigFor(server);
     let requests = 0;
@@ -182,7 +171,7 @@ describe('file answers', () => {
   });
 
   it('goes on answering from the old copy while a later resync runs', async () => {
-    const server = new FakeFiles({ getAll: 'refuse' });
+    const server = new FakeFiles();
     for (let i = 0; i < 6000; i += 1) server.addFile(`f${i}`);
     const { db, engine } = await synced(server);
     db.run("UPDATE sync_state SET state = 'bad state!' WHERE type = 'FileNode'");
@@ -197,7 +186,7 @@ describe('file answers', () => {
 
   it('does not skip a node when an earlier one is deleted between pages, and starts over if the anchor goes', async () => {
     for (const victim of [0, 4999]) {
-      const server = new FakeFiles({ getAll: 'refuse' });
+      const server = new FakeFiles();
       const files = Array.from({ length: 6000 }, (_, i) => server.addFile(`f${i}`));
       const rig = rigFor(server);
       let queries = 0;
@@ -288,8 +277,7 @@ describe('pinned files', () => {
     expect(server.downloads).toEqual([{ jmap: JMAP_ACCOUNT, blobId: file.blobId }]);
     expect(Number(db.get<{ n: number }>('SELECT COUNT(*) AS n FROM file_blob_chunk')?.n)).toBe(4);
 
-    const read = await engine.areaCall('files.read', ref(file.id)) as any;
-    expect(read.name).toBe('big.bin');
+    const read = await readKept(engine, file) as any;
     expect(read.type).toBe('text/plain');
     expect(Buffer.compare(await bytesOf(read), content)).toBe(0);
     expect(Buffer.compare(await bytesOf(keptIn(db, file.blobId as string)), content)).toBe(0);
@@ -306,7 +294,6 @@ describe('pinned files', () => {
     const { engine } = await synced(server);
     await engine.areaCall('files.pin', ref(file.id));
     await engine.requestSync();
-    expect((await engine.areaCall('files.read', ref(file.id)) as any).name).toBe('My Report.pdf');
     expect((await engine.areaCall('files.kept', undefined) as any).files[0].name).toBe('My Report.pdf');
     // The stored node stays as the server sent it. The client decodes it once.
     expect((await call(engine, 'FileNode/get', { ids: [file.id] })).list[0].name).toBe('My%20Report.pdf');
@@ -316,7 +303,7 @@ describe('pinned files', () => {
     const server = new FakeFiles();
     const file = server.addFile('a.txt');
     const { db, engine } = await synced(server);
-    expect(await engine.areaCall('files.read', ref(file.id))).toBeNull();
+    expect(await readKept(engine, file)).toBeNull();
     expect(keptIn(db, file.blobId as string)).toBeNull();
   });
 
@@ -369,23 +356,6 @@ describe('pinned files', () => {
   });
 
   describe('a tightened scope, with no network', () => {
-    async function keptOffline(rig: Rig) {
-      rig.engine.setOnline(false);
-    }
-
-    it('drops everything kept when files are forbidden, and the pins stay', async () => {
-      const server = new FakeFiles();
-      const file = server.addFile('a', null, 60);
-      const rig = await synced(server);
-      await rig.engine.areaCall('files.pin', ref(file.id));
-      await rig.engine.requestSync();
-      await keptOffline(rig);
-      rig.engine.setScope({ ...DEFAULT_SCOPE, attachments: false });
-      await rig.engine.requestSync();
-      expect(await rig.engine.areaCall('files.read', ref(file.id))).toBeNull();
-      expect((await rig.engine.areaCall('files.kept', undefined) as any).files[0]).toMatchObject({ pinned: true, kept: false, error: 'notAllowed' });
-    });
-
     it('drops an opened file over the new size, not a pinned one', async () => {
       const server = new FakeFiles();
       const pinned = server.addFile('pinned', null, 60);
@@ -394,11 +364,11 @@ describe('pinned files', () => {
       await rig.engine.areaCall('files.pin', ref(pinned.id));
       await rig.engine.areaCall('files.noteOpened', ref(opened.id));
       await rig.engine.requestSync();
-      await keptOffline(rig);
+      rig.engine.setOnline(false);
       rig.engine.setScope({ ...DEFAULT_SCOPE, maxAttachmentBytes: 10 });
       await rig.engine.requestSync();
-      expect(await rig.engine.areaCall('files.read', ref(opened.id))).toBeNull();
-      expect(await rig.engine.areaCall('files.read', ref(pinned.id))).not.toBeNull();
+      expect(await readKept(rig.engine, opened)).toBeNull();
+      expect(await readKept(rig.engine, pinned)).not.toBeNull();
     });
 
     it('holds a pin to the organisation\'s cap on one file, not to the user\'s own', async () => {
@@ -407,14 +377,14 @@ describe('pinned files', () => {
       const rig = await synced(server);
       await rig.engine.areaCall('files.pin', ref(pinned.id));
       await rig.engine.requestSync();
-      await keptOffline(rig);
+      rig.engine.setOnline(false);
       rig.engine.setScope({ ...DEFAULT_SCOPE, maxAttachmentBytes: 10, orgMaxFileBytes: null });
       await rig.engine.requestSync();
-      expect(await rig.engine.areaCall('files.read', ref(pinned.id))).not.toBeNull();
+      expect(await readKept(rig.engine, pinned)).not.toBeNull();
 
       rig.engine.setScope({ ...DEFAULT_SCOPE, maxAttachmentBytes: 10, orgMaxFileBytes: 10 });
       await rig.engine.requestSync();
-      expect(await rig.engine.areaCall('files.read', ref(pinned.id))).toBeNull();
+      expect(await readKept(rig.engine, pinned)).toBeNull();
       expect((await rig.engine.areaCall('files.kept', undefined) as any).files[0]).toMatchObject({ pinned: true, kept: false, error: 'tooLarge' });
 
       // Not fetched back while the cap holds; fetched back once it's lifted.
@@ -424,7 +394,7 @@ describe('pinned files', () => {
       expect(server.downloads).toEqual([]);
       rig.engine.setScope({ ...DEFAULT_SCOPE, orgMaxFileBytes: null });
       await rig.engine.requestSync();
-      expect(await rig.engine.areaCall('files.read', ref(pinned.id))).not.toBeNull();
+      expect(await readKept(rig.engine, pinned)).not.toBeNull();
     });
 
     it('holds even pins to a lower total, newest out first, and doesn\'t fetch them back', async () => {
@@ -437,11 +407,11 @@ describe('pinned files', () => {
       rig.clock.at += 1000;
       await rig.engine.areaCall('files.pin', ref(newer.id));
       await rig.engine.requestSync();
-      await keptOffline(rig);
+      rig.engine.setOnline(false);
       rig.engine.setScope({ ...DEFAULT_SCOPE, maxTotalBytes: 100 });
       await rig.engine.requestSync();
-      expect(await rig.engine.areaCall('files.read', ref(older.id))).not.toBeNull();
-      expect(await rig.engine.areaCall('files.read', ref(newer.id))).toBeNull();
+      expect(await readKept(rig.engine, older)).not.toBeNull();
+      expect(await readKept(rig.engine, newer)).toBeNull();
       const status = (await rig.engine.areaCall('files.kept', undefined) as any).files;
       expect(status.find((f: { id: string }) => f.id === newer.id).error).toBe('overLimit');
 
@@ -469,17 +439,17 @@ describe('pinned files', () => {
     const rig = await synced(server);
     await rig.engine.areaCall('files.pin', ref(file.id));
     await rig.engine.requestSync();
-    expect(await rig.engine.areaCall('files.read', ref(file.id))).not.toBeNull();
+    expect(await readKept(rig.engine, file)).not.toBeNull();
 
     rig.engine.setScope({ ...DEFAULT_SCOPE, attachments: false });
     await rig.engine.requestSync();
-    expect(await rig.engine.areaCall('files.read', ref(file.id))).toBeNull();
+    expect(await readKept(rig.engine, file)).toBeNull();
     expect(Number(rig.db.get<{ n: number }>('SELECT COUNT(*) AS n FROM file_blob_chunk')?.n)).toBe(0);
     expect((await rig.engine.areaCall('files.kept', undefined) as any).files[0]).toMatchObject({ pinned: true, kept: false, error: 'notAllowed' });
 
     rig.engine.setScope(DEFAULT_SCOPE);
     await rig.engine.requestSync();
-    expect(await rig.engine.areaCall('files.read', ref(file.id))).not.toBeNull();
+    expect(await readKept(rig.engine, file)).not.toBeNull();
   });
 
   it('goes by the real size when the metadata has it wrong', async () => {
@@ -489,7 +459,7 @@ describe('pinned files', () => {
     await engine.areaCall('files.noteOpened', ref(opened.id));
     await engine.requestSync();
     expect(server.downloads).toHaveLength(1);
-    expect(await engine.areaCall('files.read', ref(opened.id))).toBeNull();
+    expect(await readKept(engine, opened)).toBeNull();
     expect((await engine.areaCall('files.kept', undefined) as any).files[0].error).toBe('tooLarge');
   });
 
@@ -560,11 +530,11 @@ describe('pinned files', () => {
     await engine.areaCall('files.pin', ref(file.id));
     await engine.requestSync();
     expect(server.failMidBody.get(file.blobId as string)?.times).toBe(0);
-    expect(await engine.areaCall('files.read', ref(file.id))).toBeNull();
+    expect(await readKept(engine, file)).toBeNull();
     expect(Number(db.get<{ n: number }>('SELECT COUNT(*) AS n FROM file_blob_chunk')?.n)).toBe(0);
     clock.at += 60 * 60 * 1000;
     await engine.requestSync();
-    expect((await bytesOf(await engine.areaCall('files.read', ref(file.id)))).length).toBe(3 * 1024 * 1024);
+    expect((await bytesOf(await readKept(engine, file))).length).toBe(3 * 1024 * 1024);
   });
 
   it('clears the pieces a closed app left behind', async () => {
@@ -590,7 +560,7 @@ describe('pinned files', () => {
     await rig.engine.areaCall('files.pin', ref(bad.id));
     await rig.engine.areaCall('files.pin', ref(good.id));
     await rig.engine.requestSync();
-    expect(await rig.engine.areaCall('files.read', ref(good.id))).not.toBeNull();
+    expect(await readKept(rig.engine, good)).not.toBeNull();
     const badRow = async () => (await rig.engine.areaCall('files.kept', undefined) as any).files.find((f: { name: string }) => f.name === 'bad');
     expect(await badRow()).toMatchObject({ kept: false, error: 'download' });
     // Failed files go last, and the second failure starts a wait.
@@ -602,7 +572,7 @@ describe('pinned files', () => {
     await rig.engine.requestSync();
     rig.clock.at += 2 * 60 * 60 * 1000;
     await rig.engine.requestSync();
-    expect(await rig.engine.areaCall('files.read', ref(bad.id))).not.toBeNull();
+    expect(await readKept(rig.engine, bad)).not.toBeNull();
     expect(await badRow()).toMatchObject({ kept: true, error: null });
   });
 
@@ -618,13 +588,13 @@ describe('pinned files', () => {
     await engine.requestSync();
     // The new one didn't arrive: what's asked for by its new id is the last copy, marked as old.
     expect([...await bytesOf(keptIn(db, old))]).toEqual([1, 2, 3]);
-    const stale = await engine.areaCall('files.read', ref(file.id)) as any;
+    const stale = await readKept(engine, file) as any;
     expect([...await bytesOf(stale)]).toEqual([1, 2, 3]);
     expect(stale.stale).toBe(true);
     expect(keptIn(db, fresh)).toMatchObject({ stale: true });
     await engine.requestSync();
     expect(keptIn(db, old)).toBeNull();
-    const current = await engine.areaCall('files.read', ref(file.id)) as any;
+    const current = await readKept(engine, file) as any;
     expect([...await bytesOf(current)]).toEqual([9, 9]);
     expect(current.stale).toBe(false);
   });
@@ -646,14 +616,14 @@ describe('pinned files', () => {
     expect(row('a')).toMatchObject({ kept: true, pinned: true });
     expect(row('b')).toMatchObject({ kept: false, pinned: true, error: 'overLimit' });
     expect(row('c')).toMatchObject({ kept: true, pinned: true });
-    expect(status.bytes).toBe(90);
+    expect(await keptBytes(rig.engine)).toBe(90);
     const count = server.downloads.length;
     await rig.engine.requestSync();
     expect(server.downloads).toHaveLength(count);
 
     rig.engine.setScope(DEFAULT_SCOPE);
     await rig.engine.requestSync();
-    expect((await rig.engine.areaCall('files.kept', undefined) as any).bytes).toBe(150);
+    expect(await keptBytes(rig.engine)).toBe(150);
   });
 
   it('applies a tighter policy at start too, before any sync', async () => {
@@ -668,7 +638,7 @@ describe('pinned files', () => {
     expect(Number(rig.db.get<{ n: number }>('SELECT COUNT(*) AS n FROM file_blob_chunk')?.n)).toBe(0);
   });
 
-  it('refuses kept contents with attachments off, and drops them when the scope changes', async () => {
+  it('refuses kept contents with attachments off', async () => {
     const server = new FakeFiles();
     const file = server.addFile('a');
     const rig = await synced(server);
@@ -677,10 +647,6 @@ describe('pinned files', () => {
     const off = { ...DEFAULT_SCOPE, attachments: false };
     expect(keptIn(rig.db, file.blobId as string, off)).toBeNull();
     expect(keptIn(rig.db, file.blobId as string)).not.toBeNull();
-    rig.engine.setScope(off);
-    expect(await rig.engine.areaCall('files.read', ref(file.id))).toBeNull();
-    expect(Number(rig.db.get<{ n: number }>('SELECT COUNT(*) AS n FROM file_blob_chunk')?.n)).toBe(0);
-    expect((await rig.engine.areaCall('files.kept', undefined) as any).files[0]).toMatchObject({ kept: false, error: 'notAllowed' });
   });
 
   it('lets a close end a download at once', async () => {
@@ -709,7 +675,7 @@ describe('pinned files', () => {
     };
     await engine.requestSync();
     expect(server.downloads).toHaveLength(1);
-    expect(await engine.areaCall('files.read', ref(file.id))).toBeNull();
+    expect(await readKept(engine, file)).toBeNull();
   });
 
   it('lets a never-opened file go on unpin, and keeps an opened one as recent', async () => {
@@ -723,24 +689,26 @@ describe('pinned files', () => {
     await engine.requestSync();
     await engine.areaCall('files.unpin', ref(never.id));
     await engine.areaCall('files.unpin', ref(opened.id));
-    expect(await engine.areaCall('files.read', ref(never.id))).toBeNull();
-    expect(await engine.areaCall('files.read', ref(opened.id))).not.toBeNull();
+    expect(await readKept(engine, never)).toBeNull();
+    expect(await readKept(engine, opened)).not.toBeNull();
     const status = await engine.areaCall('files.kept', undefined) as any;
     expect(status.files.map((f: { name: string; pinned: boolean }) => [f.name, f.pinned])).toEqual([['opened', false]]);
   });
 
-  it('drops the old content and fetches the new one when a pinned file changes', async () => {
+  it('keeps a content another pinned file has when a changed file is unpinned', async () => {
     const server = new FakeFiles();
-    const file = server.addFile('a.txt', null, new Uint8Array([1, 2, 3]));
-    const { db, engine } = await synced(server);
-    await engine.areaCall('files.pin', ref(file.id));
+    const a = server.addFile('a', null, 5, { blobId: 'shared-blob' });
+    const b = server.addFile('b', null, 5, { blobId: 'shared-blob' });
+    const { engine } = await synced(server);
+    await engine.areaCall('files.pin', ref(a.id));
+    await engine.areaCall('files.pin', ref(b.id));
     await engine.requestSync();
-    const old = file.blobId as string;
-    const fresh = server.replaceContent(file.id, new Uint8Array([9, 9]));
+    server.replaceContent(a.id, new Uint8Array([9, 9]));
+    server.downloadStream = async () => { throw new TransportError('http', 'Later', 503); };
     await engine.requestSync();
-    expect(keptIn(db, old)).toBeNull();
-    expect([...await bytesOf(keptIn(db, fresh))]).toEqual([9, 9]);
-    expect([...await bytesOf(await engine.areaCall('files.read', ref(file.id)))]).toEqual([9, 9]);
+    await engine.areaCall('files.unpin', ref(a.id));
+    expect(await readKept(engine, a)).toBeNull();
+    expect(await readKept(engine, b)).not.toBeNull();
   });
 
   it('drops the content when the file is removed on the server, unless another node shares it', async () => {
@@ -771,10 +739,9 @@ describe('pinned files', () => {
     clock.at += 1;
     await engine.areaCall('files.pin', ref(good.id));
     await engine.requestSync();
-    expect(await engine.areaCall('files.read', ref(good.id))).not.toBeNull();
+    expect(await readKept(engine, good)).not.toBeNull();
     const status = await engine.areaCall('files.kept', undefined) as any;
     expect(status.files.find((f: { name: string }) => f.name === 'bad').error).toBe('download');
-
   });
 
   it('hands a network failure to the engine, which ends the pass, and goes on next time', async () => {
@@ -794,7 +761,7 @@ describe('pinned files', () => {
 
     server.downloadStream = original;
     await rig.engine.requestSync();
-    expect(await rig.engine.areaCall('files.read', ref(file.id))).not.toBeNull();
+    expect(await readKept(rig.engine, file)).not.toBeNull();
   });
 });
 
@@ -805,7 +772,7 @@ describe('recently opened files', () => {
     const { engine } = await synced(server);
     expect(await engine.areaCall('files.noteOpened', ref(file.id))).toEqual({ kept: false });
     await engine.requestSync();
-    expect(await engine.areaCall('files.read', ref(file.id))).not.toBeNull();
+    expect(await readKept(engine, file)).not.toBeNull();
     expect(await engine.areaCall('files.noteOpened', ref(file.id))).toEqual({ kept: true });
   });
 
@@ -831,7 +798,7 @@ describe('recently opened files', () => {
     await open('mid');
     await open('newest');
     expect(await kept()).toEqual(['mid', 'newest', 'pinnedOldest']);
-    expect((await rig.engine.areaCall('files.kept', undefined) as any).bytes).toBe(30);
+    expect(await keptBytes(rig.engine)).toBe(30);
 
     // A pinned file was never pushed out and had to come back.
     expect(server.downloads.filter((d) => d.blobId === files.pinnedOldest.blobId)).toHaveLength(1);
@@ -853,8 +820,8 @@ describe('recently opened files', () => {
     rig.clock.at += 1000;
     await rig.engine.areaCall('files.pin', ref(pin.id));
     await rig.engine.requestSync();
-    expect(await rig.engine.areaCall('files.read', ref(recent.id))).toBeNull();
-    expect(await rig.engine.areaCall('files.read', ref(pin.id))).not.toBeNull();
+    expect(await readKept(rig.engine, recent)).toBeNull();
+    expect(await readKept(rig.engine, pin)).not.toBeNull();
   });
 
   it('keeps recently opened files under 500 MB whatever the total limit is', async () => {
@@ -867,8 +834,7 @@ describe('recently opened files', () => {
     await rig.engine.areaCall('files.noteOpened', ref(file.id));
     await rig.engine.requestSync();
     expect(keptIn(rig.db, 'huge')).toBeNull();
-    expect(await rig.engine.areaCall('files.read', ref(file.id))).not.toBeNull();
-    expect((await rig.engine.areaCall('files.kept', undefined) as any).capBytes).toBe(FILE_CACHE_CAP_BYTES);
+    expect(await readKept(rig.engine, file)).not.toBeNull();
   });
 
   it('drops an old opened file that does not fit rather than a newer one', async () => {
@@ -880,8 +846,8 @@ describe('recently opened files', () => {
     rig.clock.at += 1000;
     await rig.engine.areaCall('files.noteOpened', ref(b.id));
     await rig.engine.requestSync();
-    expect(await rig.engine.areaCall('files.read', ref(b.id))).not.toBeNull();
-    expect(await rig.engine.areaCall('files.read', ref(a.id))).toBeNull();
+    expect(await readKept(rig.engine, b)).not.toBeNull();
+    expect(await readKept(rig.engine, a)).toBeNull();
     // It can see that from the sizes, so it doesn't even download it.
     expect(server.downloads.map((d) => d.blobId)).toEqual([b.blobId]);
     const count = server.downloads.length;

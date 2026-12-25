@@ -17,6 +17,11 @@ updates:
       # covers the per-platform @swc/core-* packages that come with it.
       - dependency-name: next-intl
       - dependency-name: "@swc/core*"
+      # A new TypeScript major waits until typescript-eslint supports it
+      # (8.x accepts up to 6.0, so TypeScript 7 fails `npm ci`). Move to it
+      # by hand then.
+      - dependency-name: typescript
+        update-types: ["version-update:semver-major"]
     groups:
       # These packages require each other at the exact same version, so a
       # bump of one alone fails `npm ci`. One PR moves the whole family.
@@ -27,8 +32,27 @@ updates:
         patterns:
           - "@opentelemetry/*"
 
+  # The host agent and installer, which run as root.
+  - package-ecosystem: gomod
+    directory: /deploy/agent
+    schedule:
+      interval: weekly
+    groups:
+      # These share modules, so one often needs the other's bump.
+      sigstore:
+        patterns:
+          - "github.com/sigstore/*"
+          - "github.com/theupdateframework/*"
+          - "github.com/google/go-containerregistry"
+
   # Base images of Dockerfile and Dockerfile.lite.
   - package-ecosystem: docker
     directory: /
+    schedule:
+      interval: weekly
+
+  # The store's image in the Kubernetes manifests.
+  - package-ecosystem: docker
+    directory: /deploy/kubernetes/base
     schedule:
       interval: weekly

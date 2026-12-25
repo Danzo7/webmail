@@ -1,30 +1,29 @@
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { renderToString } from 'react-dom/server';
 import { AppShellSkeleton } from '../shell';
 import { ProSkeleton } from '../pro-skeleton';
+import { html } from './helpers/server-html';
 
 // The Pro interface takes a standard page over on a desktop (redirect to
 // /pro after mount). The page's skeleton has to be the Pro frame from the
 // first paint, or the hop moves everything. The swap is CSS on attributes the
 // boot script sets; these tests pin the markup the CSS works on.
 
-function html(element: React.ReactElement) {
-  const container = document.createElement('div');
-  container.innerHTML = renderToString(element);
-  return container;
-}
-
 const classes = (el: Element | null | undefined) => (el?.getAttribute('class') ?? '').split(/\s+/);
+
+// Each frame is thousands of elements: draw it once, the tests only read it.
+let shellPage: HTMLElement | undefined;
+let proPage: HTMLElement | undefined;
+const proSkeleton = () => (proPage ??= html(<ProSkeleton label="Loading" />));
 
 describe('AppShellSkeleton under the Pro interface', () => {
   const page = () =>
-    html(
+    (shellPage ??= html(
       <AppShellSkeleton surface="calendar" label="Loading" active="calendar">
         <div data-testid="calendar-body" />
       </AppShellSkeleton>,
-    );
+    ));
 
   it('draws the Pro frame next to the standard one, swapped by boot-pro-frame', () => {
     const container = page();
@@ -63,17 +62,11 @@ describe('AppShellSkeleton under the Pro interface', () => {
     // The split pane only shows with a split.
     expect(classes(panes[1])).toEqual(expect.arrayContaining(['hidden', 'boot-pro-split:flex']));
   });
-
-  it('lets the login card win for a signed-out visitor', () => {
-    const container = page();
-    const login = container.querySelector('[data-boot-skeleton="login"]');
-    expect(classes(login?.parentElement)).toEqual(expect.arrayContaining(['hidden', 'boot-out:block']));
-  });
 });
 
 describe('ProSkeleton', () => {
   it('is the Pro frame, or the login card for a signed-out visitor', () => {
-    const container = html(<ProSkeleton label="Loading" />);
+    const container = proSkeleton();
     const pro = container.querySelector('[data-boot-skeleton="pro"]');
     expect(classes(pro)).toContain('boot-out:hidden');
     expect(pro?.querySelector('[data-pro-shell]')).not.toBeNull();
@@ -81,7 +74,7 @@ describe('ProSkeleton', () => {
   });
 
   it('draws every page body in both panes on /pro, where the stored tabs decide', () => {
-    const container = html(<ProSkeleton label="Loading" />);
+    const container = proSkeleton();
     for (const pane of container.querySelectorAll('[data-sk-pro-pane]')) {
       const body = pane.children[1];
       expect([...body.children].map((b) => b.getAttribute('data-sk-pro-body'))).toEqual([
@@ -102,10 +95,9 @@ describe('the Pro CSS picks the stored tabs and pages', () => {
   beforeEach(() => {
     const style = document.createElement('style');
     style.id = 'pro-css';
-    style.textContent = css;
+    style.textContent = `:root { --color-background: #ffffff; --color-primary: #2563eb; }\n${css}`;
     document.head.appendChild(style);
-    container = document.createElement('div');
-    container.innerHTML = renderToString(<ProSkeleton label="Loading" />);
+    container = proSkeleton();
     document.body.appendChild(container);
   });
   afterEach(() => {

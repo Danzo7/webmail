@@ -51,7 +51,9 @@ export type PasswordGrantError =
   | 'invalid_credentials'
   | 'totp_required'
   | 'server_unreachable'
-  | 'pairing_unavailable';
+  | 'pairing_unavailable'
+  /** A Stalwart older than Bulwark supports (see discoveredStalwartFloor). */
+  | 'server_too_old';
 
 export type PasswordGrantResult = { ok: true; grant: PairingGrant } | { ok: false; error: PasswordGrantError };
 
@@ -68,7 +70,6 @@ export interface PasswordGrantOptions {
   totp?: string;
   /** The desktop's OAuth callback URL, for the webmail-client attempt. */
   webmailRedirectUri?: string;
-  now?: Date;
 }
 
 function configuredClient(serverId: string | null): { clientId: string; clientSecret: string; isDefault: boolean } {
@@ -94,7 +95,7 @@ function oauthGrant(
     accessToken: result.tokens.access_token,
     ...(result.tokens.refresh_token ? { refreshToken: result.tokens.refresh_token } : {}),
     expiresIn: result.tokens.expires_in ?? 3600,
-    issuedAt: (opts.now ?? new Date()).getTime(),
+    issuedAt: Date.now(),
     tokenEndpoint: result.tokenEndpoint,
     clientId,
     confidential,
@@ -112,6 +113,8 @@ function verdict(result: StalwartPasswordLoginResult): PasswordGrantResult | nul
     case 'login_unreachable':
     case 'invalid_server_url':
       return { ok: false, error: 'server_unreachable' };
+    case 'server_too_old':
+      return { ok: false, error: 'server_too_old' };
     default:
       return null;
   }
@@ -122,7 +125,7 @@ function pairedDescription(now: Date): string {
 }
 
 export async function mintGrantWithPassword(opts: PasswordGrantOptions): Promise<PasswordGrantResult> {
-  const now = opts.now ?? new Date();
+  const now = new Date();
   const configured = configuredClient(opts.serverId);
   // The secret belongs to the admin's server; a user-chosen one never sees it.
   if (!opts.trusted) configured.clientSecret = '';
@@ -171,9 +174,8 @@ export async function mintGrantWithPassword(opts: PasswordGrantOptions): Promise
     logger.warn('Pair step-up: structured login refused both clients', { first: first.error, second: second.error });
   }
 
-  // 2./3. Basic auth. A TOTP account cannot use it on Stalwart 0.16 (it
-  // answers 402 when the password is right), so with a code there is nothing
-  // left to try.
+  // 2./3. Basic auth. A TOTP account cannot use it (Stalwart answers 402
+  // when the password is right), so with a code there is nothing left to try.
   const authHeader = `Basic ${Buffer.from(`${opts.username}:${opts.password}`).toString('base64')}`;
   try {
     await verifyJmapIdentity(opts.serverUrl, authHeader, opts.username, { trusted: opts.trusted });

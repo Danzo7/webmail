@@ -2,15 +2,23 @@
 
 import { useEffect, useState } from "react";
 import { useTranslations, useFormatter } from "next-intl";
+import { format as formatDate, parseISO } from "date-fns";
 import { Loader2 } from "@/components/icons";
 import { useRouter } from "@/i18n/navigation";
 import { useAuthStore } from "@/stores/auth-store";
 import { useEmailStore } from "@/stores/email-store";
+import { buildUnifiedAccountClients, buildTagViewAccountClients, unifiedScopeOptions } from "@/stores/email/account-clients";
+import { advancedSearchAcrossAccounts } from "@/lib/unified-mailbox";
+import { displayText } from "@/lib/bidi";
 import { useCalendarStore } from "@/stores/calendar-store";
 import { useSettingsStore } from "@/stores/settings-store";
 import { Avatar } from "@/components/ui/avatar";
-import { cleanPreview } from "@/lib/utils";
+import { collectContactEmails } from "@/lib/contacts/trusted-senders-book";
+import { cleanMailListPreview } from "@/lib/mail-list-preview";
+import { shownSenderName } from "@/lib/sender-name";
 import { emailDisplayDate } from "@/lib/email-date";
+import { getEventStartDate } from "@/lib/calendar-utils";
+import { useDisplayDateFormatter } from "@/hooks/use-display-date-formatter";
 import { Section } from "./contact-detail";
 import type { ContactCard, Email, CalendarEvent } from "@/lib/jmap/types";
 
@@ -20,20 +28,6 @@ const EVENT_LOOKAHEAD_DAYS = 365;
 
 interface ContactActivityProps {
   contact: ContactCard;
-}
-
-function getContactEmails(contact: ContactCard): string[] {
-  if (!contact.emails) return [];
-  const seen = new Set<string>();
-  const result: string[] = [];
-  for (const e of Object.values(contact.emails)) {
-    const addr = e.address?.trim().toLowerCase();
-    if (addr && !seen.has(addr)) {
-      seen.add(addr);
-      result.push(addr);
-    }
-  }
-  return result;
 }
 
 function buildEmailFilter(addresses: string[]): Record<string, unknown> {
@@ -70,7 +64,7 @@ function eventInvolvesContact(event: CalendarEvent, addresses: Set<string>): boo
 function getEmailSender(email: Email): { name: string; address: string } {
   const from = email.from?.[0];
   return {
-    name: from?.name?.trim() || from?.email || "",
+    name: shownSenderName(from?.name, from?.email) || from?.email || "",
     address: from?.email || "",
   };
 }
@@ -78,8 +72,8 @@ function getEmailSender(email: Email): { name: string; address: string } {
 function groupEventsByDate(events: CalendarEvent[]): Map<string, CalendarEvent[]> {
   const groups = new Map<string, CalendarEvent[]>();
   for (const e of events) {
-    const d = new Date(e.start);
-    const key = isNaN(d.getTime()) ? e.start : d.toISOString().slice(0, 10);
+    const d = getEventStartDate(e);
+    const key = isNaN(d.getTime()) ? e.start : formatDate(d, "yyyy-MM-dd");
     const arr = groups.get(key) || [];
     arr.push(e);
     groups.set(key, arr);
@@ -90,21 +84,32 @@ function groupEventsByDate(events: CalendarEvent[]): Map<string, CalendarEvent[]
 export function ContactActivity({ contact }: ContactActivityProps) {
   const t = useTranslations("contacts.activity");
   const format = useFormatter();
+  const displayFormat = useDisplayDateFormatter();
   const router = useRouter();
   const client = useAuthStore((s) => s.client);
   const selectEmail = useEmailStore((s) => s.selectEmail);
+  // Shared/group mailboxes load after the contact card can open: re-run the
+  // search when they arrive so their messages are not missed.
+  const mailboxCount = useEmailStore((s) => s.mailboxes.length);
+  // The same accounts the unified mailbox merges (Settings › Account › Multiple
+  // accounts): re-run when those choices change.
+  const includeGroupInUnified = useSettingsStore((s) => s.includeGroupInUnified);
+  const unifiedExcluded = useSettingsStore((s) => s.unifiedExcludedSharedAccounts);
+  const unifiedCrossAccount = useSettingsStore((s) => s.unifiedCrossAccount);
   const setSelectedEventId = useCalendarStore((s) => s.setSelectedEventId);
   const setSelectedDate = useCalendarStore((s) => s.setSelectedDate);
   const timeFormat = useSettingsStore((s) => s.timeFormat);
 
   const [emails, setEmails] = useState<Email[] | null>(null);
+  // Label of the shared/other account a listed message comes from, by JMAP account id.
+  const [otherAccountLabels, setOtherAccountLabels] = useState<Record<string, string>>({});
   const [events, setEvents] = useState<CalendarEvent[] | null>(null);
   const [emailsLoading, setEmailsLoading] = useState(false);
   const [eventsLoading, setEventsLoading] = useState(false);
   const [emailsError, setEmailsError] = useState(false);
   const [eventsError, setEventsError] = useState(false);
 
-  const addresses = getContactEmails(contact);
+  const addresses = collectContactEmails([contact]);
   const addressKey = addresses.join(",");
 
   useEffect(() => {
@@ -115,11 +120,37 @@ export function ContactActivity({ contact }: ContactActivityProps) {
     let cancelled = false;
     setEmailsLoading(true);
     setEmailsError(false);
-    client
-      .advancedSearchEmails(buildEmailFilter(addresses), undefined, EMAIL_LIMIT, 0)
+    // Search the accounts the unified mailbox merges: the own account plus the
+    // shared/group mailboxes the user keeps in it ("Include group mailboxes",
+    // and the per-mailbox list), so mail with this contact that sits in a
+    // shared mailbox shows up too, and a mailbox left out of the unified
+    // mailbox stays out here as well.
+    buildUnifiedAccountClients(unifiedScopeOptions())
+      .then((unified) => {
+        // No login registered for the unified scope (e.g. a single session):
+        // fall back to the own account, as before.
+        const accounts = unified.length > 0
+          ? unified
+          : buildTagViewAccountClients(useEmailStore.getState, client).filter((a) => !a.isShared);
+        const own = accounts.find((a) => !a.isShared && a.client === client);
+        // Messages are stamped with their account's `accountId`; label every
+        // account but the one being viewed.
+        const labels: Record<string, string> = {};
+        for (const a of accounts) {
+          if (a !== own) labels[a.accountId] = a.accountLabel;
+        }
+        if (!cancelled) setOtherAccountLabels(labels);
+        return advancedSearchAcrossAccounts(accounts, buildEmailFilter(addresses), EMAIL_LIMIT, 0);
+      })
       .then((res) => {
         if (cancelled) return;
-        setEmails(res.emails);
+        // Every account failed: report it; a partial failure still shows the rest.
+        if (res.emails.length === 0 && res.errors.size > 0) {
+          setEmailsError(true);
+          setEmails([]);
+          return;
+        }
+        setEmails(res.emails.slice(0, EMAIL_LIMIT));
       })
       .catch(() => {
         if (cancelled) return;
@@ -132,7 +163,7 @@ export function ContactActivity({ contact }: ContactActivityProps) {
     return () => {
       cancelled = true;
     };
-  }, [client, addressKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [client, addressKey, mailboxCount, includeGroupInUnified, unifiedExcluded, unifiedCrossAccount]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (!client || addresses.length === 0) {
@@ -155,7 +186,7 @@ export function ContactActivity({ contact }: ContactActivityProps) {
         if (cancelled) return;
         const matching = all
           .filter((e) => eventInvolvesContact(e, addrSet))
-          .sort((a, b) => a.start.localeCompare(b.start))
+          .sort((a, b) => getEventStartDate(a).getTime() - getEventStartDate(b).getTime())
           .slice(0, EVENT_LIMIT);
         setEvents(matching);
       })
@@ -180,7 +211,7 @@ export function ContactActivity({ contact }: ContactActivityProps) {
   };
 
   const handleOpenEvent = (event: CalendarEvent) => {
-    const start = new Date(event.start);
+    const start = getEventStartDate(event);
     if (!isNaN(start.getTime())) setSelectedDate(start);
     setSelectedEventId(event.id);
     router.push("/calendar");
@@ -198,18 +229,18 @@ export function ContactActivity({ contact }: ContactActivityProps) {
 
   const formatEventTime = (event: CalendarEvent) => {
     if (event.showWithoutTime) return t("all_day");
-    const d = new Date(event.start);
+    const d = getEventStartDate(event);
     if (isNaN(d.getTime())) return "";
     // The app's 12- or 24-hour setting, not the language's own (#1616).
-    return format.dateTime(d, { hour: "numeric", minute: "2-digit", hour12: timeFormat === "12h" });
+    return displayFormat.dateTime(d, { hour: "numeric", minute: "2-digit", hour12: timeFormat === "12h" });
   };
 
   const formatEventDateHeader = (isoDate: string) => {
-    const d = new Date(isoDate);
+    const d = parseISO(isoDate);
     if (isNaN(d.getTime())) return isoDate;
     const now = new Date();
     const sameYear = d.getFullYear() === now.getFullYear();
-    return format.dateTime(d, sameYear
+    return displayFormat.dateTime(d, sameYear
       ? { weekday: "long", month: "long", day: "numeric" }
       : { weekday: "long", year: "numeric", month: "long", day: "numeric" });
   };
@@ -217,7 +248,7 @@ export function ContactActivity({ contact }: ContactActivityProps) {
   const eventGroups = events ? Array.from(groupEventsByDate(events).entries()) : [];
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-2 lg:gap-x-8">
+    <div className="grid grid-cols-1 @xl:grid-cols-2 @xl:gap-x-8">
       <Section title={t("recent_emails")}>
         {emailsLoading ? (
           <LoadingRow />
@@ -239,19 +270,24 @@ export function ContactActivity({ contact }: ContactActivityProps) {
                   <Avatar name={sender.name} email={sender.address} size="sm" />
                   <div className="flex-1 min-w-0">
                     <div className="flex items-baseline justify-between gap-2">
-                      <span className="text-sm font-medium truncate">
+                      <span className="text-sm font-medium truncate" title={sender.name || undefined}>
                         {sender.name || t("unknown_sender")}
                       </span>
                       <span className="text-xs text-muted-foreground flex-shrink-0">
                         {formatEmailDate(emailDisplayDate(email))}
                       </span>
                     </div>
-                    <div className="text-sm truncate">
-                      {email.subject || t("no_subject")}
+                    <div className="text-sm truncate" title={displayText(email.subject) || undefined}>
+                      {displayText(email.subject) || t("no_subject")}
                     </div>
-                    {cleanPreview(email.preview) && (
+                    {email.accountId && otherAccountLabels[email.accountId] && (
+                      <p className="text-xs text-muted-foreground truncate" data-testid="contact-email-account">
+                        {otherAccountLabels[email.accountId]}
+                      </p>
+                    )}
+                    {cleanMailListPreview(email.preview) && (
                       <p className="text-xs text-muted-foreground truncate mt-0.5">
-                        {cleanPreview(email.preview)}
+                        {cleanMailListPreview(email.preview)}
                       </p>
                     )}
                   </div>
@@ -287,7 +323,7 @@ export function ContactActivity({ contact }: ContactActivityProps) {
                       <span className="text-xs text-muted-foreground tabular-nums w-20 flex-shrink-0">
                         {formatEventTime(event)}
                       </span>
-                      <span className="text-sm truncate flex-1 min-w-0">
+                      <span className="text-sm truncate flex-1 min-w-0" title={event.title || undefined}>
                         {event.title || t("no_title")}
                       </span>
                     </button>

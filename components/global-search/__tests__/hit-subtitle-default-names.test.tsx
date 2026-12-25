@@ -4,8 +4,6 @@ import { describe, expect, it, vi } from 'vitest';
 // p2-3: global search's results and previews call Stalwart's default calendar
 // and address book "Calendar" and "Contacts", as the rest of the app does.
 
-vi.mock('next-intl', () => ({ useTranslations: () => (key: string) => key }));
-
 import { PaletteResultRow } from '../palette-result-row';
 import { SearchPreview } from '../search-preview';
 import type { CalendarHit, ContactHit } from '@/lib/global-search/types';
@@ -40,5 +38,7 @@ describe('global search with the server default names', () => {
   it('the previews say the same', () => {
     const { container } = render(<><SearchPreview hit={calendarHit} onOpen={vi.fn()} onClose={vi.fn()} /><SearchPreview hit={contactHit} onOpen={vi.fn()} onClose={vi.fn()} /></>);
     expect(container.textContent).not.toMatch(/Stalwart (Calendar|Address Book)/);
+    expect(container.textContent).toContain('default_calendar · Room 4');
+    expect(container.textContent).toContain('default_address_book · alice@example.org');
   });
 });

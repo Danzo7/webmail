@@ -172,11 +172,21 @@ describe('composerPopoutsAvailable', () => {
 
   it('lets the hook offer a composer its own window from a tab, and still not a message', async () => {
     stubDisplay({ standalone: false });
-    const { renderHook } = await import('@testing-library/react');
-    const { usePopoutsAvailable } = await import('@/hooks/use-popouts-available');
-    expect(renderHook(() => usePopoutsAvailable()).result.current).toBe(true);
-    expect(renderHook(() => usePopoutsAvailable('message')).result.current).toBe(false);
-  }, 60_000);
+    // The stores the hook's other exports use are not under test, and loading them took most of a second.
+    vi.doMock('@/stores/auth-store', () => ({ useAuthStore: (select: (s: { isDemoMode: boolean }) => unknown) => select({ isDemoMode: false }) }));
+    vi.doMock('@/stores/email/routing', () => ({ resolveEmailBlobContext: vi.fn() }));
+    vi.doMock('@/stores/toast-store', () => ({ toast: {} }));
+    try {
+      const { renderHook } = await import('@testing-library/react');
+      const { usePopoutsAvailable } = await import('@/hooks/use-popouts-available');
+      expect(renderHook(() => usePopoutsAvailable()).result.current).toBe(true);
+      expect(renderHook(() => usePopoutsAvailable('message')).result.current).toBe(false);
+    } finally {
+      vi.doUnmock('@/stores/auth-store');
+      vi.doUnmock('@/stores/email/routing');
+      vi.doUnmock('@/stores/toast-store');
+    }
+  });
 });
 
 describe('opening windows', () => {
@@ -186,7 +196,7 @@ describe('opening windows', () => {
     expect(openMessageWindow({ emailId: 'm/1', localAccountId: 'login-b', ownerAccountId: 'group' })).toBe(true);
     const [url, name, features] = open.mock.calls[0];
     expect(url).toBe('/popout/message/m%2F1?account=login-b&owner=group');
-    expect(name).toBe('bulwark-message-m_1');
+    expect(name).toBe('bulwark-message-m_1-login_b-group');
     expect(features).toMatch(/^popup=yes,width=\d+,height=\d+,left=\d+,top=\d+$/);
     // In an installed app noopener sends the window to the system browser.
     expect(features).not.toContain('noopener');
@@ -200,6 +210,17 @@ describe('opening windows', () => {
     openMessageWindow({ emailId: 'twice' });
     expect(open).toHaveBeenCalledTimes(1);
     expect(focus).toHaveBeenCalledTimes(2);
+  });
+
+  it('opens another window for the same id in another login or account', async () => {
+    const { openDraftWindow, openMessageWindow, openSavedMessageWindow } = await import('@/lib/popout/open');
+    const open = vi.spyOn(window, 'open').mockImplementation(() => ({ focus: vi.fn(), closed: false }) as unknown as Window);
+    for (const [localAccountId, ownerAccountId] of [['a', null], ['b', null], ['b', 'group']]) {
+      openMessageWindow({ emailId: 'same', localAccountId, ownerAccountId });
+      openDraftWindow({ draftId: 'same', localAccountId, ownerAccountId });
+    }
+    for (const localAccountId of ['a', 'b']) openSavedMessageWindow({ blobId: 'same', localAccountId });
+    expect(new Set(open.mock.calls.map(([, name]) => name)).size).toBe(8);
   });
 
   it('opens it again once that window was closed', async () => {
@@ -323,7 +344,7 @@ describe('asking a main window for the session', () => {
     const main = openPopoutChannel((message) => {
       if (message.type === 'session-request') {
         void sealFor(message.publicKey, { activeAccountId: 'a', sessions: [] })
-          .then((sealed) => main?.post({ type: 'session-answer', requestId: message.requestId, sealed }));
+          .then((sealed) => main?.post({ type: 'session-answer', requestId: message.requestId, sealed: sealed! }));
       }
     });
     await expect(requestWindowSession({}, 1000)).resolves.toEqual({ activeAccountId: 'a', sessions: [] });
@@ -340,7 +361,7 @@ describe('asking a main window for the session', () => {
     const main = openPopoutChannel((message) => {
       if (message.type !== 'session-request') return;
       void sealFor(message.publicKey, { activeAccountId: 'a', sessions: [{ accountId: 'a', authHeader: secret }] })
-        .then((sealed) => main?.post({ type: 'session-answer', requestId: message.requestId, sealed }));
+        .then((sealed) => main?.post({ type: 'session-answer', requestId: message.requestId, sealed: sealed! }));
     });
     const answer = await requestWindowSession({ accountId: 'a', rejectedAuthHeader: refused }, 1000);
     expect(answer?.sessions[0].authHeader).toBe(secret);
@@ -354,7 +375,7 @@ describe('asking a main window for the session', () => {
     const { createSessionOpener, sealFor } = await import('@/lib/popout/sealed');
     const asker = await createSessionOpener();
     const other = await createSessionOpener();
-    const sealed = await sealFor(asker.publicKey, { secret: true });
+    const sealed = (await sealFor(asker.publicKey, { secret: true }))!;
     await expect(asker.open(sealed)).resolves.toEqual({ secret: true });
     await expect(other.open(sealed)).rejects.toThrow();
   });
@@ -389,10 +410,14 @@ describe('text a closing pop-out could not save', () => {
 
 describe('every display-mode check knows the overlay', () => {
   it('goes through lib/standalone-display.ts', () => {
-    for (const file of ['components/protocol/mailto-protocol-client.tsx', 'components/protocol/webcal-protocol-client.tsx', 'components/protocol/protocol-launch-handler-provider.tsx', 'lib/protocol-handlers/session.ts']) {
+    for (const file of ['components/protocol/protocol-page.ts', 'components/protocol/protocol-launch-handler-provider.tsx']) {
       const source = readFileSync(join(process.cwd(), file), 'utf8');
       expect(source, file).not.toContain('display-mode: standalone');
       expect(source, file).toContain('isStandaloneDisplayMode');
+    }
+    // The protocol pages ask through protocol-page.ts; they must not query the display mode by hand either.
+    for (const file of ['components/protocol/mailto-protocol-client.tsx', 'components/protocol/webcal-protocol-client.tsx', 'lib/protocol-handlers/session.ts']) {
+      expect(readFileSync(join(process.cwd(), file), 'utf8'), file).not.toContain('display-mode: standalone');
     }
   });
 });

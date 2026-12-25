@@ -13,7 +13,7 @@
  * 401, 429 or 5xx.
  */
 
-import { jmapError } from '@/lib/jmap/jmap-error';
+import { jmapError } from '@/lib/jmap/core/errors';
 import type { CalendarEvent } from '@/lib/jmap/types';
 import { isOverrideSeriesKeyRejection, withoutOverrideSeriesKeys } from '@/lib/recurrence-instances';
 import type { SyncContext } from '../area';
@@ -45,7 +45,7 @@ interface SetResult {
 // The server had a bad moment, nothing is wrong with this write: try again later.
 const PASSING_ERRORS = new Set(['serverFail', 'serverPartialFail', 'serverUnavailable', 'rateLimit', 'tooManyRequests']);
 
-export function isPassingError(error: unknown): boolean {
+function isPassingError(error: unknown): boolean {
   return error instanceof JmapMethodError && PASSING_ERRORS.has(error.type);
 }
 
@@ -69,7 +69,7 @@ async function sendSet(ctx: SyncContext, row: PendingRow, args: Record<string, u
   return responseFor(response, 's')[1] as SetResult;
 }
 
-/** Stalwart 1.0 refuses what 0.16 expects inside an override. The client normally learns that from the refusal. */
+/** Stalwart refuses series keys inside an override. The client normally learns that from the refusal. */
 function isSeriesKeyRefusal(error: SetError | undefined): boolean {
   return Boolean(error) && isOverrideSeriesKeyRejection(jmapError(error?.description ?? '', error));
 }

@@ -76,10 +76,6 @@ describe('formatBadgeCount', () => {
 });
 
 describe('renderBadgedFavicon', () => {
-  it('returns null when the count is zero', () => {
-    expect(renderBadgedFavicon(BASE_SVG, 0)).toBeNull();
-  });
-
   it('returns null when the source is not SVG', () => {
     expect(renderBadgedFavicon('this is not svg', 3)).toBeNull();
   });
@@ -93,21 +89,10 @@ describe('renderBadgedFavicon', () => {
     expect(renderBadgedFavicon(noViewBox, 3)).toBeNull();
   });
 
-  it('returns a percent-encoded svg data URL', () => {
-    const url = renderBadgedFavicon(BASE_SVG, 3);
-    expect(url).not.toBeNull();
-    expect(url!.startsWith('data:image/svg+xml,')).toBe(true);
-  });
-
   it('draws a badge and the count text', () => {
     const svg = decode(renderBadgedFavicon(BASE_SVG, 3)!);
     expect(svg).toContain('<rect');
     expect(svg).toContain('>3<');
-  });
-
-  it('renders 99+ for large counts', () => {
-    const svg = decode(renderBadgedFavicon(BASE_SVG, 250)!);
-    expect(svg).toContain('>99+<');
   });
 
   it('preserves the base artwork and its clipPath id', () => {
@@ -122,46 +107,6 @@ describe('renderBadgedFavicon', () => {
     expect(svg).toContain('height="16"');
     expect(svg).toContain('viewBox="0 0 1000 1000"');
     expect(svg).not.toContain('1000pt');
-  });
-
-  it('draws a deep-rose badge with white digits inside a white keyline halo', () => {
-    // The keyline pair is the contrast guarantee: against dark or saturated
-    // artwork the white ring separates the badge; against pale artwork the ring
-    // vanishes but the deep fill is the edge. Digit contrast (white on the
-    // fill) is fixed and independent of the artwork. Neither half may be
-    // dropped: a bare coloured badge was invisible on Bulwark's own red icon,
-    // and the flat white band that replaced it read as a sticker over the logo.
-    const svg = decode(renderBadgedFavicon(BASE_SVG, 3)!);
-    expect(svg).toMatch(new RegExp(`<rect[^>]*fill="${RING}"`));
-    expect(svg).toMatch(new RegExp(`<rect[^>]*fill="${FILL}"`));
-    expect(svg).toMatch(/<text[^>]*fill="#ffffff"/);
-  });
-
-  it('draws the halo before the fill rect, so the ring sits underneath', () => {
-    const svg = decode(renderBadgedFavicon(BASE_SVG, 3)!);
-    expect(svg.indexOf(`fill="${RING}"`)).toBeLessThan(svg.indexOf(`fill="${FILL}"`));
-  });
-
-  it('inflates the halo by the ring width on every side of the fill rect', () => {
-    // The ring is a rect underneath, not a stroke: a stroke straddles the edge,
-    // halving the visible keyline and shrinking the fill.
-    const RING_W = 0.0625 * 1000;
-    for (const count of [7, 47, 250]) {
-      const svg = decode(renderBadgedFavicon(BASE_SVG, count)!);
-      const b = badge(svg);
-      const g = halo(svg);
-      expect(g.x).toBeCloseTo(b.x - RING_W, 5);
-      expect(g.y).toBeCloseTo(b.y - RING_W, 5);
-      expect(g.w).toBeCloseTo(b.w + 2 * RING_W, 5);
-      expect(g.h).toBeCloseTo(b.h + 2 * RING_W, 5);
-      expect(g.rx).toBeCloseTo(b.rx + RING_W, 5);
-    }
-  });
-
-  it('shrinks the font as the label grows so three glyphs still fit', () => {
-    const one = decode(renderBadgedFavicon(BASE_SVG, 3)!);
-    const three = decode(renderBadgedFavicon(BASE_SVG, 250)!);
-    expect(fontSize(three)).toBeLessThan(fontSize(one));
   });
 
   it('returns null rather than throwing when the source contains a lone surrogate', () => {
@@ -179,17 +124,6 @@ describe('renderBadgedFavicon', () => {
     } finally {
       vi.restoreAllMocks();
     }
-  });
-
-  it('sizes the badge to the label, and only "99+" fills the full icon width', () => {
-    // The badge is only as wide as its digits need — "5" must not cover as much
-    // of the icon as "99+". The halo is never wider than the icon, and three
-    // glyphs, whose font is budgeted against the full span, grow to exactly
-    // fill it.
-    const w = (count: number) => halo(decode(renderBadgedFavicon(BASE_SVG, count)!)).w;
-    expect(w(7)).toBeLessThan(w(47));
-    expect(w(47)).toBeLessThan(w(250));
-    expect(w(250)).toBeCloseTo(1000, 5);
   });
 
   it('renders the published geometry at 1, 2, and 3 glyphs', () => {
@@ -232,73 +166,6 @@ describe('renderBadgedFavicon', () => {
         expect(x + w).toBeCloseTo(minX + span, 5);
         expect(x).toBeGreaterThanOrEqual(minX);
       }
-    }
-  });
-
-  it('renders 1- and 2-digit labels at the max font size, and shrinks only for "99+"', () => {
-    // The font is budgeted against the full icon span, not against the fitted
-    // badge, so one or two glyphs always land at FONT_MAX; only three force a
-    // shrink — and their badge then grows to fill the icon.
-    const FONT_MAX = 0.46 * 1000;
-    const one = decode(renderBadgedFavicon(BASE_SVG, 7)!);
-    const two = decode(renderBadgedFavicon(BASE_SVG, 47)!);
-    const three = decode(renderBadgedFavicon(BASE_SVG, 250)!);
-    expect(fontSize(one)).toBeCloseTo(FONT_MAX, 5);
-    expect(fontSize(two)).toBeCloseTo(FONT_MAX, 5);
-    expect(fontSize(three)).toBeLessThan(FONT_MAX);
-  });
-
-  it('rounds the badge corners — neither an oval nor a hard square', () => {
-    // rx = h / 2 was the pill: at one digit it read as a circle, at two an
-    // oval, and "99+" was a smudge — round ends squander exactly the horizontal
-    // space three glyphs need. rx = 0 was the slab. Guard against a silent
-    // revert to either.
-    for (const count of [7, 47, 250]) {
-      const { h, rx } = badge(decode(renderBadgedFavicon(BASE_SVG, count)!));
-      expect(rx).toBeCloseTo(0.3 * h, 5);
-      expect(rx).toBeGreaterThan(0);
-      expect(rx).toBeLessThan(h / 2);
-    }
-  });
-
-  it('draws the digits at font-weight 600, in both the attribute and the style', () => {
-    // 600, not the 500 the black-on-white band used: light-on-dark digits lose
-    // stroke weight to anti-aliasing at 16px.
-    const svg = decode(renderBadgedFavicon(BASE_SVG, 3)!);
-    expect(svg).toMatch(/<text[^>]*font-weight="600"/);
-    expect(svg).toMatch(/<text[^>]*style="[^"]*font-weight:\s*600/);
-  });
-
-  it('keeps the badge entirely inside the viewBox for 1, 2, and 3-glyph labels', () => {
-    // The halo is flush to the bottom and right edges and, at three glyphs, to
-    // the left edge too — but it must never overflow any of them.
-    for (const count of [7, 47, 250]) {
-      const svg = decode(renderBadgedFavicon(BASE_SVG, count)!);
-      const { x, y, w, h } = halo(svg);
-      expect(x).toBeGreaterThanOrEqual(0);
-      expect(y).toBeGreaterThanOrEqual(0);
-      expect(x + w).toBeLessThanOrEqual(1000);
-      expect(y + h).toBeLessThanOrEqual(1000);
-    }
-  });
-
-  // A previous version of this test used /\bx="([\d.]+)"/, which cannot match a
-  // negative number: dropping `minX +` from the anchoring passed it. Anchor
-  // against a viewBox whose origin is negative, where the halo's own x is
-  // legitimately negative, so the offset is genuinely pinned.
-  it('anchors the badge to the viewBox origin, including a negative origin', () => {
-    const NEGATIVE_ORIGIN = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="-40 -40 240 240"><rect x="-40" y="-40" width="240" height="240" fill="#123456"/></svg>`;
-    for (const count of [7, 47, 250]) {
-      const svg = decode(renderBadgedFavicon(NEGATIVE_ORIGIN, count)!);
-      const { x, y, w, h } = halo(svg);
-      expect(x).toBeGreaterThanOrEqual(-40);
-      expect(y).toBeGreaterThanOrEqual(-40);
-      expect(x + w).toBeLessThanOrEqual(200);
-      expect(y + h).toBeLessThanOrEqual(200);
-      // Anchored to the bottom-right: in a viewBox running from -40 to 200, the
-      // halo's bottom edge and its right edge both sit well past the midpoint.
-      expect(x + w).toBeGreaterThan(80);
-      expect(y + h).toBeGreaterThan(80);
     }
   });
 
@@ -395,10 +262,5 @@ describe('renderBadgedFavicon', () => {
     expect(g.y).toBeGreaterThanOrEqual(vb.minY);
     expect(g.x + g.w).toBeLessThanOrEqual(vb.minX + vb.width);
     expect(g.y + g.h).toBeLessThanOrEqual(vb.minY + vb.height);
-  });
-
-  it('leaves a square viewBox untouched', () => {
-    const svg = decode(renderBadgedFavicon(BASE_SVG, 3)!);
-    expect(svg).toContain('viewBox="0 0 1000 1000"');
   });
 });

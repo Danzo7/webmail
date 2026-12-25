@@ -9,6 +9,11 @@
  * and the tag never lands.
  */
 
+/** The system keywords of RFC 8621 section 4.1.1 the client sets. */
+export const KEYWORD_SEEN = '$seen';
+export const KEYWORD_FLAGGED = '$flagged';
+export const KEYWORD_DRAFT = '$draft';
+
 /** One JSON Pointer reference token: `~` -> `~0`, `/` -> `~1` (RFC 6901). */
 export function pointerToken(value: string): string {
   return value.replace(/~/g, '~0').replace(/\//g, '~1');
@@ -21,6 +26,16 @@ export function pointerToken(value: string): string {
  */
 export function pointerTokenValue(token: string): string {
   return token.replace(/~1/g, '/').replace(/~0/g, '~');
+}
+
+/** The value a PatchObject key points at. */
+export function valueAtPointer(object: unknown, pointer: string): unknown {
+  let value = object;
+  for (const token of pointer.split('/')) {
+    if (value === null || typeof value !== 'object') return undefined;
+    value = (value as Record<string, unknown>)[pointerTokenValue(token)];
+  }
+  return value;
 }
 
 /** The PatchObject key that sets or clears the keyword `keyword`. */

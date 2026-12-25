@@ -4,7 +4,8 @@ import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { useTranslations } from "next-intl";
 import { Link } from "@/i18n/navigation";
 import { Puzzle } from "@/components/icons";
-import { useAuthStore, redirectToLogin, saveRedirectAfterLogin } from "@/stores/auth-store";
+import { useAuthStore } from "@/stores/auth-store";
+import { redirectToLogin, saveRedirectAfterLogin } from "@/stores/auth/login-redirect";
 import { useEmailStore } from "@/stores/email-store";
 import { usePluginStore } from "@/stores/plugin-store";
 import { NavigationRail } from "@/components/layout/navigation-rail";
@@ -23,7 +24,7 @@ import { useMountainViewShell } from "@/hooks/use-mountain-view-shell";
 import { useDocumentTitle } from "@/hooks/use-document-title";
 import { findPage, subscribePages } from "@/lib/plugin-sandbox/pages";
 import { offersForSlot, subscribe as subscribeSlots } from "@/lib/plugin-sandbox/registry";
-import { cn } from "@/lib/utils";
+import { cn } from "@/lib/cn";
 import { PluginPageSkeleton, PluginPageSkeletonBody } from "@/components/boot-skeleton/plugin-page-skeleton";
 import { useSkeletonLabels } from "@/components/boot-skeleton/use-skeleton-labels";
 
@@ -48,8 +49,8 @@ export function PluginPageApp({ linkSegments = [] }: PluginPageAppProps) {
   const [initialCheckDone, setInitialCheckDone] = useState(
     () => useAuthStore.getState().isAuthenticated && !!useAuthStore.getState().client,
   );
-  const { quota, isPushConnected } = useEmailStore();
-  const { showAppsModal, inlineApp, loadedApps, handleManageApps, handleInlineApp, closeInlineApp, closeAppsModal } = useSidebarApps();
+  const { quota } = useEmailStore();
+  const { showAppsModal, inlineApp, handleManageApps, handleInlineApp, closeInlineApp, closeAppsModal } = useSidebarApps();
   const isMobile = useIsMobile();
   const isEmbedded = useIsEmbedded();
   const mvShell = useMountainViewShell(isEmbedded);
@@ -108,7 +109,7 @@ export function PluginPageApp({ linkSegments = [] }: PluginPageAppProps) {
   if (available) {
     content = (
       <div className={cn("flex-1 min-h-0", fillsPage ? "flex flex-col overflow-hidden" : "overflow-y-auto")} data-plugin-page={`${pluginId}/${pageId}`}>
-        <PluginIframeSlot key={`${pluginId}/${pageId}`} pluginId={pluginId} slot="app-page" extraProps={extraProps} fill={fillsPage} />
+        <PluginIframeSlot key={`${pluginId}/${pageId}`} pluginId={pluginId} slot="app-page" extraProps={extraProps} fill={fillsPage} heightKey={pageId} hostShowsTitle={isMobile && !isEmbedded} />
       </div>
     );
   } else if (!pluginsReady) {
@@ -126,9 +127,11 @@ export function PluginPageApp({ linkSegments = [] }: PluginPageAppProps) {
           <Puzzle className="w-10 h-10 text-muted-foreground mx-auto" />
           <p className="text-sm font-medium text-foreground">{t("not_available_title")}</p>
           <p className="text-xs text-muted-foreground">{t("not_available_description")}</p>
-          <Link href="/" className="inline-block text-sm text-primary hover:underline underline-offset-2">
-            {t("back_to_mail")}
-          </Link>
+          {!isEmbedded && (
+            <Link href="/" className="inline-block text-sm text-primary hover:underline underline-offset-2">
+              {t("back_to_mail")}
+            </Link>
+          )}
         </div>
       </div>
     );
@@ -153,7 +156,6 @@ export function PluginPageApp({ linkSegments = [] }: PluginPageAppProps) {
             <NavigationRail
               collapsed
               quota={quota}
-              isPushConnected={isPushConnected}
               onLogout={logout}
               onManageApps={handleManageApps}
               onInlineApp={handleInlineApp}
@@ -164,7 +166,15 @@ export function PluginPageApp({ linkSegments = [] }: PluginPageAppProps) {
         )}
         <div className="flex flex-col flex-1 min-w-0">
           {!isEmbedded && <PhoneAppHeader title={page?.title ?? ""} below="md" />}
-          {inlineApp && <InlineAppView apps={loadedApps} activeAppId={inlineApp.id} onClose={closeInlineApp} />}
+          {/* The window's controls sit over the top end of the page where it
+              has them (desktop app, installed app): this row, there only, holds
+              them, so the plugin's frame starts below them, as Settings does. */}
+          {!isEmbedded && !isMobile && !mvShell && !inlineApp && (
+            <div data-window-only="" data-plugin-page-row="" aria-hidden="true" className="h-14 box-content shrink-0 items-center border-b border-border px-6 text-sm font-semibold">
+              <span className="truncate">{page?.title ?? ""}</span>
+            </div>
+          )}
+          {inlineApp && <InlineAppView app={inlineApp} onClose={closeInlineApp} />}
           <div className={cn("flex flex-col flex-1 min-h-0", inlineApp && "hidden")}>
             {content}
           </div>

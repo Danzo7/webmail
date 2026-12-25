@@ -1,6 +1,7 @@
 import React from 'react';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { bareClient } from './helpers/bare-client';
 
 // Section deep links: `/settings/<tab>/<section>` and the ids of retired tabs
 // land on the page and section that hold the setting now. The jump row at the
@@ -58,7 +59,7 @@ vi.mock('@/components/settings/account-settings', () => ({
   AccountSettings: () => (
     <div>
       <div data-settings-section="profile"><h3>Profile</h3></div>
-      <div data-settings-section="addresses"><h3>Email addresses</h3></div>
+      <div data-settings-section="addresses"><h3>Addresses and signatures</h3></div>
     </div>
   ),
 }));
@@ -68,7 +69,6 @@ const { useAuthStore } = await import('@/stores/auth-store');
 const { usePluginStore } = await import('@/stores/plugin-store');
 const { useThemeStore } = await import('@/stores/theme-store');
 const { useSettingsStore } = await import('@/stores/settings-store');
-const { SettingsSection } = await import('../settings-section');
 
 const scrolled: string[] = [];
 
@@ -79,10 +79,7 @@ beforeEach(() => {
   };
   vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('Unexpected network request')));
   try { localStorage.setItem('settings-active-tab', 'appearance'); } catch { /* ignore */ }
-  const client = new Proxy({}, {
-    get: (_t, prop) => (prop === 'then' ? undefined : (prop === 'getAccountId' ? () => 'acc' : () => null)),
-  });
-  useAuthStore.setState({ isAuthenticated: true, isLoading: false, client: client as never });
+  useAuthStore.setState({ isAuthenticated: true, isLoading: false, client: bareClient });
   usePluginStore.setState({ initializePlugins: vi.fn().mockResolvedValue(undefined) });
   useThemeStore.setState({ syncServerThemes: vi.fn().mockResolvedValue(undefined) } as never);
   act(() => { useSettingsStore.setState({ showAdvancedSettings: false }); });
@@ -140,16 +137,7 @@ describe('settings section links', () => {
   // settings-p3-7: it used to turn the Advanced switch on for every page; now the
   // page shows that section alone, once, and the switch stays off.
   it('shows a section a link names by itself, with the Advanced switch left off', async () => {
-    function AdvancedPage() {
-      return (
-        <SettingsSection id="downloads" title="Downloads" advanced>
-          <span>rows</span>
-        </SettingsSection>
-      );
-    }
-    vi.doMock('@/components/settings/reading-settings', () => ({ ReadingSettings: AdvancedPage }));
-    const { SettingsApp: App } = await import('../settings-app');
-    render(<App linkSegments={['downloads']} />);
+    render(<SettingsApp linkSegments={['downloads']} />);
     expect(screen.getByTestId('settings-tab-reading')).toHaveAttribute('aria-current', 'page');
     await waitFor(() => expect(scrolled).toContain('downloads'), { timeout: 3000 });
     expect(document.querySelector('[data-settings-section="downloads"]')).not.toBeNull();
@@ -174,6 +162,19 @@ describe('settings section links', () => {
     render(<SettingsApp linkSegments={['backup', 'offline']} />);
     expect(screen.getByTestId('settings-tab-offline')).toHaveAttribute('aria-current', 'page');
     await waitFor(() => expect(scrolled).toContain('offline'));
+  });
+
+  // ui-pass settings-02 (2026-12): each signature is on its address now.
+  it('lands an old link to the signatures on Composing at the addresses on Account', async () => {
+    const first = render(<SettingsApp linkSegments={['composing', 'signatures']} />);
+    expect(screen.getByTestId('settings-tab-account')).toHaveAttribute('aria-current', 'page');
+    await waitFor(() => expect(scrolled).toContain('addresses'));
+    first.unmount();
+    scrolled.length = 0;
+    render(<SettingsApp linkSegments={['appearance']} />);
+    act(() => { window.dispatchEvent(new CustomEvent('settings-tab-change', { detail: { tab: 'composing', section: 'signatures' } })); });
+    expect(screen.getByTestId('settings-tab-account')).toHaveAttribute('aria-current', 'page');
+    await waitFor(() => expect(scrolled).toContain('addresses'));
   });
 
   it('lands old links to remote images and read receipts on Privacy', async () => {

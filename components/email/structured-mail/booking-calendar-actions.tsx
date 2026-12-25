@@ -3,7 +3,6 @@
 import { useEffect, useRef } from 'react';
 import { useTranslations } from 'next-intl';
 import {
-  ArrowRight,
   Calendar as CalendarIcon,
   CalendarCheck,
   CalendarPlus,
@@ -11,10 +10,10 @@ import {
   ChevronDown,
   Loader2,
 } from '@/components/icons';
-import { sanitizeColor } from '@/components/calendar/event-card';
+import { sanitizeColor } from '@/lib/calendar-event-color';
 import { ContextMenu, ContextMenuHeader, ContextMenuItem } from '@/components/ui/context-menu';
 import { useContextMenu } from '@/hooks/use-context-menu';
-import { cn } from '@/lib/utils';
+import { cn } from '@/lib/cn';
 import type { Email } from '@/lib/jmap/types';
 import type { StructuredCard } from '@/lib/structured-mail';
 import { useBookingCalendar } from './use-booking-calendar';
@@ -104,7 +103,7 @@ export function BookingCalendarActions({ booking, email }: { booking: Structured
             disabled={busy}
             aria-haspopup={calendars.length > 1 ? 'menu' : undefined}
             aria-expanded={calendars.length > 1 ? pickerOpen : undefined}
-            className={BUTTON}
+            data-button="outline" data-button-size="sm" className={BUTTON}
           >
             <CalendarPlus className="w-3.5 h-3.5" />
             {t('add_to_calendar')}
@@ -136,7 +135,7 @@ export function BookingCalendarActions({ booking, email }: { booking: Structured
       )}
 
       {status === 'update' && (
-        <button type="button" onClick={() => act(calendar.update)} disabled={busy} className={BUTTON}>
+        <button type="button" onClick={() => act(calendar.update)} disabled={busy} data-button="outline" data-button-size="sm" className={BUTTON}>
           <CalendarCheck className="w-3.5 h-3.5" />
           {t('update_in_calendar')}
         </button>
@@ -147,6 +146,7 @@ export function BookingCalendarActions({ booking, email }: { booking: Structured
           type="button"
           onClick={() => act(calendar.remove)}
           disabled={busy}
+          data-button="outline" data-button-size="sm"
           className="inline-flex items-center gap-1.5 text-sm text-muted-foreground hover:text-destructive px-3 py-1.5 rounded-md border border-border hover:border-destructive/30 hover:bg-destructive/10 transition-colors min-h-[36px] disabled:opacity-50"
         >
           <CalendarX className="w-3.5 h-3.5" />
@@ -155,26 +155,26 @@ export function BookingCalendarActions({ booking, email }: { booking: Structured
       )}
 
       {status === 'in-calendar' && !noticeText && (
-        <span className="rounded-full bg-success/15 px-2 py-0.5 text-[0.6875rem] font-medium text-success">{t('in_calendar')}</span>
+        <span className="rounded-full bg-success/15 px-2 py-0.5 text-2xs font-medium text-foreground">{t('in_calendar')}</span>
       )}
 
       {noticeText && (
-        <span role="status" tabIndex={-1} className="rounded-full bg-success/15 px-2 py-0.5 text-[0.6875rem] font-medium text-success focus:outline-none">{noticeText}</span>
+        <span role="status" tabIndex={-1} className="rounded-full bg-success/15 px-2 py-0.5 text-2xs font-medium text-foreground focus:outline-none">{noticeText}</span>
       )}
 
       {blocked && (
-        <span role="status" tabIndex={-1} className="rounded-full bg-muted px-2 py-0.5 text-[0.6875rem] font-medium text-muted-foreground focus:outline-none">{t('blocked')}</span>
+        <span role="status" tabIndex={-1} className="rounded-full bg-muted px-2 py-0.5 text-2xs font-medium text-muted-foreground focus:outline-none">{t('blocked')}</span>
       )}
 
       {showView && (
         <button
           type="button"
           onClick={calendar.viewInCalendar}
+          data-button="ghost" data-button-size="sm"
           className="inline-flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground px-3 py-1.5 rounded-md hover:bg-muted transition-colors min-h-[36px]"
         >
           <CalendarIcon className="w-3.5 h-3.5" />
           {t('view_in_calendar')}
-          <ArrowRight className="w-3 h-3" />
         </button>
       )}
 

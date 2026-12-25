@@ -29,7 +29,7 @@ export class StoreUnavailableError extends Error {
  * store on globalThis throws the class of whichever copy created it, so
  * `instanceof` in another copy is false.
  */
-export function isStoreUnavailableError(error: unknown): boolean {
+export function isStoreUnavailableError(error: unknown): error is StoreUnavailableError {
   return (error as Error | null)?.name === 'StoreUnavailableError';
 }
 
@@ -176,6 +176,14 @@ export interface UpdateOptions {
 export interface DocCollection {
   readonly name: string;
   get(id: string): Promise<StoredDoc | null>;
+  /**
+   * A marker that changes whenever the document does, read without its data
+   * (a file's identity, size and modification time; the version in shared
+   * mode). Null when it doesn't exist. Lets a reader keep what it parsed from
+   * a large document until the document changes. Optional: without it a
+   * reader reads the document every time.
+   */
+  stamp?(id: string): Promise<string | null>;
   put(id: string, data: Buffer | string, options?: PutOptions): Promise<PutResult>;
   /**
    * Read, change and write one document without losing a concurrent write.

@@ -1,12 +1,12 @@
 import { describe, it, expect } from 'vitest';
-import DOMPurify from 'dompurify';
 import {
-  EMAIL_IFRAME_SANITIZE_CONFIG,
-  applyNewTabToAnchor,
-  plainTextToSafeHtml,
+  sanitizeEmailBodyForIframe,
   sanitizePlainTextRenderedHtml,
-  parseHtmlSafely,
 } from '../email-sanitization';
+import {
+  plainTextToSafeHtml,
+  parseHtmlSafely,
+} from '../email-text';
 
 /**
  * Regression guard for "email links open in a new tab". The at-risk links are
@@ -16,19 +16,9 @@ import {
  * regress unnoticed.
  */
 
-/** Reproduce the EmailViewer iframe pipeline for an HTML body. */
+/** The EmailViewer iframe pipeline for an HTML body. */
 function renderIframeHtml(html: string): Document {
-  DOMPurify.addHook('afterSanitizeAttributes', applyNewTabToAnchor);
-  let clean: string;
-  try {
-    clean = DOMPurify.sanitize(html, EMAIL_IFRAME_SANITIZE_CONFIG);
-  } finally {
-    DOMPurify.removeAllHooks();
-  }
-  const doc = parseHtmlSafely(clean);
-  // Post-render walk, exactly as handleIframeLoad does on the live iframe doc.
-  doc.querySelectorAll('a, area').forEach(applyNewTabToAnchor);
-  return doc;
+  return parseHtmlSafely(sanitizeEmailBodyForIframe(html, false).html);
 }
 
 /** Reproduce the EmailViewer plaintext pipeline (rendered into the main DOM). */
@@ -83,14 +73,6 @@ describe('email link new-tab behaviour (integration)', () => {
       const doc = renderIframeHtml('<a href="mailto:x@y.com" target="_blank" rel="noopener noreferrer">x</a>');
       const link = findLink(doc, 'mailto:');
       expect(link!.getAttribute('target')).toBeNull();
-    });
-
-    it('handles a mixed body: http gets a new tab, mailto does not', () => {
-      const doc = renderIframeHtml(
-        'See <a href="https://docs.example.com">docs</a> or mail <a href="mailto:hi@example.com">us</a>.',
-      );
-      expect(findLink(doc, 'docs.example.com')!.getAttribute('target')).toBe('_blank');
-      expect(findLink(doc, 'mailto:')!.getAttribute('target')).toBeNull();
     });
   });
 });

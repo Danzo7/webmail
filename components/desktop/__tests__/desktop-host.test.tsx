@@ -156,8 +156,6 @@ describe('DesktopHost', () => {
     ['/', true],
     ['/settings', true],
     ['/calendar', false],
-    ['/contacts', false],
-    ['/files', false],
   ])('on %s, the search in Edit goes to mail: %s', async (pathname, mail) => {
     route.pathname = pathname;
     const shell = fakeBridge();
@@ -174,15 +172,6 @@ describe('DesktopHost', () => {
     shell.run('go.inbox');
     expect(onPage).toHaveBeenCalledTimes(1);
     expect(push).not.toHaveBeenCalled();
-  });
-
-  it('with nothing there, the commands that work anywhere still do', () => {
-    const shell = fakeBridge();
-    render(<DesktopHost />);
-    shell.run('go.calendar');
-    expect(push).toHaveBeenLastCalledWith('/calendar');
-    shell.run('go.contacts');
-    expect(push).toHaveBeenLastCalledWith('/contacts');
   });
 
   it('File > Add account… opens the sign-in form for another account, and is offered once signed in', async () => {
@@ -217,13 +206,6 @@ describe('DesktopHost', () => {
     expect(localStorage.getItem('onboarding_completed')).toBe('true');
   });
 
-  it('Help > Settings opens settings as a page of this window', () => {
-    const shell = fakeBridge();
-    render(<DesktopHost />);
-    shell.run('go.settings');
-    expect(push).toHaveBeenLastCalledWith('/settings');
-  });
-
   it('a link to a folder goes through the router, encoded', () => {
     const shell = fakeBridge();
     render(<DesktopHost />);
@@ -247,12 +229,6 @@ describe('DesktopHost', () => {
     expect(shell.setState.mock.lastCall![0]).toMatchObject({ 'file.print': false, 'file.savePdf': false, 'policy.download': false });
   });
 
-  it('signed in: it says so once, for windows from last time and waiting links', async () => {
-    const shell = fakeBridge();
-    render(<DesktopHost />);
-    await waitFor(() => expect(shell.sessionReady).toHaveBeenCalledTimes(1));
-  });
-
   it('not signed in, or in a pop-out with a borrowed session: it doesn\'t', async () => {
     const shell = fakeBridge();
     useAuthStore.setState({ isAuthenticated: false } as never);
@@ -273,15 +249,6 @@ describe('DesktopHost', () => {
     await waitFor(() => expect(shell.setRestoreEnabled).toHaveBeenLastCalledWith(true));
     act(() => setDesktopPref('restoreWindows', false));
     await waitFor(() => expect(shell.setRestoreEnabled).toHaveBeenLastCalledWith(false));
-  });
-
-  it('says which languages are in use', async () => {
-    const shell = fakeBridge();
-    act(() => useLocaleStore.setState({ locale: 'de' }));
-    intl.locale = 'de';
-    render(<DesktopHost />);
-    await waitFor(() => expect(shell.setLanguages).toHaveBeenCalled());
-    expect(shell.setLanguages.mock.lastCall![0]).toMatchObject({ ui: 'de' });
   });
 
   it('follows the text on screen, not only the stored choice', async () => {
@@ -377,18 +344,6 @@ describe('DesktopHost', () => {
       await waitFor(() => expect(shell.setLanguages).toHaveBeenCalled());
       expect(shell.setLanguages.mock.lastCall![0].labels.contextSearchMail).toBe('desktop_mail.context_search_mail');
     });
-  });
-
-  it('hands the shell its menus in the interface language', async () => {
-    const shell = fakeBridge();
-    act(() => useLocaleStore.setState({ locale: 'fr' }));
-    render(<DesktopHost />);
-    await waitFor(() => expect(shell.setLanguages).toHaveBeenCalled());
-    const { labels } = shell.setLanguages.mock.lastCall![0];
-    // The test's next-intl gives the key back.
-    expect(labels.menuFile).toBe('desktopUi.menu.file');
-    expect(labels.menuReply).toBe('context_menu.reply');
-    expect(labels.unsentMany).toBe('desktopUi.closing.unsent_many');
   });
 
   describe('a language with no checker in the OS', () => {

@@ -7,7 +7,7 @@ import { useFocusTrap } from "@/hooks/use-focus-trap";
 import { IconButton } from "@/components/ui/icon-button";
 import { X } from "@/components/icons";
 import { DialogSurfacePortal, InDialogContext, useDialogSurface, useDialogSurfaceContext } from "@/components/ui/dialog-surface";
-import { cn } from "@/lib/utils";
+import { cn } from "@/lib/cn";
 
 export type DialogSize = "sm" | "md" | "lg" | "full-on-phone";
 
@@ -188,7 +188,15 @@ export function Dialog({
       {/* Menus opened in it are drawn above it (context-menu.tsx). */}
       <InDialogContext.Provider value={true}>
         {onSubmit ? (
-          <form onSubmit={onSubmit} className="flex flex-col min-h-0 flex-1">
+          // React events follow the component tree through the portal: left to
+          // bubble, the submit would also reach a form the dialog is rendered in.
+          <form
+            onSubmit={(e) => {
+              e.stopPropagation();
+              onSubmit(e);
+            }}
+            className="flex flex-col min-h-0 flex-1"
+          >
             {body}
           </form>
         ) : (

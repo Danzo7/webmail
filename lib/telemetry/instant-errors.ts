@@ -1,3 +1,4 @@
+import { processState } from '@/lib/process-state';
 import { logger } from '@/lib/logger';
 import { readErrors, utcDay } from '@/lib/error-reporting/aggregate';
 import { IS_DESKTOP_BUILD } from '@/lib/desktop/flag';
@@ -5,6 +6,7 @@ import { effectiveConsent, effectiveErrorsConsent, endpointEnabled, getInstanceI
 import { errorsForDay } from './payload';
 import { fetchTelemetryTarget, resolveEndpointAllowed } from './endpoint-guard';
 import { errorsEndpointFor, type TelemetryErrorBatch } from './types';
+import { errorMessage } from '@/lib/error-message';
 
 /**
  * Instant error counts. With the error-count consent on "instant", the
@@ -33,10 +35,7 @@ interface InstantState {
 // On globalThis, like the heartbeat timer: one per process, whichever
 // module copy starts or stops it.
 const KEY = Symbol.for('bulwark.telemetry.instant-errors');
-function state(): InstantState {
-  const g = globalThis as typeof globalThis & { [KEY]?: InstantState };
-  return (g[KEY] ??= { timer: null, day: '', sent: new Map(), running: null });
-}
+const state = () => processState<InstantState>(KEY, () => ({ timer: null, day: '', sent: new Map(), running: null }));
 
 async function tick(now: number): Promise<void> {
   const s = state();
@@ -95,7 +94,7 @@ export function sendInstantErrors(now = Date.now()): Promise<void> {
   if (s.running) return s.running;
   s.running = tick(now)
     .catch((error) => {
-      logger.warn('telemetry: instant error counts failed', { error: error instanceof Error ? error.message : String(error) });
+      logger.warn('telemetry: instant error counts failed', { error: errorMessage(error) });
     })
     .finally(() => { s.running = null; });
   return s.running;
@@ -115,12 +114,4 @@ export async function stopInstantErrors(): Promise<void> {
   s.timer = null;
   // A new leader starts from nothing and sends the day's counts once.
   s.sent.clear();
-}
-
-/** For tests. */
-export function resetInstantErrorsForTests(): void {
-  const s = state();
-  if (s.timer) clearInterval(s.timer);
-  const g = globalThis as typeof globalThis & { [KEY]?: InstantState };
-  delete g[KEY];
 }

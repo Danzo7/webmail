@@ -6,7 +6,7 @@ import { metaGet } from '../engine/core-schema';
 import { mailArea } from '../mail';
 import { outboxArea } from '../outbox';
 import type { StorageAdapter } from '../storage';
-import { FAKE_SESSION, FakeJmap, JMAP_ACCOUNT } from './helpers/fake-jmap';
+import { FAKE_SESSION, FULL_SESSION, FakeJmap, JMAP_ACCOUNT } from './helpers/fake-jmap';
 import { FakeJmapMail } from './helpers/fake-jmap-mail';
 import { openMemoryStore } from './helpers/node-adapter';
 
@@ -24,17 +24,6 @@ function writesOf(db: StorageAdapter) {
 }
 
 const SCOPE = { ...DEFAULT_SCOPE, days: null };
-/** With identities and quotas, which every pass asks for too. */
-const FULL_SESSION = {
-  ...FAKE_SESSION,
-  accounts: {
-    [JMAP_ACCOUNT]: {
-      name: 'a@example.org',
-      isPersonal: true,
-      accountCapabilities: { 'urn:ietf:params:jmap:mail': {}, 'urn:ietf:params:jmap:submission': {}, 'urn:ietf:params:jmap:quota': {} },
-    },
-  },
-};
 
 function open(db: StorageAdapter, server: FakeJmap, session = FAKE_SESSION) {
   return new AccountEngine({
@@ -92,5 +81,14 @@ describe('a pass that finds nothing new', () => {
     await engine.requestSync();
     const answer = await engine.answer([['Quota/get', { accountId: JMAP_ACCOUNT, ids: null }, 'q']]);
     expect(answer?.methodResponses[0][1].list).toEqual([{ id: 'q', used: 20, hardLimit: 100 }]);
+  });
+
+  it('keeps the mail quota of a server that lists only the types asked for (#1999)', async () => {
+    const server = new FakeJmapMail();
+    server.quotas.push({ id: 'q', resourceType: 'octets', scope: 'account', used: 10, hardLimit: 100, types: ['Email', 'FileNode'] });
+    const engine = open(openMemoryStore(), server, FULL_SESSION);
+    await engine.requestSync();
+    const answer = await engine.answer([['Quota/get', { accountId: JMAP_ACCOUNT, ids: null }, 'q']]);
+    expect(answer?.methodResponses[0][1].list).toMatchObject([{ id: 'q', used: 10, types: ['Email'] }]);
   });
 });

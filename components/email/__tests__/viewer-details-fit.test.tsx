@@ -1,6 +1,7 @@
 import { render, screen, fireEvent, act } from '@testing-library/react';
 import { describe, it, expect, vi } from 'vitest';
 import type { Email, Mailbox } from '@/lib/jmap/types';
+import './helpers/noop-resize-observer';
 
 // The message details panel in a narrow reader: the two columns followed the
 // window's width, not the panel's, so they stayed side by side in a narrow pane;
@@ -14,13 +15,6 @@ vi.mock('@/hooks/use-media-query', () => ({
 vi.mock('@/components/tour/tour-provider', () => ({
   useTour: () => ({ activeTour: null, startTour: vi.fn(), endTour: vi.fn(), registerStep: vi.fn() }),
 }));
-
-class NoopResizeObserver {
-  observe() {}
-  unobserve() {}
-  disconnect() {}
-}
-vi.stubGlobal('ResizeObserver', NoopResizeObserver);
 
 const { EmailViewer } = await import('../email-viewer');
 
@@ -68,17 +62,28 @@ describe('message details panel', () => {
   it('shows dates short, with the full date on hover', () => {
     const routing = openDetails();
     const times = routing.querySelectorAll('time');
-    expect(times.length).toBe(2);
+    // Sent and received in the same minute: one date says it all.
+    expect(times.length).toBe(1);
     for (const time of Array.from(times)) {
       expect(time.getAttribute('title')!.length).toBeGreaterThan(time.textContent!.length);
     }
   });
 
-  it('keeps sign-in result chips inside the panel, the long part cut with the whole on hover', () => {
+  it('keeps sign-in results inside the panel, the long part cut with the whole on hover', () => {
     openDetails();
     const domain = screen.getByText(SPF_DOMAIN);
     expect(domain.className).toContain('truncate');
     expect(domain.getAttribute('title')).toBe(SPF_DOMAIN);
-    expect(domain.parentElement!.className).toContain('max-w-full');
+    expect(domain.closest('ul')!.className).toContain('minmax(0,1fr)');
+  });
+
+  it('shows each sign-in result as a plain row with a mark and a word, not a coloured pill', () => {
+    openDetails();
+    const row = screen.getByText('SPF').closest('li')!;
+    expect(row.textContent).toContain('authentication.result.pass');
+    expect(row.querySelector('svg')).not.toBeNull();
+    for (const el of [row, ...Array.from(row.querySelectorAll('*'))]) {
+      expect(el.getAttribute('class') ?? '').not.toMatch(/\b(border|rounded-md|bg-green)/);
+    }
   });
 });

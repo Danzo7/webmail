@@ -1,21 +1,19 @@
 import { describe, it, expect } from "vitest";
 import {
-  MAX_KEYWORD_ID_LENGTH,
-  MAX_KEYWORD_LENGTH,
   buildKeywordTree,
   chooseKeywordId,
   composeKeywordId,
   countKeywordNodes,
-  filterKeywordTree,
+  filterTree,
   generatedKeywordLevel,
   getParentKeywordId,
   hasChildKeywords,
   isKeywordDescendant,
   isKeywordNameTaken,
-  keywordLevels,
   normalizeKeywordLevel,
 } from "@/lib/keyword-nesting";
-import type { KeywordDefinition } from "@/stores/settings-store";
+import { formatKeyword, formatKeywordLabels, keywordRenderings } from "@/lib/keyword-format";
+import type { KeywordDefinition } from "@/stores/settings-keywords";
 
 const kw = (id: string, label: string): KeywordDefinition => ({ id, label, color: "blue" });
 
@@ -59,6 +57,12 @@ describe("composeKeywordId", () => {
 
   it("never produces a trailing separator for an unusable name", () => {
     expect(composeKeywordId("work", "!!!")).toBe("");
+  });
+
+  // Stalwart's keyword limit counts bytes; the id length check counts characters.
+  it("leaves only one-byte characters in an id", () => {
+    const id = composeKeywordId("work/clients", "Ärger & Überstunden");
+    expect(new TextEncoder().encode(`$label:${id}`).length).toBe(`$label:${id}`.length);
   });
 });
 
@@ -152,13 +156,6 @@ describe("isKeywordNameTaken", () => {
   });
 });
 
-describe("keywordLevels", () => {
-  it("splits an id into its levels", () => {
-    expect(keywordLevels("work/clients/acme")).toEqual(["work", "clients", "acme"]);
-    expect(keywordLevels("work")).toEqual(["work"]);
-  });
-});
-
 describe("getParentKeywordId", () => {
   it("drops the last level", () => {
     expect(getParentKeywordId("work/clients/acme")).toBe("work/clients");
@@ -186,21 +183,6 @@ describe("hasChildKeywords", () => {
     expect(hasChildKeywords("work", KEYWORDS)).toBe(true);
     expect(hasChildKeywords("work/clients", KEYWORDS)).toBe(true);
     expect(hasChildKeywords("work/clients/acme", KEYWORDS)).toBe(false);
-  });
-});
-
-describe("MAX_KEYWORD_ID_LENGTH", () => {
-  // Stalwart 1.0 refuses a keyword over 128 bytes; 0.16 cuts it to 128
-  // characters, which detaches it from its tag.
-  it("leaves room for the `$label:` prefix within Stalwart's 128-byte keyword limit", () => {
-    expect(MAX_KEYWORD_LENGTH).toBe(128);
-    expect(MAX_KEYWORD_ID_LENGTH).toBe(121);
-    expect("$label:".length + MAX_KEYWORD_ID_LENGTH).toBe(128);
-  });
-
-  it("counts bytes, which a composed id always has as many of as characters", () => {
-    const id = composeKeywordId("work/clients", "Ärger & Überstunden");
-    expect(new TextEncoder().encode(`$label:${id}`).length).toBe(`$label:${id}`.length);
   });
 });
 
@@ -241,27 +223,27 @@ describe("buildKeywordTree", () => {
   });
 });
 
-describe("filterKeywordTree", () => {
+describe("filterTree", () => {
   const tree = buildKeywordTree(KEYWORDS);
 
   it("hands back the same nodes where nothing under them was dropped", () => {
-    const all = filterKeywordTree(tree, () => true);
+    const all = filterTree(tree, () => true);
     expect(all[0]).toBe(tree[0]);
-    const some = filterKeywordTree(tree, (node) => node.id !== "work/personal");
+    const some = filterTree(tree, (node) => node.id !== "work/personal");
     // Work lost a child, so it is a new node; Clients and Acme are the same.
     expect(some[0]).not.toBe(tree[0]);
     expect(some[0].children[0]).toBe(tree[0].children[0]);
   });
 
   it("drops the nodes the predicate rejects", () => {
-    const kept = filterKeywordTree(tree, (node) => node.id !== "work/personal");
+    const kept = filterTree(tree, (node) => node.id !== "work/personal");
     const [work] = kept;
 
     expect(work.children.map((c) => c.id)).toEqual(["work/clients"]);
   });
 
   it("keeps a rejected node when a descendant survives, so nothing is stranded", () => {
-    const kept = filterKeywordTree(tree, (node) => node.id === "work/clients/acme");
+    const kept = filterTree(tree, (node) => node.id === "work/clients/acme");
     const [work] = kept;
 
     expect(work.id).toBe("work");
@@ -270,25 +252,97 @@ describe("filterKeywordTree", () => {
   });
 
   it("keeps the depth of a surviving node so its indentation does not shift", () => {
-    const kept = filterKeywordTree(tree, (node) => node.id === "work/clients/acme");
+    const kept = filterTree(tree, (node) => node.id === "work/clients/acme");
 
     expect(kept[0].children[0].children[0].depth).toBe(2);
   });
 
   it("returns nothing when the predicate rejects everything", () => {
-    expect(filterKeywordTree(tree, () => false)).toEqual([]);
+    expect(filterTree(tree, () => false)).toEqual([]);
   });
 
   it("leaves the original tree untouched", () => {
-    filterKeywordTree(tree, (node) => node.id === "work");
+    filterTree(tree, (node) => node.id === "work");
 
     expect(countKeywordNodes(tree)).toBe(4);
   });
 });
 
-describe("countKeywordNodes", () => {
-  it("counts every level, not just the roots", () => {
-    expect(countKeywordNodes(buildKeywordTree(KEYWORDS))).toBe(4);
-    expect(countKeywordNodes([])).toBe(0);
+describe("formatKeyword with nesting on", () => {
+  it("joins the display name of every level", () => {
+    expect(formatKeyword("work/clients/acme", KEYWORDS, true)).toBe("Work/Clients/Acme");
+  });
+
+  it("returns the plain display name for a tag with one level", () => {
+    expect(formatKeyword("work", KEYWORDS, true)).toBe("Work");
+  });
+
+  it("falls back to the raw level for one this client does not know", () => {
+    expect(formatKeyword("work/archive/2026", KEYWORDS, true)).toBe("Work/archive/2026");
+    expect(formatKeyword("unknown", [], true)).toBe("unknown");
+  });
+});
+
+describe("formatKeyword with nesting off", () => {
+  it("names a tag by its own label, leaving a slash in the id uninterpreted", () => {
+    // The setting says a slash means nothing, so an id that happens to contain
+    // one - from before it was turned off, or from another client - is a single
+    // opaque token rather than a hierarchy.
+    expect(formatKeyword("work/clients/acme", KEYWORDS, false)).toBe("Acme");
+    expect(formatKeyword("work", KEYWORDS, false)).toBe("Work");
+  });
+
+  it("falls back to the whole id when the tag has no definition", () => {
+    expect(formatKeyword("work/archive/2026", KEYWORDS, false)).toBe("work/archive/2026");
+  });
+});
+
+describe("keywordRenderings", () => {
+  it("shortens by one intermediate level at a time, outermost first", () => {
+    expect(keywordRenderings(["Work", "Clients", "Acme", "EU", "Sales"])).toEqual([
+      "Work/Clients/Acme/EU/Sales",
+      "Work/../Acme/EU/Sales",
+      "Work/.../EU/Sales",
+      "Work/.../Sales",
+    ]);
+  });
+
+  it("collapses to a single ... as soon as the run covers more than one level", () => {
+    expect(keywordRenderings(["Work", "Clients", "Acme", "Sales"])).toEqual([
+      "Work/Clients/Acme/Sales",
+      "Work/../Acme/Sales",
+      "Work/.../Sales",
+    ]);
+  });
+
+  it("uses .. for a lone intermediate level, never ...", () => {
+    expect(keywordRenderings(["Work", "Clients", "Acme"])).toEqual([
+      "Work/Clients/Acme",
+      "Work/../Acme",
+    ]);
+  });
+
+  it("has nothing to shorten without an intermediate level", () => {
+    expect(keywordRenderings(["Work", "Acme"])).toEqual(["Work/Acme"]);
+    expect(keywordRenderings(["Work"])).toEqual(["Work"]);
+  });
+
+  it("drops a rendering that would not come out shorter", () => {
+    // "../" costs as much as the level it replaces, so shortening buys nothing.
+    expect(keywordRenderings(["a", "it", "b"])).toEqual(["a/it/b"]);
+    expect(keywordRenderings(["a", "x", "b"])).toEqual(["a/x/b"]);
+  });
+});
+
+// How the components use the two together: resolve a tag to its display names,
+// then hand the ladder to `useShortenedText` to pick a rung.
+describe("keywordRenderings over formatKeywordLabels", () => {
+  it("treats a slash inside one display name as part of that name, not a level", () => {
+    const slashed: KeywordDefinition[] = [kw("work", "Work"), kw("work/acme-r-d", "Acme/R&D")];
+
+    // Two levels, so there is no intermediate level to shorten.
+    expect(keywordRenderings(formatKeywordLabels("work/acme-r-d", slashed, true))).toEqual([
+      "Work/Acme/R&D",
+    ]);
   });
 });

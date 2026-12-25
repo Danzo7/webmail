@@ -22,12 +22,13 @@ import { routing } from '@/i18n/routing';
 import { getLocaleFromPath, getPathPrefix, withBasePath } from '@/lib/browser-navigation';
 import {
   UNIFIED_MAILBOX_IDS,
-  UNIFIED_ROLE_BY_ID,
   CROSS_VIEW_IDS,
-  CROSS_VIEW_BY_ID,
+  isCustomView,
   type Mailbox,
 } from '@/lib/jmap/types';
-import type { CalendarViewMode } from '@/stores/calendar-store';
+import type { CalendarViewMode } from '@/stores/calendar/types';
+import { decodeSegment } from '@/lib/decode-segment';
+import { splitScopedId } from '@/lib/jmap/scoped-ids';
 
 /** Sentinel mailbox id for the virtual "Scheduled" view (see the mail page). */
 export const SCHEDULED_MAILBOX_ID = '__scheduled__';
@@ -69,9 +70,7 @@ export function appPath(path: string, locale?: string): string {
   const resolved = locale ?? getLocaleFromPath();
   let withLocale = normalized;
 
-  if (routing.localePrefix === 'always') {
-    withLocale = `/${resolved}${normalized === '/' ? '' : normalized}`;
-  } else if (routing.localePrefix === 'as-needed' && resolved !== routing.defaultLocale) {
+  if (routing.localePrefix === 'always' || (routing.localePrefix === 'as-needed' && resolved !== routing.defaultLocale)) {
     withLocale = `/${resolved}${normalized === '/' ? '' : normalized}`;
   }
 
@@ -91,16 +90,6 @@ export function appUrl(path: string, locale?: string): string {
 /** Percent-encodes an opaque id for use as a single path segment. */
 function encodeSegment(value: string): string {
   return encodeURIComponent(value);
-}
-
-function decodeSegment(value: string): string {
-  try {
-    return decodeURIComponent(value);
-  } catch {
-    // A malformed %-sequence is a broken link, not a crash: use it verbatim
-    // and let the surface's "not found" path handle it.
-    return value;
-  }
 }
 
 // ---------------------------------------------------------------------------
@@ -137,7 +126,17 @@ const ALIASED_ROLES = new Set(['inbox', 'sent', 'drafts', 'trash', 'archive', 'j
  */
 export type MailDeepLink =
   | { kind: 'folder'; ref: string; accountId?: string; slot?: number; ownerAccountId?: string }
-  | { kind: 'message'; id: string; accountId?: string; slot?: number; fullscreen?: boolean; ownerAccountId?: string; reply?: boolean }
+  | {
+    kind: 'message'; id: string; accountId?: string; slot?: number; fullscreen?: boolean; ownerAccountId?: string; reply?: boolean;
+    /** A team note in the message's conversation to show (a mention's notification). */
+    note?: string;
+    /**
+     * The folder this message was open in. The Mail tab names it in its
+     * address, so a reload restores the message beside the list instead of
+     * opening it as an email tab (#2239). A message permalink has none.
+     */
+    folderRef?: string;
+  }
   | { kind: 'thread'; id: string; accountId?: string; slot?: number; ownerAccountId?: string };
 
 export interface MailLinkState {
@@ -164,12 +163,25 @@ export function buildFolderRef(mailboxId: string, mailboxes: Mailbox[] = []): st
   if (virtual) return virtual;
 
   const mailbox = mailboxes.find((m) => m.id === mailboxId);
-  // Shared folders carry another account's copy of a role (two "inbox" roles
-  // in one list), so only the account's own folders may claim the role alias.
-  if (mailbox?.role && ALIASED_ROLES.has(mailbox.role) && !mailbox.isShared) {
+  // A folder of a shared account goes by its role or bare id within that
+  // account; `folderOwner` adds the account to the address.
+  const owner = folderOwner(mailboxId, mailboxes);
+  if (mailbox?.role && ALIASED_ROLES.has(mailbox.role) && (!mailbox.isShared || owner)) {
     return mailbox.role;
   }
+  if (owner) return mailbox?.originalId ?? splitScopedId(mailboxId)?.id ?? mailboxId;
   return mailboxId;
+}
+
+/**
+ * The shared account a folder belongs to, for `?owner=` in its address, so a
+ * shared Inbox reads `/mail/folder/inbox?owner=<account>` instead of its
+ * scoped id. Null for the login's own folders.
+ */
+export function folderOwner(mailboxId: string, mailboxes: Mailbox[] = []): string | null {
+  const mailbox = mailboxes.find((m) => m.id === mailboxId);
+  if (!mailbox?.isShared) return null;
+  return mailbox.accountId ?? splitScopedId(mailboxId)?.accountId ?? null;
 }
 
 /**
@@ -184,7 +196,8 @@ export function resolveFolderRef(ref: string, mailboxes: Mailbox[] = [], ownerAc
 
   if (ownerAccountId) {
     const owned = mailboxes.filter((mailbox) => mailbox.accountId === ownerAccountId);
-    const exact = owned.find((mailbox) => mailbox.id === decoded);
+    const exact = owned.find((mailbox) => mailbox.id === decoded)
+      ?? owned.find((mailbox) => mailbox.originalId === decoded);
     if (exact) return exact.id;
     return ALIASED_ROLES.has(decoded)
       ? owned.find((mailbox) => mailbox.role === decoded)?.id ?? null
@@ -206,6 +219,24 @@ export function resolveFolderRef(ref: string, mailboxes: Mailbox[] = [], ownerAc
   // Unknown id: the mailbox list may simply not be loaded yet, so hand it back
   // and let the caller decide (it re-runs once mailboxes arrive).
   return decoded || null;
+}
+
+/**
+ * The folder a message link names beside its message (`folderRef`), or null:
+ * none named, or one that isn't in `mailboxes`. A folder of the account the
+ * message is in, or a view over several accounts, which belongs to none.
+ */
+export function messageLinkFolder(link: MailDeepLink, mailboxes: Mailbox[], ownAccountId?: string): string | null {
+  if (link.kind !== 'message' || !link.folderRef) return null;
+  const owner = link.ownerAccountId === ownAccountId ? undefined : link.ownerAccountId;
+  const id = resolveFolderRef(link.folderRef, mailboxes, owner)
+    ?? (Object.hasOwn(VIRTUAL_FOLDER_ALIASES, link.folderRef) ? VIRTUAL_FOLDER_ALIASES[link.folderRef] : null);
+  return id && (isVirtualFolder(id) || mailboxes.some((m) => m.id === id)) ? id : null;
+}
+
+/** Whether a folder id is a view over several folders or accounts, not a folder on the server. */
+export function isVirtualFolder(mailboxId: string): boolean {
+  return Object.hasOwn(VIRTUAL_ALIAS_BY_ID, mailboxId);
 }
 
 /** The parts of the mail list's state that decide what a folder link shows. */
@@ -255,17 +286,81 @@ export function buildMailPath(state: MailLinkState, mailboxes: Mailbox[] = []): 
   };
   if (state.threadId) return `/mail/thread/${encodeSegment(state.threadId)}${query(false)}`;
   if (state.emailId) return `/mail/message/${encodeSegment(state.emailId)}${query(!!state.fullscreen)}`;
-  if (state.mailboxId) return `/mail/folder/${encodeSegment(buildFolderRef(state.mailboxId, mailboxes))}`;
+  // Custom view ids contain a private label, not a shareable folder id.
+  if (state.mailboxId && isCustomView(state.mailboxId)) return '/mail';
+  if (state.mailboxId) {
+    const params = new URLSearchParams();
+    if (state.loginId) params.set('account', state.loginId);
+    const owner = folderOwner(state.mailboxId, mailboxes);
+    if (owner) params.set('owner', owner);
+    const qs = params.toString();
+    return `/mail/folder/${encodeSegment(buildFolderRef(state.mailboxId, mailboxes))}${qs ? `?${qs}` : ''}`;
+  }
   return '/mail';
 }
 
+export function mailDeepLinkPath(link: MailDeepLink): string {
+  if (link.kind === 'folder' && isCustomView(link.ref)) return '/mail';
+  const params = new URLSearchParams();
+  if ('accountId' in link && link.accountId) params.set('account', link.accountId);
+  if (link.slot !== undefined) params.set('slot', String(link.slot));
+  if (link.ownerAccountId) params.set('owner', link.ownerAccountId);
+  if (link.kind === 'message') {
+    if (link.fullscreen) params.set('view', 'fullscreen');
+    if (link.reply) params.set('reply', '1');
+    if (link.note) params.set('note', link.note);
+    if (link.folderRef) params.set('folder', link.folderRef);
+  }
+  const query = params.toString();
+  const segment = link.kind === 'folder' ? link.ref : link.id;
+  return `/mail/${link.kind}/${encodeSegment(segment)}${query ? `?${query}` : ''}`;
+}
+
 /**
- * Whether a real browser path (any mount or locale prefix) opens a folder
- * link, `/mail/folder/<ref>`. Read before the shell renders, when only the
- * address bar can tell a reload of a folder from a plain visit to the app.
+ * The mail link of a real browser address (any mount or locale prefix): a
+ * folder, message or conversation link, or the legacy `/mail?email=<id>`.
+ * Null for any other address. Read before the shell renders, when only the
+ * address bar can tell a reload of a link from a plain visit to the app.
  */
-export function pathNamesMailFolder(pathname: string): boolean {
-  return /(?:^|\/)mail\/folder\/[^/]+/.test(pathname);
+export function mailLinkFromLocation(pathname: string, search: string): MailDeepLink | null {
+  const params = new URLSearchParams(search);
+  const match = /(?:^|\/)mail\/(folder|message|thread)\/([^/]+)/.exec(pathname);
+  if (match) return parseMailPath([match[1], match[2]], params);
+  return /(?:^|\/)mail\/?$/.test(pathname) ? parseMailPath([], params) : null;
+}
+
+/**
+ * The folder a page opened on `link` shows while the link is still being
+ * applied, so the list never shows another folder first: the folder a folder
+ * link names or a message link names beside its message, else the inbox of the
+ * account a message or conversation link is in (`?owner=`, else the login's own). Null when the link names another login
+ * (it switches to that login first), a virtual view, or nothing in
+ * `mailboxes`: the caller's own default stands then.
+ */
+export function linkStartFolder(
+  link: MailDeepLink | null,
+  mailboxes: Mailbox[],
+  activeLogin: string | null | undefined,
+): string | null {
+  if (!link || !isLinkInLogin(link, activeLogin)) return null;
+  const beside = messageLinkFolder(link, mailboxes);
+  if (beside) return isVirtualFolder(beside) ? null : beside;
+  const id = resolveFolderRef(link.kind === 'folder' ? link.ref : 'inbox', mailboxes, link.ownerAccountId);
+  return id && mailboxes.some((m) => m.id === id) ? id : null;
+}
+
+/**
+ * Whether a link is read through the login on screen: it names that login or
+ * none. A login named by its cookie slot (a push notification) is left to the
+ * link's own handling.
+ */
+export function isLinkInLogin(link: MailDeepLink, activeLogin: string | null | undefined): boolean {
+  return link.slot === undefined && (!link.accountId || link.accountId === activeLogin);
+}
+
+/** Whether a folder is in the JMAP account a link names; without one, the login's own. */
+export function isInLinkAccount(mailbox: Mailbox, ownerAccountId: string | undefined): boolean {
+  return ownerAccountId ? mailbox.accountId === ownerAccountId : !mailbox.isShared;
 }
 
 /**
@@ -289,12 +384,17 @@ export function parseMailPath(
   // `?reply=1`, a notification's Reply: opens the reply composer once. Only
   // opens it: nothing a link says can send or change mail.
   const reply = search?.get('reply') === '1' || undefined;
+  // `?note=<id>`, a mention's notification: the conversation opens at that note.
+  const note = search?.get('note') || undefined;
+  // `?folder=<ref>`: the message was open in the Mail tab of that folder, not
+  // in a message tab of its own (mailTabPath, #2239).
+  const folderRef = search?.get('folder') || undefined;
   const [kind, value] = segments;
 
   if (kind && value) {
     const id = decodeSegment(value);
     if (id) {
-      if (kind === 'message') return { kind: 'message', id, accountId, slot, fullscreen, ownerAccountId, ...(reply ? { reply } : {}) };
+      if (kind === 'message') return { kind: 'message', id, accountId, slot, fullscreen, ownerAccountId, ...(folderRef ? { folderRef } : {}), ...(reply ? { reply } : {}), ...(note ? { note } : {}) };
       if (kind === 'thread') return { kind: 'thread', id, accountId, slot, ownerAccountId };
       if (kind === 'folder') return { kind: 'folder', ref: id, accountId, slot, ownerAccountId };
     }
@@ -310,16 +410,18 @@ export function parseMailPath(
 // Calendar
 // ---------------------------------------------------------------------------
 
-const CALENDAR_VIEWS: CalendarViewMode[] = ['month', 'week', 'day', 'agenda', 'tasks'];
+const CALENDAR_VIEWS: CalendarViewMode[] = ['month', 'week', 'day', 'agenda', 'team-week', 'team-month', 'tasks'];
 
 export type CalendarDeepLink =
-  | { kind: 'event'; id: string; accountId?: string; login?: string }
+  | { kind: 'event'; id: string; accountId?: string; login?: string; recurrenceId?: string }
   | { kind: 'view'; view: CalendarViewMode; date: Date | null };
 
 export interface CalendarLinkState {
   view: CalendarViewMode;
   date: Date | null;
   eventId?: string | null;
+  /** Which occurrence of the series `eventId` names. */
+  recurrenceId?: string | null;
   /** JMAP account owning the event - needed for shared/secondary calendars. */
   accountId?: string | null;
   /** Connected-account id (login) reaching the event, when not the active one (global search). */
@@ -346,10 +448,32 @@ export function parseLinkDate(value: string): Date | null {
   return date;
 }
 
+/**
+ * What a link to an open event carries: the id its server knows it by, which
+ * the link reads back with CalendarEvent/get. The calendar's own ids are not
+ * that id. An occurrence the browser expanded is `<series id>:<recurrence id>`,
+ * which no server has, so after a save the link said the event was no longer
+ * available; it links to its series and says which occurrence it is. A login's or
+ * a shared calendar's prefix comes off too, with the login named when it isn't the
+ * active one.
+ */
+export function calendarEventLinkState(
+  event: { id: string; originalId?: string; accountId?: string; localAccountId?: string; recurrenceId?: string | null },
+  activeLogin?: string | null,
+): Pick<CalendarLinkState, 'eventId' | 'recurrenceId' | 'accountId' | 'login'> {
+  return {
+    eventId: event.originalId || event.id,
+    ...(event.recurrenceId ? { recurrenceId: event.recurrenceId } : {}),
+    accountId: event.accountId ?? null,
+    login: event.localAccountId && activeLogin && event.localAccountId !== activeLogin ? event.localAccountId : null,
+  };
+}
+
 export function buildCalendarPath(state: CalendarLinkState): string {
   if (state.eventId) {
     const path = `/calendar/event/${encodeSegment(state.eventId)}`;
     const params = new URLSearchParams();
+    if (state.recurrenceId) params.set('on', state.recurrenceId);
     if (state.accountId) params.set('account', state.accountId);
     if (state.login) params.set('login', state.login);
     const query = params.toString();
@@ -369,7 +493,8 @@ export function parseCalendarPath(
   if (first === 'event') {
     const id = second ? decodeSegment(second) : '';
     if (!id) return null;
-    return { kind: 'event', id, accountId: search?.get('account') ?? undefined, login: search?.get('login') ?? undefined };
+    const recurrenceId = search?.get('on');
+    return { kind: 'event', id, accountId: search?.get('account') ?? undefined, login: search?.get('login') ?? undefined, ...(recurrenceId ? { recurrenceId } : {}) };
   }
 
   if ((CALENDAR_VIEWS as string[]).includes(first)) {
@@ -461,6 +586,17 @@ export interface FilesDeepLink {
    * the user's own root; the Files app opens where it is listed instead.
    */
   shared?: string;
+  /**
+   * The login whose drive the link is into, in the Pro shell, which shows one
+   * of several there: the same path or id is another file in every other login.
+   */
+  login?: string;
+}
+
+/** Adds the login to a Files address (see FilesDeepLink.login). */
+export function withFilesLogin(path: string, login: string | null | undefined): string {
+  if (!login) return path;
+  return `${path}${path.includes('?') ? '&' : '?'}login=${encodeURIComponent(login)}`;
 }
 
 export function buildFilesPath(currentPath: string, preview?: string | null): string {
@@ -486,8 +622,9 @@ export function parseFilesPath(
   const parts = segments.map(decodeSegment).filter(Boolean);
   const preview = search?.get('preview') ?? undefined;
   const shared = search?.get('shared') || undefined;
-  if (parts.length === 0 && !preview && !shared) return null;
-  return { path: `/${parts.join('/')}`, preview, ...(shared ? { shared } : {}) };
+  const login = search?.get('login') || undefined;
+  if (parts.length === 0 && !preview && !shared && !login) return null;
+  return { path: `/${parts.join('/')}`, preview, ...(shared ? { shared } : {}), ...(login ? { login } : {}) };
 }
 
 // ---------------------------------------------------------------------------
@@ -557,6 +694,3 @@ export function matchSurface(
   if (head === 'settings') return { surface: 'settings', segments: rest };
   return null;
 }
-
-/** Re-exported for callers that need to spot a virtual folder alias. */
-export { UNIFIED_ROLE_BY_ID, CROSS_VIEW_BY_ID };

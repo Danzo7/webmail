@@ -145,10 +145,20 @@ export interface MethodContext extends StoreContext {
   defaultJmap: string;
   /** Whether keyword sort comparators arrive inverted from this client. */
   invertedKeywordSort: boolean;
-  /** Earlier responses in this request, for creation-id references. */
-  createdIds: Map<string, string>;
   /** The whole request this call came in. */
   calls: readonly MethodCall[];
+}
+
+/**
+ * The last state from the server. Throws until a first full pass finished, so
+ * an answer never passes off part of a list as the whole. A later resync
+ * (phase `list`) goes on answering from the copy it's refreshing. `what` names
+ * the area in the error.
+ */
+export function syncedState(ctx: MethodContext, jmap: string, type: string, what: string): string | null {
+  const row = ctx.db.get<{ state: string | null; phase: string | null }>('SELECT state, phase FROM sync_state WHERE jmap = ? AND type = ?', [jmap, type]);
+  if (!row || (!row.state && row.phase !== 'list')) throw new MethodError('serverUnavailable', `${what} not kept yet`);
+  return row.state;
 }
 
 export type MethodHandler = (ctx: MethodContext, args: Record<string, unknown>, call: MethodCall) => MethodResult | Promise<MethodResult>;

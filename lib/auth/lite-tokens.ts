@@ -1,5 +1,8 @@
 import { generateCodeVerifier, generateCodeChallenge, generateState } from '@/lib/oauth/pkce';
 import { IS_LITE_STALWART, getLiteInjectedClientId } from '@/lib/lite';
+import { base64ToBytes, bytesToBase64 } from '@/lib/base64url';
+import { withoutTrailingSlashes } from '@/lib/http-url';
+import { discoveredStalwartFloor } from '@/lib/oauth/stalwart-floor';
 import {
   STALWART_LOOPBACK_REDIRECT_URI,
   readStalwartLoginResponse,
@@ -7,6 +10,11 @@ import {
   stalwartLoginBody,
   type StalwartLoginOutcome,
 } from '@/lib/auth/stalwart-login-request';
+import { browserStorage } from '@/lib/browser-storage';
+import { readStoredJson } from '@/lib/stored-record';
+import { promisify, transactionDone, deleteDatabase } from '@/lib/idb';
+import { withTimeout } from '@/lib/timeout';
+import { randomHex } from '@/lib/hex';
 
 /**
  * Cookie-free sessions for the static Lite build.
@@ -68,7 +76,9 @@ export type LiteLoginErrorCode =
   | 'invalid_credentials'
   | 'login_failed'
   | 'token_exchange_failed'
-  | 'refresh_rejected';
+  | 'refresh_rejected'
+  /** A Stalwart older than Bulwark supports (see discoveredStalwartFloor). */
+  | 'server_too_old';
 
 export class LiteLoginError extends Error {
   constructor(readonly code: LiteLoginErrorCode, readonly status?: number, detail?: string) {
@@ -151,28 +161,6 @@ const BASIC_KEY_PREFIX = 'bulwark-lite:basic:';
  */
 const ACCESS_TOKEN_MIN_REMAINING_SECONDS = 60;
 
-function trimUrl(url: string): string {
-  return url.replace(/\/+$/, '');
-}
-
-function storage(kind: 'local' | 'session'): Storage | null {
-  try {
-    if (typeof window === 'undefined') return null;
-    return kind === 'local' ? window.localStorage : window.sessionStorage;
-  } catch {
-    return null;
-  }
-}
-
-function readJson<T>(store: Storage | null, key: string): T | null {
-  try {
-    const raw = store?.getItem(key);
-    return raw ? (JSON.parse(raw) as T) : null;
-  } catch {
-    return null;
-  }
-}
-
 /** Whether the value was written. */
 function writeJson(store: Storage | null, key: string, value: unknown): boolean {
   try {
@@ -196,22 +184,22 @@ function remove(store: Storage | null, key: string): void {
 /** The slot's record under `prefix`: localStorage (remembered) first, then sessionStorage (this tab). */
 function findRecord(prefix: string, slot: number): { record: Record<string, unknown>; persistent: boolean } | null {
   for (const persistent of [true, false]) {
-    const record = readJson<unknown>(storage(persistent ? 'local' : 'session'), `${prefix}${slot}`);
+    const record = readStoredJson<unknown>(`${prefix}${slot}`, persistent ? 'local' : 'session');
     if (record && typeof record === 'object') return { record: record as Record<string, unknown>, persistent };
   }
   return null;
 }
 
 function removeRecords(prefix: string, slot: number): void {
-  remove(storage('local'), `${prefix}${slot}`);
-  remove(storage('session'), `${prefix}${slot}`);
+  remove(browserStorage('local'), `${prefix}${slot}`);
+  remove(browserStorage('session'), `${prefix}${slot}`);
 }
 
 /** Slots with a record under `prefix`, in either storage. */
 function slotsWithRecords(prefix: string): number[] {
   const slots = new Set<number>();
   for (const kind of ['local', 'session'] as const) {
-    const store = storage(kind);
+    const store = browserStorage(kind);
     try {
       for (let i = 0; store && i < store.length; i++) {
         const key = store.key(i);
@@ -283,45 +271,15 @@ function canSeal(): boolean {
   }
 }
 
-/** `work`, or a KeyDbUnavailableError once it has taken longer than the key database may. */
-function withinKeyDbTime<T>(work: Promise<T>): Promise<T> {
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new KeyDbUnavailableError('timeout')), KEY_DB_TIMEOUT_MS);
-    work.then(
-      (value) => { clearTimeout(timer); resolve(value); },
-      (error) => { clearTimeout(timer); reject(error); },
-    );
-  });
-}
-
 // One step at a time, so deleting the key never overtakes a seal or an unseal
 // that came first. Every step has a time limit, so none can hold up the rest.
 let keyQueue: Promise<unknown> = Promise.resolve();
 
 function inKeyQueue<T>(work: () => Promise<T>): Promise<T> {
-  const step = () => withinKeyDbTime(Promise.resolve().then(work));
+  const step = () => withTimeout(Promise.resolve().then(work), KEY_DB_TIMEOUT_MS, () => new KeyDbUnavailableError('timeout'));
   const run = keyQueue.then(step, step);
   keyQueue = run.catch(() => undefined);
   return run;
-}
-
-function requestResult<T>(request: IDBRequest<T>): Promise<T> {
-  return new Promise((resolve, reject) => {
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
-  });
-}
-
-/** Resolves when a write is on disk; rejects when the transaction aborts (a quota error among others). */
-function transactionDone(tx: IDBTransaction): Promise<void> {
-  const done = new Promise<void>((resolve, reject) => {
-    tx.oncomplete = () => resolve();
-    tx.onabort = () => reject(tx.error ?? new DOMException('The transaction was aborted', 'AbortError'));
-    tx.onerror = () => reject(tx.error ?? new DOMException('The transaction failed', 'UnknownError'));
-  });
-  // Whoever waits on a request of the transaction hears of the failure first.
-  done.catch(() => undefined);
-  return done;
 }
 
 async function withKeyDb<T>(fn: (db: IDBDatabase) => Promise<T>): Promise<T> {
@@ -332,7 +290,7 @@ async function withKeyDb<T>(fn: (db: IDBDatabase) => Promise<T>): Promise<T> {
       if (!open.result.objectStoreNames.contains(KEY_STORE)) open.result.createObjectStore(KEY_STORE);
     };
     // Blocked by another tab: the open waits, within the step's time limit.
-    db = await requestResult(open);
+    db = await promisify(open);
   } catch (error) {
     throw new KeyDbUnavailableError(error);
   }
@@ -350,16 +308,16 @@ async function withKeyDb<T>(fn: (db: IDBDatabase) => Promise<T>): Promise<T> {
 /** The sealing key, made on first use when `create`. Not extractable: script can use it here, but not copy it out. */
 function tokenKey(create: boolean): Promise<CryptoKey | null> {
   return withKeyDb(async (db) => {
-    const found = await requestResult(db.transaction(KEY_STORE, 'readonly').objectStore(KEY_STORE).get(TOKEN_KEY_ID)) as CryptoKey | undefined;
+    const found = await promisify(db.transaction(KEY_STORE, 'readonly').objectStore(KEY_STORE).get(TOKEN_KEY_ID)) as CryptoKey | undefined;
     if (found || !create) return found ?? null;
     const key = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
     const tx = db.transaction(KEY_STORE, 'readwrite');
     const done = transactionDone(tx);
     const store = tx.objectStore(KEY_STORE);
     // Another tab may have made one meanwhile: keep theirs.
-    const raced = await requestResult(store.get(TOKEN_KEY_ID)) as CryptoKey | undefined;
+    const raced = await promisify(store.get(TOKEN_KEY_ID)) as CryptoKey | undefined;
     if (raced) return raced;
-    await requestResult(store.put(key, TOKEN_KEY_ID));
+    await promisify(store.put(key, TOKEN_KEY_ID));
     // Only a key that is on disk may seal what a later page load has to open.
     await done;
     return key;
@@ -369,19 +327,6 @@ function tokenKey(create: boolean): Promise<CryptoKey | null> {
 /** Counts a failure of the key database for the rest of this page. */
 function noteKeyDbFailure(error: unknown): void {
   if (error instanceof Error && error.name === 'KeyDbUnavailableError') keyDbUnavailable = true;
-}
-
-function toBase64(bytes: Uint8Array): string {
-  let text = '';
-  for (const byte of bytes) text += String.fromCharCode(byte);
-  return btoa(text);
-}
-
-function fromBase64(text: string): Uint8Array<ArrayBuffer> {
-  const raw = atob(text);
-  const bytes = new Uint8Array(raw.length);
-  for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
-  return bytes;
 }
 
 /** `text` sealed with the key (IV first), or null when this browser can't seal. */
@@ -395,7 +340,7 @@ function seal(text: string): Promise<string | null> {
     const out = new Uint8Array(iv.length + data.length);
     out.set(iv);
     out.set(data, iv.length);
-    return toBase64(out);
+    return bytesToBase64(out);
   }).catch((error: unknown) => {
     noteKeyDbFailure(error);
     return null;
@@ -412,7 +357,7 @@ function unseal(sealed: string): Promise<string | null> {
     const key = await tokenKey(false);
     if (!key) return null;
     try {
-      const bytes = fromBase64(sealed);
+      const bytes = base64ToBytes(sealed);
       return new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bytes.slice(0, 12) }, key, bytes.slice(12)));
     } catch {
       return null;
@@ -431,30 +376,11 @@ function unseal(sealed: string): Promise<string | null> {
 function forgetKeyIfUnused(): void {
   if (!canSeal()) return;
   void inKeyQueue(async () => {
-    if (slotsWithRecords(REFRESH_KEY_PREFIX).length > 0 || slotsWithRecords(ACCESS_KEY_PREFIX).length > 0) return;
-    await new Promise<void>((resolve) => {
-      try {
-        const request = indexedDB.deleteDatabase(KEY_DB_NAME);
-        request.onsuccess = () => resolve();
-        request.onerror = () => resolve();
-        request.onblocked = () => resolve();
-      } catch {
-        resolve();
-      }
-    });
+    if ([REFRESH_KEY_PREFIX, ACCESS_KEY_PREFIX, BASIC_KEY_PREFIX].some((prefix) => slotsWithRecords(prefix).length > 0)) return;
+    await deleteDatabase(KEY_DB_NAME);
   }).catch(() => {
     // Not answered in time: the key stays until the next sign-out tries again.
   });
-}
-
-function newRecordId(): string {
-  const bytes = new Uint8Array(12);
-  try {
-    crypto.getRandomValues(bytes);
-  } catch {
-    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
-  }
-  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
 /**
@@ -473,8 +399,9 @@ function storeSealed<T>(
   persistent: boolean,
 ): Promise<void> {
   const key = `${prefix}${slot}`;
-  const store = storage(persistent ? 'local' : 'session');
-  const id = newRecordId();
+  const kind = persistent ? 'local' : 'session';
+  const store = browserStorage(kind);
+  const id = randomHex(12);
   removeRecords(prefix, slot);
   if (!canSeal() || !writeJson(store, key, { ...fields, id, sealed: null })) {
     held.set(slot, { id, value, persistent, pageOnly: true });
@@ -482,7 +409,7 @@ function storeSealed<T>(
   }
   held.set(slot, { id, value, persistent });
   return seal(secret).then((sealed) => {
-    const current = readJson<Record<string, unknown>>(store, key);
+    const current = readStoredJson<Record<string, unknown>>(key, kind);
     if (current?.id !== id) return;
     if (sealed && writeJson(store, key, { ...current, sealed })) return;
     remove(store, key);
@@ -533,16 +460,8 @@ function sealPlainTokens(): void {
  * Persists a refresh token for an account slot. `persistent` (remember me)
  * survives browser restarts; otherwise the token lives with the tab.
  */
-export function saveLiteRefreshToken(
-  slot: number,
-  entry: StoredRefreshToken,
-  persistent: boolean,
-): void {
-  void storeRefreshToken(slot, entry, persistent);
-}
-
-function storeRefreshToken(slot: number, entry: StoredRefreshToken, persistent: boolean): Promise<void> {
-  const value = { ...entry, serverUrl: trimUrl(entry.serverUrl) };
+export function saveLiteRefreshToken(slot: number, entry: StoredRefreshToken, persistent: boolean): Promise<void> {
+  const value = { ...entry, serverUrl: withoutTrailingSlashes(entry.serverUrl) };
   const { refreshToken, ...fields } = value;
   return storeSealed(REFRESH_KEY_PREFIX, heldRefresh, slot, value, refreshToken, fields, persistent);
 }
@@ -566,7 +485,7 @@ export function readLiteRefreshToken(slot: number): StoredRefreshToken | null {
       ...(tokenEndpoint !== undefined ? { tokenEndpoint } : {}),
       ...(revocationEndpoint !== undefined ? { revocationEndpoint } : {}),
     };
-    void storeRefreshToken(slot, entry, persistent);
+    void saveLiteRefreshToken(slot, entry, persistent);
     return heldRefresh.get(slot)?.value ?? entry;
   }
   if (!isSealedRecord(record) || !holds(held, record)) return null;
@@ -641,7 +560,7 @@ export function nameLiteRefreshToken(slot: number, username: string): void {
   }
   const { record, persistent } = found;
   if (!isSealedRecord(record)) return;
-  if (record.username !== username) writeJson(storage(persistent ? 'local' : 'session'), `${REFRESH_KEY_PREFIX}${slot}`, { ...record, username });
+  if (record.username !== username) writeJson(browserStorage(persistent ? 'local' : 'session'), `${REFRESH_KEY_PREFIX}${slot}`, { ...record, username });
   if (holds(held, record)) held.value = { ...held.value, username };
 }
 
@@ -716,27 +635,63 @@ async function adoptStoredAccessToken(slot: number): Promise<{ accessToken: stri
   return usableAccessToken(value);
 }
 
+function hasPlainCredential(entry: Partial<StoredBasicSession>): entry is StoredBasicSession {
+  return typeof entry.password === 'string' || typeof entry.token === 'string';
+}
+
 /**
  * Basic-auth fallback for servers without token login, and access-token
  * logins: the credentials stay with this tab (sessionStorage) so a reload
- * does not end the session.
+ * does not end the session, sealed with the tokens' key. Resolves once they
+ * are stored; a sign-out meanwhile leaves nothing behind.
  */
-export function saveLiteBasicSession(slot: number, entry: StoredBasicSession): void {
-  writeJson(storage('session'), `${BASIC_KEY_PREFIX}${slot}`, { ...entry, serverUrl: trimUrl(entry.serverUrl) });
+export async function saveLiteBasicSession(slot: number, entry: StoredBasicSession): Promise<void> {
+  const store = browserStorage('session');
+  const key = `${BASIC_KEY_PREFIX}${slot}`;
+  const { password, token, ...rest } = entry;
+  const fields = { ...rest, serverUrl: withoutTrailingSlashes(entry.serverUrl) };
+  const plain = { ...fields, ...(token !== undefined ? { token } : { password }) };
+  const id = randomHex(12);
+  if (!canSeal() || !writeJson(store, key, { ...fields, id, sealed: null })) {
+    writeJson(store, key, plain);
+    return;
+  }
+  const sealed = await seal(JSON.stringify(token !== undefined ? { token } : { password }));
+  if (readStoredJson<Partial<SealedRecord>>(key, 'session')?.id !== id) return;
+  // Without a seal the tab keeps it plain: the next reload has nothing else to sign in with.
+  writeJson(store, key, sealed ? { ...fields, id, sealed } : plain);
 }
 
-export function readLiteBasicSession(slot: number): StoredBasicSession | null {
-  const entry = readJson<StoredBasicSession>(storage('session'), `${BASIC_KEY_PREFIX}${slot}`);
-  return entry && (typeof entry.password === 'string' || typeof entry.token === 'string') ? entry : null;
+export async function readLiteBasicSession(slot: number): Promise<StoredBasicSession | null> {
+  const stored = () => readStoredJson<Partial<StoredBasicSession> & Partial<SealedRecord>>(`${BASIC_KEY_PREFIX}${slot}`, 'session');
+  let entry = stored();
+  // Still being sealed: a little while, as for the tokens.
+  for (let attempt = 0; entry?.id && entry.sealed === null && attempt < SEAL_WAIT_ATTEMPTS; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, SEAL_WAIT_MS));
+    entry = stored();
+  }
+  if (!entry) return null;
+  if (hasPlainCredential(entry)) {
+    // From before sealing: the session goes on, and its copy here is sealed.
+    void saveLiteBasicSession(slot, entry);
+    return entry;
+  }
+  if (typeof entry.sealed !== 'string') return null;
+  const text = await unseal(entry.sealed);
+  if (!text) return null;
+  const { id: _id, sealed: _sealed, ...fields } = entry;
+  const session = { ...fields, ...JSON.parse(text) } as Partial<StoredBasicSession>;
+  return hasPlainCredential(session) ? session : null;
 }
 
 export function clearLiteBasicSession(slot: number): void {
-  remove(storage('session'), `${BASIC_KEY_PREFIX}${slot}`);
+  remove(browserStorage('session'), `${BASIC_KEY_PREFIX}${slot}`);
 }
 
 export function clearLiteSlot(slot: number): void {
-  clearLiteRefreshToken(slot);
   clearLiteBasicSession(slot);
+  // Last: it lets go of the key once no slot needs it.
+  clearLiteRefreshToken(slot);
 }
 
 // ---------------------------------------------------------------------------
@@ -765,7 +720,7 @@ async function revokeRefreshToken(entry: StoredRefreshToken): Promise<void> {
   // A token from an external provider is only revoked where its own
   // discovery said; Stalwart's own tokens can be looked up.
   const endpoint = entry.revocationEndpoint
-    ?? (entry.tokenEndpoint ? null : await discoverRevocationEndpoint(trimUrl(entry.serverUrl)));
+    ?? (entry.tokenEndpoint ? null : await discoverRevocationEndpoint(withoutTrailingSlashes(entry.serverUrl)));
   if (!endpoint) return;
   try {
     await fetch(endpoint, {
@@ -808,7 +763,7 @@ export async function revokeLiteSlot(slot: number, revoke = true): Promise<void>
 function isStalwartToken(entry: StoredRefreshToken): boolean {
   if (!entry.tokenEndpoint) return true;
   try {
-    return new URL(entry.tokenEndpoint).origin === new URL(trimUrl(entry.serverUrl)).origin;
+    return new URL(entry.tokenEndpoint).origin === new URL(withoutTrailingSlashes(entry.serverUrl)).origin;
   } catch {
     return false;
   }
@@ -838,7 +793,7 @@ export async function replaceLiteRefreshToken(
   revoke: boolean,
 ): Promise<void> {
   const previous = takeLiteRefreshToken(slot);
-  const stored = storeRefreshToken(slot, entry, persistent);
+  const stored = saveLiteRefreshToken(slot, entry, persistent);
   const [replaced] = await Promise.all([previous, stored]);
   return retireRefreshToken(replaced, revoke, entry.refreshToken);
 }
@@ -868,7 +823,7 @@ export async function revokeAllLiteSessions(revoke = true): Promise<void> {
 
 export function clearAllLiteSessions(): void {
   for (const kind of ['local', 'session'] as const) {
-    const store = storage(kind);
+    const store = browserStorage(kind);
     if (!store) continue;
     const keys: string[] = [];
     try {
@@ -963,6 +918,25 @@ async function requestLiteLoginCode(
 }
 
 /**
+ * Whether the server's own discovery document shows a Stalwart older than
+ * 1.0.3. Stalwart serves it to any origin.
+ */
+async function liteServerTooOld(base: string): Promise<boolean> {
+  try {
+    const response = await fetch(`${base}/.well-known/oauth-authorization-server`, { method: 'GET' });
+    if (!response.ok) return false;
+    return discoveredStalwartFloor(await response.json()) === 'too_old';
+  } catch {
+    return false;
+  }
+}
+
+/** The login refused the request: a Stalwart too old for Bulwark says so. */
+async function refusedLogin(base: string, refusal: LiteLoginError): Promise<never> {
+  throw (await liteServerTooOld(base)) ? new LiteLoginError('server_too_old', 409) : refusal;
+}
+
+/**
  * Password (+ optional TOTP) login against Stalwart's structured endpoint.
  * Mirrors app/api/auth/totp-token-exchange/route.ts, minus the server hop:
  * like it, the login registers a client of its own at a Stalwart 1.0 that
@@ -974,10 +948,9 @@ export async function liteTokenLogin(params: {
   password: string;
   totp?: string;
   redirectUri: string;
-  clientId?: string;
 }): Promise<LiteTokens> {
-  const base = trimUrl(params.serverUrl);
-  const explicitClientId = params.clientId || getLiteInjectedClientId();
+  const base = withoutTrailingSlashes(params.serverUrl);
+  const explicitClientId = getLiteInjectedClientId();
   const registered = explicitClientId ? undefined : registeredClients.get(base);
   let client: LiteLoginClient = registered
     ? { clientId: registered, redirectUri: STALWART_LOOPBACK_REDIRECT_URI }
@@ -985,14 +958,17 @@ export async function liteTokenLogin(params: {
   const verifier = generateCodeVerifier();
   const challenge = await generateCodeChallenge(verifier);
 
-  let login = await requestLiteLoginCode(base, params, client, challenge);
+  const loginCode = (current: LiteLoginClient) => requestLiteLoginCode(base, params, current, challenge).catch((error: unknown) => (
+    error instanceof LiteLoginError && error.code === 'login_failed' ? refusedLogin(base, error) : Promise.reject(error)
+  ));
+  let login = await loginCode(client);
   // Stalwart 1.0 checks the client before the credentials, so the first
   // attempt costs no failed sign-in.
   if (login.kind === 'rejected' && login.error === 'invalid_client' && !explicitClientId && !registered) {
     const clientId = await registerLiteClient(base);
     if (clientId) {
       client = { clientId, redirectUri: STALWART_LOOPBACK_REDIRECT_URI };
-      login = await requestLiteLoginCode(base, params, client, challenge);
+      login = await loginCode(client);
     }
   }
   switch (login.kind) {
@@ -1003,7 +979,10 @@ export async function liteTokenLogin(params: {
     case 'invalid_credentials':
       throw new LiteLoginError('invalid_credentials', 401);
     case 'rejected':
-      throw new LiteLoginError('login_failed', 400, [login.error, login.description].filter(Boolean).join(': '));
+      return refusedLogin(base, new LiteLoginError('login_failed', 400, [login.error, login.description].filter(Boolean).join(': ')));
+    default:
+      // An answer without its own case is no code: never the token exchange below.
+      throw new LiteLoginError('login_failed', 400);
   }
 
   const tokenResponse = await fetch(`${base}/auth/token`, {
@@ -1070,7 +1049,7 @@ export async function liteExchangeAuthorizationCode(params: {
  * throws `refresh_rejected`; a network failure or 5xx propagates untouched so
  * callers treat it as an outage, not a sign-out.
  */
-export async function liteRefreshTokens(slot: number, clientIdOverride?: string): Promise<LiteTokens> {
+export async function liteRefreshTokens(slot: number): Promise<LiteTokens> {
   const stored = await loadLiteRefreshToken(slot);
   if (!stored) throw new LiteLoginError('refresh_rejected', 401, 'no refresh token');
   // A reload starts with no access token in memory, and another tab may have
@@ -1078,7 +1057,7 @@ export async function liteRefreshTokens(slot: number, clientIdOverride?: string)
   // renewal, which a provider can refuse this soon (#552).
   const adopted = await adoptStoredAccessToken(slot);
   if (adopted) return { accessToken: adopted.accessToken, expiresIn: adopted.expiresIn, refreshToken: stored.refreshToken };
-  const clientId = clientIdOverride || stored.clientId || getLiteClientId();
+  const clientId = stored.clientId || getLiteClientId();
 
   const response = await fetch(stored.tokenEndpoint || `${stored.serverUrl}/auth/token`, {
     method: 'POST',
@@ -1107,7 +1086,7 @@ export async function liteRefreshTokens(slot: number, clientIdOverride?: string)
   const expiresIn = tokens.expires_in || 3600;
   const writes = [storeAccessToken(slot, tokens.access_token, expiresIn, persistent)];
   if (tokens.refresh_token && tokens.refresh_token !== stored.refreshToken) {
-    writes.push(storeRefreshToken(slot, { ...stored, refreshToken: tokens.refresh_token }, persistent));
+    writes.push(saveLiteRefreshToken(slot, { ...stored, refreshToken: tokens.refresh_token }, persistent));
   }
   // Stored before the renewal lock is let go, so the next tab finds the new tokens.
   await Promise.all(writes);
@@ -1131,9 +1110,9 @@ const probeCache = new Map<string, Promise<boolean | null>>();
  * and fall back on `endpoint_missing`.
  */
 export function probeLiteTokenLogin(serverUrl: string): Promise<boolean | null> {
-  const base = trimUrl(serverUrl);
+  const base = withoutTrailingSlashes(serverUrl);
   if (!/^https?:\/\//.test(base)) return Promise.resolve(false);
-  // Served by Stalwart itself (an Application bundle, 0.16+): the page's own
+  // Served by Stalwart itself (an Application bundle): the page's own
   // origin has /api/auth. Probing would only log a 400 for the empty body.
   if (IS_LITE_STALWART && typeof window !== 'undefined' && base === window.location.origin) return Promise.resolve(true);
   let pending = probeCache.get(base);

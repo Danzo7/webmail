@@ -21,6 +21,18 @@ export const FAKE_SESSION: StoreSession = {
   capabilities: { 'urn:ietf:params:jmap:mail': {} },
 };
 
+/** With identities and quotas, which every pass asks for too. */
+export const FULL_SESSION: StoreSession = {
+  ...FAKE_SESSION,
+  accounts: {
+    [JMAP_ACCOUNT]: {
+      name: 'a@example.org',
+      isPersonal: true,
+      accountCapabilities: { 'urn:ietf:params:jmap:mail': {}, 'urn:ietf:params:jmap:submission': {}, 'urn:ietf:params:jmap:quota': {} },
+    },
+  },
+};
+
 type ChangeKind = 'created' | 'updated' | 'destroyed';
 
 interface Log { kind: ChangeKind; id: string }
@@ -66,9 +78,46 @@ export class Collection {
   }
 }
 
+/** A /changes answer from a collection's log. */
+export function changesFor(coll: Collection, args: Record<string, unknown>): Record<string, unknown> {
+  const since = String(args.sinceState);
+  if (!/^s\d+$/.test(since)) throw Object.assign(new Error('bad state'), { jmapError: 'invalidArguments' });
+  const from = Number(since.slice(1));
+  if (from < coll.truncatedBelow || from > coll.log.length) {
+    throw Object.assign(new Error('log truncated'), { jmapError: 'cannotCalculateChanges' });
+  }
+  const maxChanges = Math.min(Number(args.maxChanges ?? 5000) || 5000, 5000);
+  return { accountId: args.accountId, oldState: since, ...coll.changes(since, maxChanges) };
+}
+
 export interface FakeOptions {
-  /** Ten mailboxes by default, a single Inbox here unless given. */
+  /** A single Inbox unless given. */
   mailboxes?: Array<Record<string, unknown> & { id: string }>;
+}
+
+/** The capability that names each data type a quota can apply to (RFC 9425 `types`). */
+const TYPE_CAPABILITY: Record<string, string> = {
+  Email: 'urn:ietf:params:jmap:mail',
+  Mailbox: 'urn:ietf:params:jmap:mail',
+  SieveScript: 'urn:ietf:params:jmap:sieve',
+  FileNode: 'urn:ietf:params:jmap:filenode',
+  CalendarEvent: 'urn:ietf:params:jmap:calendars',
+  ContactCard: 'urn:ietf:params:jmap:contacts',
+};
+
+/**
+ * Quota/get's list as RFC 9425 has a server answer it (Stalwart 1.2.3+):
+ * only the types whose capability the request named in `using`, and no
+ * quota left without one. A quota that names no types is kept.
+ */
+export function quotasForUsing(quotas: Record<string, unknown>[], using: string[] | undefined): Record<string, unknown>[] {
+  const named = new Set(using ?? []);
+  return quotas.flatMap((quota) => {
+    const types = quota.types as string[] | undefined;
+    if (!types?.length) return [quota];
+    const kept = types.filter((type) => named.has(TYPE_CAPABILITY[type]));
+    return kept.length ? [{ ...quota, types: kept }] : [];
+  });
 }
 
 export class FakeJmap implements JmapTransport {
@@ -80,6 +129,9 @@ export class FakeJmap implements JmapTransport {
   requests = 0;
   /** Set to make every request fail like a network drop. */
   offline = false;
+  /** The most ids one Email/query gives, whatever `limit` asks for. */
+  maxQueryLimit = 5000;
+  maxObjectsInGet = 500;
   /** Fails the next N requests as busy. */
   busyNext = 0;
   /** Ids Email/query leaves out while Email/get still has them: a pass that missed a message. */
@@ -164,7 +216,7 @@ export class FakeJmap implements JmapTransport {
 
   /** The ids of a query's page, by position or by anchor, as Stalwart answers. */
   protected pageOf(ids: string[], args: Record<string, unknown>): { position: number; ids: string[] } {
-    const limit = Math.min(Number(args.limit ?? 5000) || 5000, 5000);
+    const limit = Math.min(Number(args.limit ?? 5000) || 5000, this.maxQueryLimit);
     let position = Number(args.position ?? 0);
     if (args.anchor !== undefined) {
       const at = ids.indexOf(String(args.anchor));
@@ -174,7 +226,7 @@ export class FakeJmap implements JmapTransport {
     return { position, ids: ids.slice(position, position + limit) };
   }
 
-  private queryIds(args: Record<string, unknown>): string[] {
+  protected queryIds(args: Record<string, unknown>): string[] {
     const filter = args.filter as { after?: string; inMailbox?: string } | undefined;
     let list = [...this.emails.values()];
     if (filter?.after) list = list.filter((e) => Date.parse(String(e.receivedAt)) >= Date.parse(filter.after as string));
@@ -203,8 +255,8 @@ export class FakeJmap implements JmapTransport {
       }
       case 'Email/get': {
         const ids = args.ids as string[] | null;
-        if (ids && ids.length > 500) throw Object.assign(new Error('requestTooLarge'), { jmapError: 'requestTooLarge' });
-        const chosen = ids ?? [...this.emails.keys()].slice(0, 500);
+        if (ids && ids.length > this.maxObjectsInGet) throw Object.assign(new Error('requestTooLarge'), { jmapError: 'requestTooLarge' });
+        const chosen = ids ?? [...this.emails.keys()].slice(0, this.maxObjectsInGet);
         const properties = args.properties as string[] | undefined;
         const list: Record<string, unknown>[] = [];
         const notFound: string[] = [];
@@ -226,6 +278,7 @@ export class FakeJmap implements JmapTransport {
       }
       case 'Thread/get': {
         const ids = (args.ids ?? []) as string[];
+        if (ids.length > this.maxObjectsInGet) throw Object.assign(new Error('requestTooLarge'), { jmapError: 'requestTooLarge' });
         return {
           accountId: args.accountId,
           state: this.coll.Thread.state(),
@@ -235,24 +288,18 @@ export class FakeJmap implements JmapTransport {
       }
       case 'Email/changes':
       case 'Mailbox/changes':
-      case 'Thread/changes': {
-        const type = name.split('/')[0] as 'Email' | 'Mailbox' | 'Thread';
-        const coll = this.coll[type];
-        const since = String(args.sinceState);
-        if (!/^s\d+$/.test(since)) throw Object.assign(new Error('bad state'), { jmapError: 'invalidArguments' });
-        const from = Number(since.slice(1));
-        if (from < coll.truncatedBelow || from > coll.log.length) {
-          throw Object.assign(new Error('log truncated'), { jmapError: 'cannotCalculateChanges' });
-        }
-        const maxChanges = Math.min(Number(args.maxChanges ?? 5000) || 5000, 5000);
-        return { accountId: args.accountId, oldState: since, ...coll.changes(since, maxChanges) };
-      }
+      case 'Thread/changes':
+        return changesFor(this.coll[name.split('/')[0] as 'Email' | 'Mailbox' | 'Thread'], args);
       default:
         throw Object.assign(new Error(name), { jmapError: 'unknownMethod' });
     }
   }
 
-  async request(calls: MethodCall[]): Promise<JmapResponse> {
+  /** The `using` of the request being answered. */
+  protected using: string[] | undefined;
+
+  async request(calls: MethodCall[], using?: string[]): Promise<JmapResponse> {
+    this.using = using;
     this.requests += 1;
     this.beforeRequest?.(this.requests);
     if (this.offline) throw new TransportError('network', 'Failed to fetch');
@@ -280,7 +327,7 @@ export class FakeJmap implements JmapTransport {
       } catch (error) {
         const type = (error as { jmapError?: string }).jmapError;
         if (!type) throw error;
-        done.push(['error', { type }, id]);
+        done.push(['error', { type, description: (error as { description?: string }).description }, id]);
       }
     }
     return { methodResponses: done };

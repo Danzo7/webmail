@@ -1,5 +1,12 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach, beforeAll, afterAll } from 'vitest';
 import { JMAPClient } from '../jmap/client';
+import { SessionConnection } from '../jmap/core/session';
+
+// A dropped connection is retried after a pause; the pause is not what these
+// tests are about, so it doesn't hold them up.
+const networkRetryDelay = SessionConnection.NETWORK_RETRY_DELAY_MS;
+beforeAll(() => { SessionConnection.NETWORK_RETRY_DELAY_MS = 0; });
+afterAll(() => { SessionConnection.NETWORK_RETRY_DELAY_MS = networkRetryDelay; });
 
 // Minimal valid JMAP session response
 function makeSession(overrides?: Record<string, unknown>) {
@@ -128,6 +135,14 @@ describe('JMAPClient truncated body refetch (#884)', () => {
 
     expect(email?.bodyValues?.html1.isTruncated).toBe(true);
     expect(email?.bodyValues?.html1.value).toContain('AAAA');
+  });
+
+  it('getThreadEmails throws when the conversation cannot be read, rather than give it as empty', async () => {
+    const client = await createConnectedClient();
+    fetchSpy.mockRejectedValue(new TypeError('Failed to fetch'));
+    await expect(client.getThreadEmails('thread-1')).rejects.toThrow();
+    fetchSpy.mockResolvedValue(mockFetchResponse(200, { methodResponses: [['error', { type: 'serverFail' }, '0'], ['error', { type: 'invalidResultReference' }, '1']] }));
+    await expect(client.getThreadEmails('thread-1')).rejects.toThrow('serverFail');
   });
 
   it('getThreadEmails batches truncated messages into a single follow-up Email/get', async () => {

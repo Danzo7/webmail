@@ -3,18 +3,18 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useTranslations } from 'next-intl';
 import { Building } from '@/components/icons';
-import { cn } from '@/lib/utils';
+import { cn } from '@/lib/cn';
 import {
   externalMailContextFor,
   externalSenders,
   internalDomains,
-  isOtherAccount,
   type ExternalMailContext,
   type ExternalSender,
 } from '@/lib/external-mail';
 import { usePolicyStore } from '@/stores/policy-store';
 import { useAuthStore } from '@/stores/auth-store';
 import { DEFAULT_ORGANISATION_POLICY } from '@/lib/admin/organisation-policy';
+import { isOtherAccount } from '@/lib/login-client';
 
 type FromList = readonly { email?: string | null }[] | null | undefined;
 
@@ -126,7 +126,7 @@ export function ExternalSenderChip({ from, accountId, className, interactive = t
 
   const chipClass = cn(
     'inline-flex flex-shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-1.5 py-0.5 text-xs font-medium leading-none',
-    'border-warning/30 bg-warning/10 text-warning',
+    'border-warning/30 bg-warning/10 text-foreground',
   );
   const content = (
     <>

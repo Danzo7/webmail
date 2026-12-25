@@ -16,24 +16,28 @@
  */
 
 import { configManager } from '@/lib/admin/config-manager';
-import { parseJmapServers, resolveTrustedJmapUrl } from '@/lib/admin/jmap-servers';
+import { resolveTrustedJmapUrl } from '@/lib/admin/jmap-servers';
 import { fetchPublicUrl, type PublicFetchResponse } from '@/lib/security/url-guard';
 import { observeUpstream } from '@/lib/metrics/upstream';
 import { desktopRedirectRefused } from '@/lib/desktop/server-redirect';
 import { acquireStoredCredential, refusedCredentialResponse } from '@/lib/stalwart/stored-credential-budget';
+import { serverSideJmapUrl } from '@/lib/stalwart/internal-url';
+import { watchTransfer } from '@/lib/stalwart/transfer-deadline';
+import { configuredJmapServerUrl, configuredJmapServers } from '@/lib/stalwart/upstream';
 
 const MAX_REDIRECTS = 5;
 /** Deadline for one upstream request when the caller sets none. */
 export const UPSTREAM_TIMEOUT_MS = 30_000;
+/**
+ * The longest a file transfer may take in all. A server the user chose gets
+ * less time to hold a connection than a configured one.
+ */
+const TRANSFER_TOTAL_MS = { configured: 60 * 60_000, chosen: 10 * 60_000 };
 
 export async function isTrustedJmapServerUrl(serverUrl: string): Promise<boolean> {
   await configManager.ensureLoaded();
-  const configuredServerUrl =
-    configManager.get<string>('jmapServerUrl', '') ||
-    process.env.JMAP_SERVER_URL ||
-    process.env.NEXT_PUBLIC_JMAP_SERVER_URL ||
-    '';
-  const serverList = parseJmapServers(configManager.get<unknown>('jmapServers', []));
+  const configuredServerUrl = configuredJmapServerUrl();
+  const serverList = configuredJmapServers();
   return resolveTrustedJmapUrl(serverUrl, configuredServerUrl, serverList) !== null;
 }
 
@@ -45,6 +49,12 @@ export interface JmapServerFetchOptions {
    * typed in for this request: it then skips the stored-credential budget.
    */
   storedCredential?: boolean;
+  /**
+   * The request or its answer is a file that is passed on as it arrives. The
+   * deadline then holds for each pause, not for the whole transfer
+   * (lib/stalwart/transfer-deadline.ts).
+   */
+  transfer?: boolean;
 }
 
 function headersToRecord(init: HeadersInit | undefined): Record<string, string> {
@@ -81,6 +91,19 @@ export async function fetchJmapServer(
   trusted: boolean | undefined,
   options: JmapServerFetchOptions = {},
 ): Promise<Response> {
+  if (options.transfer) {
+    const watch = watchTransfer(
+      { idleMs: UPSTREAM_TIMEOUT_MS, totalMs: trusted === false ? TRANSFER_TOTAL_MS.chosen : TRANSFER_TOTAL_MS.configured },
+      givenInit.signal,
+    );
+    const body = givenInit.body instanceof ReadableStream ? watch.upload(givenInit.body as ReadableStream<Uint8Array>) : givenInit.body;
+    try {
+      return watch.answered(await fetchJmapServer(url, { ...givenInit, body, signal: watch.signal }, trusted, { ...options, transfer: false }));
+    } catch (error) {
+      watch.stop();
+      throw error;
+    }
+  }
   if (options.storedCredential === false) {
     return observeUpstream('stalwart', (trace) => fetchUnbudgeted(url, withTraceHeaders(givenInit, trace), trusted));
   }
@@ -118,7 +141,8 @@ async function fetchUnbudgeted(
   // The desktop app's approved server gets its hops checked by hand as well.
   const approvedOnDesktop = process.env.NEXT_PUBLIC_BULWARK_DESKTOP === '1' && trusted !== false;
   if (trusted !== false && !approvedOnDesktop) {
-    return fetch(url, init);
+    // A configured server may have an internal address for Bulwark's server (#1294).
+    return fetch(serverSideJmapUrl(url), init);
   }
 
   const { redirect, headers: initHeaders, ...rest } = init;

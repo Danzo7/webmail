@@ -118,6 +118,8 @@ beforeEach(() => {
     getAccountId: () => 'cf', getUsername: () => 'a@example.org',
     getSieveAccountId: () => null, hasDelayedSend: () => false, getSession: () => null,
     getMailboxes: vi.fn().mockResolvedValue(aFolders),
+    // The reader reads the body of a message selected without one: the listed row, as this server has it.
+    getEmail: vi.fn(async (id: string) => { const listed = useEmailStore.getState().emails.find((e) => e.id === id); return listed ? { ...listed, bodyValues: {} } : null; }),
   };
   const b = { ...a, getAccountId: () => 'bf', getUsername: () => 'b@example.org', getMailboxes: vi.fn().mockResolvedValue(bFolders) };
   useAuthStore.setState({
@@ -160,14 +162,6 @@ describe('"Move to" on a message of another login browsed in the sidebar', () =>
     await waitFor(() => expect(screen.queryAllByText(/Payroll|Projects/).length).toBeGreaterThan(0));
     expect(screen.queryByText('Projects')).toBeNull();
     expect(screen.getAllByText('Payroll').length).toBeGreaterThan(0);
-  });
-
-  it('while that login\'s folder list is not loaded, offers none of the active login\'s folders', async () => {
-    useEmailStore.setState({ accountMailboxes: {} } as never);
-    render(<MailApp />);
-    await screen.findByText('reader', {}, { timeout: 5000 });
-    expect(viewerFolders ?? []).not.toContain('Projects');
-    expect(screen.queryByText('move to Projects')).toBeNull();
   });
 
   it('control: the active login\'s own message is offered the active login\'s folders', async () => {

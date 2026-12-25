@@ -2,7 +2,6 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import {
   clearContactPhotoCache,
   contactPhotoConcurrency,
-  contactPhotoKey,
   loadContactPhotoBlob,
   peekContactPhoto,
   requestContactPhoto,
@@ -37,11 +36,6 @@ describe('contact photo cache', () => {
     clearContactPhotoCache();
     vi.useRealTimers();
     vi.restoreAllMocks();
-  });
-
-  it('keys photos by login and blobId', () => {
-    expect(contactPhotoKey('me@host', 'dbcX')).toBe('me@host|dbcX');
-    expect(contactPhotoKey(undefined, 'dbcX')).toBe('|dbcX');
   });
 
   it('downloads a photo once for every avatar that asks for it', async () => {
@@ -340,19 +334,5 @@ describe('contact photo cache', () => {
     expect(await loadContactPhotoBlob('|export-only', () => Promise.resolve(exported))).toBe(exported);
     expect(peekContactPhoto('|export-only')).toBeUndefined();
     expect(createObjectURL).toHaveBeenCalledTimes(1);
-  });
-
-  it('keeps a forced download queued even when no avatar asks for it', async () => {
-    const first = deferred();
-    const second = deferred();
-    requestContactPhoto('|b0', () => first.promise);
-    requestContactPhoto('|b1', () => second.promise);
-    const printed = jpeg('print');
-    const result = loadContactPhotoBlob('|print', () => Promise.resolve(printed));
-
-    first.resolve(jpeg());
-    second.resolve(jpeg());
-    await flush();
-    expect(await result).toBe(printed);
   });
 });

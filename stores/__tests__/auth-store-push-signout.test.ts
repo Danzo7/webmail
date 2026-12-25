@@ -4,7 +4,8 @@ const endWebPushForSignOut = vi.hoisted(() => vi.fn(async (_client: unknown) => 
 const dropAllWebPushRegistrations = vi.hoisted(() => vi.fn(async () => {}));
 vi.mock('@/lib/web-push', async (original) => ({ ...(await original<typeof import('@/lib/web-push')>()), endWebPushForSignOut, dropAllWebPushRegistrations }));
 
-import { setClientForTests, useAuthStore } from '../auth-store';
+import { useAuthStore } from '../auth-store';
+import { holdClient } from '../auth/connected-clients';
 import { useAccountStore } from '../account-store';
 
 function fakeClient() {
@@ -24,13 +25,6 @@ describe('signing out ends the login\'s push registration', () => {
     expect(endWebPushForSignOut).toHaveBeenCalledWith(client);
   });
 
-  it('when a wipe signs the login out', async () => {
-    const client = fakeClient();
-    useAuthStore.setState({ client, isAuthenticated: true, activeAccountId: null, isDemoMode: false });
-    await useAuthStore.getState().logout({ endProviderSession: false });
-    expect(endWebPushForSignOut).toHaveBeenCalledWith(client);
-  });
-
   it('not when the session only ran out: it comes back with the next sign-in', async () => {
     const client = fakeClient();
     useAuthStore.setState({ client, isAuthenticated: true, activeAccountId: null, isDemoMode: false });
@@ -44,12 +38,12 @@ describe('signing out ends the login\'s push registration', () => {
     const client = {
       disconnect: vi.fn(() => { order.push('disconnect'); accountId = ''; }),
       getAccountId: () => accountId,
-    } as unknown as Parameters<typeof setClientForTests>[1];
+    } as unknown as Parameters<typeof holdClient>[1];
     endWebPushForSignOut.mockImplementationOnce(async (seen: unknown) => {
       await Promise.resolve();
       order.push(`push ended for ${(seen as { getAccountId: () => string }).getAccountId()}`);
     });
-    setClientForTests('login-b', client);
+    holdClient('login-b', client);
     useAccountStore.setState({ accounts: [{ id: 'login-b', cookieSlot: 1, username: 'b', serverUrl: 'https://x' }] as never });
     useAuthStore.setState({ activeAccountId: 'login-a', isDemoMode: false });
 
@@ -61,7 +55,7 @@ describe('signing out ends the login\'s push registration', () => {
 
   it('a login the session threw out keeps its push for the next sign-in', async () => {
     const client = fakeClient();
-    setClientForTests('login-c', client as unknown as Parameters<typeof setClientForTests>[1]);
+    holdClient('login-c', client as unknown as Parameters<typeof holdClient>[1]);
     useAccountStore.setState({ accounts: [{ id: 'login-c', cookieSlot: 1, username: 'c', serverUrl: 'https://x' }] as never });
     useAuthStore.setState({ activeAccountId: 'login-a', isDemoMode: false });
 

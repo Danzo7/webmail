@@ -1,14 +1,14 @@
 import type { InstalledPlugin, Permission, SlotName } from '../plugin-types';
-import { IMPLICIT_PERMISSIONS } from '../plugin-types';
+import { IMPLICIT_PERMISSIONS, MEDIA_PERMISSIONS } from '../plugin-types';
 import { hookSpec } from '../plugin-hook-catalog';
 import { slotSpec } from '../plugin-slot-catalog';
 
 /**
- * What an admin's install doesn't settle. These reach things on the user's own computer that
+ * What an admin's install doesn't settle. These reach things on the user's own computer (certificates, microphone, camera, screen) that
  * the admin has no say over, so the user is asked even for a plugin the admin put there, and
  * also when an update adds one to it.
  */
-export const ALWAYS_ASK_USER: ReadonlySet<string> = new Set(['keystore']);
+export const ALWAYS_ASK_USER: ReadonlySet<string> = new Set(['keystore', ...MEDIA_PERMISSIONS]);
 
 /**
  * Permissions a released plugin needs but whose manifest predates them. The
@@ -21,6 +21,11 @@ const PREDATING_MANIFESTS: ReadonlyMap<string, readonly Permission[]> = new Map(
   ['external-link-warning', ['links:check']],
 ]);
 
+/** What an admin-installed plugin of this id gets without listing it (the signing page counts it too). */
+export function grantedWithoutManifest(id: string): readonly Permission[] {
+  return PREDATING_MANIFESTS.get(id) ?? [];
+}
+
 /**
  * Whether `plugin` may use `perm`: the manifest must declare it, and an
  * admin must have installed the plugin (managed) or the user must have
@@ -29,12 +34,24 @@ const PREDATING_MANIFESTS: ReadonlyMap<string, readonly Permission[]> = new Map(
 export function pluginHasPermission(plugin: InstalledPlugin, perm: Permission): boolean {
   if ((IMPLICIT_PERMISSIONS as readonly string[]).includes(perm)) return true;
   if (plugin.managed && PREDATING_MANIFESTS.get(plugin.id)?.includes(perm)) return true;
-  if (!plugin.permissions.includes(perm)) return false;
+  // A list of strings only: on a string, `.includes` would be a substring test.
+  if (!Array.isArray(plugin.permissions) || !plugin.permissions.includes(perm)) return false;
   // Defense-in-depth: even if the manifest declares a permission, the host
   // refuses it unless an admin has marked the plugin as managed, or the user
   // has explicitly granted it via the consent dialog.
   if (plugin.managed && !ALWAYS_ASK_USER.has(perm)) return true;
   return (plugin.grantedPermissions ?? []).includes(perm);
+}
+
+/** Throws the error a plugin sees when it has none of the permissions a call asks for (one is enough). */
+export function needPermission(plugin: InstalledPlugin, ...permissions: readonly Permission[]): void {
+  if (permissions.some((perm) => pluginHasPermission(plugin, perm))) return;
+  throw new Error(`Plugin "${plugin.id}" lacks permission "${permissions.join('" or "')}"`);
+}
+
+/** Which of the ALWAYS_ASK_USER permissions the plugin holds now, as one string to compare. */
+export function userGrantsKey(plugin: InstalledPlugin): string {
+  return [...ALWAYS_ASK_USER].filter((perm) => pluginHasPermission(plugin, perm as Permission)).join(' ');
 }
 
 // ─── Hooks ────────────────────────────────────────────────────
@@ -44,10 +61,6 @@ export function pluginHasPermission(plugin: InstalledPlugin, perm: Permission): 
 // message, the outgoing mail) or lets it change what the host does with it,
 // so registering one is as much an API call as `email.get` and is gated the
 // same way. A hook missing from the catalogue is refused.
-
-export function hookPermission(hookName: string): Permission | null {
-  return hookSpec(hookName)?.permission ?? null;
-}
 
 export function mayRegisterHook(plugin: InstalledPlugin, hookName: string): boolean {
   const spec = hookSpec(hookName);

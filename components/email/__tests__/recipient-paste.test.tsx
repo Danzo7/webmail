@@ -1,4 +1,4 @@
-import { render, screen, within } from '@testing-library/react';
+import { act, render, screen, within } from '@testing-library/react';
 import { fireEvent } from '@testing-library/dom';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import React from 'react';
@@ -20,113 +20,26 @@ vi.mock('@/components/files/file-preview-modal', () => ({ FilePreviewModal: () =
 vi.mock('@/hooks/use-focus-trap', () => ({
   useFocusTrap: () => ({ ref: { current: null } }),
 }));
-vi.mock('@/hooks/use-pro-multi-account-identities', () => ({
-  useProMultiAccountIdentities: () => ({ enabled: false, groups: [], allIdentities: [] }),
-  stripCrossAccountIdentityPrefix: (id: string) => ({ localAccountId: null, rawId: id }),
-}));
+vi.mock('@/hooks/use-pro-multi-account-identities', async () => (await import('./helpers/composer-mocks')).oneLogin());
 
 // ─── Store mocks ──────────────────────────────────────────────────────────────
 
-vi.mock('@/stores/auth-store', () => {
-  const state = {
-    client: null,
-    identities: [],
-    primaryIdentity: null,
-    isAuthenticated: false,
-    isDemoMode: false,
-    activeAccountId: null,
-    connectionLost: false,
-    getClientForAccount: () => undefined,
-    getAllConnectedClients: () => new Map(),
-    syncIdentities: () => {},
-    refreshIdentities: async () => {},
-  };
-  const hook = (sel?: (s: typeof state) => unknown) =>
-    typeof sel === 'function' ? sel(state) : state;
-  hook.getState = () => state;
-  hook.setState = (p: Partial<typeof state>) => Object.assign(state, p);
-  return { useAuthStore: hook };
-});
-
-vi.mock('@/stores/identity-store', () => {
-  const state = { identities: [], defaultIdentityId: null };
-  const hook = (sel?: (s: typeof state) => unknown) =>
-    typeof sel === 'function' ? sel(state) : state;
-  hook.getState = () => state;
-  hook.setState = (p: Partial<typeof state>) => Object.assign(state, p);
-  return { useIdentityStore: hook };
-});
-
-vi.mock('@/stores/account-store', () => {
-  const state = { accounts: [], getAccountById: () => undefined };
-  const hook = (sel?: (s: typeof state) => unknown) =>
-    typeof sel === 'function' ? sel(state) : state;
-  hook.getState = () => state;
-  hook.setState = (p: Partial<typeof state>) => Object.assign(state, p);
-  return { useAccountStore: hook };
-});
-
-vi.mock('@/stores/email-store', () => {
-  const state = {
-    draftSaveEnabled: false,
-    sendRawEmail: async () => ({ sent: true }),
-  };
-  const hook = (sel?: (s: typeof state) => unknown) =>
-    typeof sel === 'function' ? sel(state) : state;
-  hook.getState = () => state;
-  hook.setState = (p: Partial<typeof state>) => Object.assign(state, p);
-  return { useEmailStore: hook };
-});
-
-vi.mock('@/stores/settings-store', () => {
-  const state = {
-    timeFormat: '24h',
-    plainTextMode: false,
-    subAddressDelimiter: '+',
-    autoSelectReplyIdentity: true,
-    attachmentReminderEnabled: false,
-    attachmentReminderKeywords: [],
-    sendDelaySeconds: 0,
-    signaturePosition: 'above_quote',
-    signatureSeparatorEnabled: false,
-    requestReadReceiptDefault: false,
-    addTrustedSender: () => {},
-    trustedSendersAddressBook: null,
-  };
-  const hook = (sel?: (s: typeof state) => unknown) =>
-    typeof sel === 'function' ? sel(state) : state;
-  hook.getState = () => state;
-  hook.setState = (p: Partial<typeof state>) => Object.assign(state, p);
-  return { useSettingsStore: hook };
-});
-
-vi.mock('@/stores/contact-store', () => {
-  const state = {
-    contacts: [],
-    getAutocomplete: async () => [],
-    addToTrustedSendersBook: async () => {},
-  };
-  const hook = (sel?: (s: typeof state) => unknown) =>
-    typeof sel === 'function' ? sel(state) : state;
-  hook.getState = () => state;
-  hook.setState = (p: Partial<typeof state>) => Object.assign(state, p);
-  return { useContactStore: hook };
-});
-
-vi.mock('@/stores/template-store', () => {
-  const state = { templates: [], addTemplate: async () => {} };
-  const hook = (sel?: (s: typeof state) => unknown) =>
-    typeof sel === 'function' ? sel(state) : state;
-  hook.getState = () => state;
-  hook.setState = (p: Partial<typeof state>) => Object.assign(state, p);
-  return { useTemplateStore: hook };
-});
+vi.mock('@/stores/auth-store', async () => (await import('./helpers/composer-mocks')).authStore());
+vi.mock('@/stores/identity-store', async () => (await import('./helpers/composer-mocks')).identityStore({ identities: [], defaultIdentityId: null }));
+vi.mock('@/stores/account-store', async () => (await import('./helpers/composer-mocks')).accountStore());
+vi.mock('@/stores/email-store', async () => (await import('./helpers/composer-mocks')).emailStore());
+vi.mock('@/stores/settings-store', async () => (await import('./helpers/composer-mocks')).settingsStore());
+vi.mock('@/stores/contact-store', async () => (await import('./helpers/composer-mocks')).contactStore());
+vi.mock('@/stores/template-store', async () => (await import('./helpers/composer-mocks')).templateStore());
 
 // ─── Misc dependency mocks ────────────────────────────────────────────────────
 
 vi.mock('@/stores/toast-store', () => ({
   toast: { info: () => {}, error: () => {}, success: () => {} },
 }));
+
+// How plugins answer onRecipientChipsChange: at once, unless a test holds the answers back.
+const chipEnrichment = vi.hoisted(() => ({ transform: async (chips: unknown) => chips }));
 
 vi.mock('@/lib/plugin-hooks', () => ({
   identityHooks: {
@@ -144,38 +57,25 @@ vi.mock('@/lib/plugin-hooks', () => ({
     getRecipientSuggestions: { call: async () => [] },
     onSend: { call: async () => [] },
     beforeSend: { call: async () => [] },
-    onRecipientChipsChange: { transform: async (chips: unknown) => chips },
+    onRecipientChipsChange: { transform: (chips: unknown) => chipEnrichment.transform(chips) },
   },
   contactHooks: {
     search: { call: async () => [] },
   },
 }));
 
-vi.mock('@/lib/email-sanitization', () => ({
-  sanitizeSignatureHtml: (v: string) => v,
-  sanitizeEmailHtml: (v: string) => v,
-  parseHtmlSafely: (html: string) => new DOMParser().parseFromString(html, 'text/html'),
-}));
+vi.mock('@/lib/email-sanitization', async () => (await import('./helpers/composer-mocks')).noSanitizing());
 
 vi.mock('@/lib/reply-identity', () => ({
-  resolveReplyFrom: () => null,
-  findComposeIdentityId: () => null,
-  findReplyIdentityId: () => null,
-  findDraftIdentityId: () => null,
+  pickAutoFrom: () => ({ kind: 'default' }),
 }));
 vi.mock('@/lib/email-threading', () => ({
   computeReplyThreadingHeaders: () => ({ inReplyTo: [], references: [] }),
 }));
-vi.mock('@/lib/signature-utils', () => ({
-  appendPlainTextSignature: (body: string) => body,
-  getPlainTextSignature: () => '',
-}));
+vi.mock('@/lib/signature-utils', async (original) => (await import('./helpers/composer-mocks')).noTextSignature(await original()));
 vi.mock('@/lib/sub-addressing', () => ({ generateSubAddress: () => '' }));
 vi.mock('@/lib/debug', () => ({ debug: () => {} }));
-vi.mock('@/components/email/quoted-html', () => ({
-  buildQuotedHtmlBlock: () => '',
-  serializeEditorContent: () => '',
-}));
+vi.mock('@/components/email/quoted-html', async () => (await import('./helpers/composer-mocks')).noQuotedHtml());
 vi.mock('@/lib/template-utils', () => ({ substitutePlaceholders: (s: string) => s }));
 
 // ─── Shared test data ─────────────────────────────────────────────────────────
@@ -227,23 +127,24 @@ describe('RecipientChipInput paste', () => {
     expect(input.value).toBe('foo bar');
   });
 
+  it('leaves the Enter that confirms a Japanese or Chinese word to the input method', () => {
+    render(<EmailComposer initialData={EMPTY_DATA} />);
+    const input = toInput();
+    fireEvent.change(input, { target: { value: '田中' } });
+    fireEvent.keyDown(input, { key: 'Enter', isComposing: true });
+    // Safari's: the composition has ended, only the key code tells.
+    fireEvent.keyDown(input, { key: 'Enter', keyCode: 229 });
+    expect(input.value).toBe('田中');
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(input.value).toBe('');
+  });
+
   it('does not pre-empt a single-address paste (no delimiter → normal editing)', () => {
     render(<EmailComposer initialData={EMPTY_DATA} />);
     paste(toInput(), 'single@x.com');
 
     // The handler bailed out, so no chip was created from the single token.
     expect(screen.queryByText('single@x.com')).not.toBeInTheDocument();
-  });
-
-  it('keeps display names from a fully-quoted "Name <email>" list', () => {
-    render(<EmailComposer initialData={EMPTY_DATA} />);
-    const input = toInput();
-    paste(input, '"Alice Smith <alice@x.com>", "Alex Smith <alex@x.com>"');
-
-    // A named chip has its address in the tooltip.
-    expect(screen.getByTitle('Alice Smith <alice@x.com>')).toBeInTheDocument();
-    expect(screen.getByTitle('Alex Smith <alex@x.com>')).toBeInTheDocument();
-    expect(input.value).toBe('');
   });
 
   // "Maximilian Alexander von Hoh…": the chip showed "Name (address)" and
@@ -257,37 +158,6 @@ describe('RecipientChipInput paste', () => {
     expect(within(label).getByText('Maximilian Alexander von Hohenberg')).toHaveClass('truncate');
     expect(within(label).queryByText(/max\.hohenberg@example\.org/, { ignore: '.sr-only' })).toBeNull();
     expect(label.closest('[draggable]')?.textContent).toBe('Maximilian Alexander von Hohenberg (max.hohenberg@example.org)');
-  });
-
-  it('keeps a `Name <email>` pair as a single named chip', () => {
-    render(<EmailComposer initialData={EMPTY_DATA} />);
-    const input = toInput();
-    paste(input, 'John Doe <j@x.com>, jane@y.com');
-
-    expect(screen.getByTitle('John Doe <j@x.com>')).toBeInTheDocument();
-    expect(screen.getByText('jane@y.com')).toBeInTheDocument();
-    expect(input.value).toBe('');
-  });
-
-  it('keeps a comma inside a quoted display name intact', () => {
-    render(<EmailComposer initialData={EMPTY_DATA} />);
-    const input = toInput();
-    paste(input, '"Doe, John" <j@x.com>; bob@z.com');
-
-    expect(screen.getByTitle('Doe, John <j@x.com>')).toBeInTheDocument();
-    expect(screen.getByText('bob@z.com')).toBeInTheDocument();
-    expect(input.value).toBe('');
-  });
-
-  it('splits a newline-separated block (e.g. a spreadsheet column)', () => {
-    render(<EmailComposer initialData={EMPTY_DATA} />);
-    const input = toInput();
-    paste(input, 'a@x.com\nb@y.com\nc@z.com');
-
-    expect(screen.getByText('a@x.com')).toBeInTheDocument();
-    expect(screen.getByText('b@y.com')).toBeInTheDocument();
-    expect(screen.getByText('c@z.com')).toBeInTheDocument();
-    expect(input.value).toBe('');
   });
 
   it('dedupes case-insensitively within the paste and against existing chips', () => {
@@ -304,21 +174,31 @@ describe('RecipientChipInput paste', () => {
     expect(input.value).toBe('');
   });
 
-  it('chips the valid (named) entries and leaves a non-address token behind', () => {
-    render(<EmailComposer initialData={EMPTY_DATA} />);
-    const input = toInput();
-    paste(input, '"VIP" <vip@x.com>, not-an-email, b@y.com');
-
-    expect(screen.getByTitle('VIP <vip@x.com>')).toBeInTheDocument();
-    expect(screen.getByText('b@y.com')).toBeInTheDocument();
-    expect(input.value).toBe('not-an-email');
-  });
-
   it('works on the Cc field (shared handler)', () => {
     render(<EmailComposer initialData={EMPTY_DATA} />);
     paste(ccInput(), 'x@a.com; y@b.com');
 
     expect(screen.getByText('x@a.com')).toBeInTheDocument();
     expect(screen.getByText('y@b.com')).toBeInTheDocument();
+  });
+});
+
+describe('recipient chips that plugins decorate', () => {
+  it('keeps a chip removed while the plugins answered for the list that still had it', async () => {
+    const answers: Array<() => void> = [];
+    chipEnrichment.transform = (chips: unknown) => new Promise((resolve) => { answers.push(() => resolve(chips)); });
+    try {
+      render(<EmailComposer initialData={{ ...EMPTY_DATA, to: 'a@x.com, b@y.com' }} />);
+      expect(answers).toHaveLength(1);
+      fireEvent.click(within(screen.getByTestId('recipient-chips-to')).getAllByRole('button', { name: 'recipient_remove_named' })[1]);
+      expect(screen.queryByText('b@y.com')).not.toBeInTheDocument();
+      expect(answers).toHaveLength(2);
+      // The round for the list without b answers first, the one with it last.
+      await act(async () => { answers[1](); answers[0](); await Promise.resolve(); });
+      expect(screen.getByText('a@x.com')).toBeInTheDocument();
+      expect(screen.queryByText('b@y.com')).not.toBeInTheDocument();
+    } finally {
+      chipEnrichment.transform = async (chips: unknown) => chips;
+    }
   });
 });

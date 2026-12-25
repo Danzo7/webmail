@@ -14,7 +14,7 @@ import { checkerAccess, type PolicyView } from "@/lib/proofreading/gate";
 import { draftProtection, OPTIONS_SURFACE } from "@/lib/proofreading/protection";
 import { plainSegments, richSegments } from "@/lib/proofreading/segments";
 import { allCheckers, dispatchCheck, dispatchCheckerAction, registerCheckTarget, subscribeCheckers } from "@/lib/plugin-sandbox/checkers";
-import { actionsFor, subscribeActions } from "@/lib/plugin-sandbox/actions";
+import { actionsForComposer, subscribeActions } from "@/lib/plugin-sandbox/actions";
 import { all as allActivePlugins, subscribe as subscribeActivePlugins } from "@/lib/plugin-sandbox/registry";
 import { replaceTextareaRange, type PlainOwnOptions } from "@/lib/plugin-sandbox/composer-own-text";
 import { usePolicyStore } from "@/stores/policy-store";
@@ -98,7 +98,7 @@ export interface IssuePopupState {
 
 const EMPTY_STATUS: ProofreaderStatus = {
   available: false, on: false, userOn: false, forced: false, lockedOff: false, paused: null,
-  checking: false, trouble: null, count: 0, activeLabels: [], activePlugins: [], availablePlugins: [],
+  checking: false, trouble: null, count: 0, activePlugins: [], availablePlugins: [],
 };
 
 export function useProofreading({ composerId, sessionKey, editor, textareaRef, plainTextMode, ownOptions }: UseProofreadingArgs): Proofreading {
@@ -120,7 +120,6 @@ export function useProofreading({ composerId, sessionKey, editor, textareaRef, p
   useEffect(() => {
     if (!composerId || !hasCheckers) return;
     const p = new ComposerProofreader({
-      composerId,
       checkers: allCheckers,
       readSegments: () => {
         const opts = ownOptions.current ?? {};
@@ -132,7 +131,8 @@ export function useProofreading({ composerId, sessionKey, editor, textareaRef, p
       access: (pluginId) => checkerAccess(currentPolicyView(), useSettingsStore.getState(), pluginId),
       protection: () => {
         const running = allActivePlugins().map((e) => e.plugin);
-        return draftProtection(actionsFor(OPTIONS_SURFACE), running, startingPlugins(running));
+        // This composer's ticks: a plugin may sign or encrypt per draft (ui.setActionState).
+        return draftProtection(actionsForComposer(OPTIONS_SURFACE, composerId), running, startingPlugins(running));
       },
       composerOn: () => composerOnRef.current,
       send: (spec, request) => dispatchCheck(spec, request),
@@ -212,7 +212,9 @@ export function useProofreading({ composerId, sessionKey, editor, textareaRef, p
     if (!editor || editor.isDestroyed || !editor.state || plainTextMode) return;
     const ranges = issues.map((i) => ({ key: i.key, from: i.from, to: i.to, kind: i.kind, text: i.annotation.text }));
     const signature = ranges.map((r) => `${r.key}@${r.from}`).join(",");
-    if (signature === drawnRef.current) return;
+    // Typing into an underlined word took its underline away: once the word is as before, it is drawn again.
+    const drawn = new Set(drawnIssues(editor.state).map((r) => r.key));
+    if (signature === drawnRef.current && ranges.every((r) => drawn.has(r.key))) return;
     drawnRef.current = signature;
     setTextIssues(editor, ranges);
   }, [editor, issues, plainTextMode]);

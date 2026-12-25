@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { NextRequest } from 'next/server';
+import { cookieJar } from './helpers/mail-admin-rig';
 
 // A Bearer login may claim a bare local part ("john"). The settings route
 // keyed synced settings on the claim, so on a multi-domain server
@@ -23,22 +24,19 @@ vi.mock('@/lib/admin/config-manager', () => ({
   },
 }));
 
-const jar = new Map<string, string>();
-vi.mock('next/headers', () => ({
-  cookies: async () => ({
-    get: (name: string) => (jar.has(name) ? { name, value: jar.get(name)! } : undefined),
-    set: (name: string, value: string) => { jar.set(name, value); },
-    delete: (name: string) => { jar.delete(name); },
-    getAll: () => [...jar].map(([name, value]) => ({ name, value })),
-  }),
+// The mail server takes every login here.
+vi.mock('@/lib/stalwart/credential-liveness', async (original) => ({
+  ...(await original<typeof import('@/lib/stalwart/credential-liveness')>()),
+  storedCredentialLiveness: async () => 'valid',
 }));
+
+const jar = new Map<string, string>();
+vi.mock('next/headers', () => ({ cookies: async () => cookieJar(jar) }));
 
 const store = new Map<string, Record<string, unknown>>();
 vi.mock('@/lib/settings-sync', () => ({
+  storedSettingsBytes: async () => 0,
   loadUserSettings: async (username: string, serverUrl: string) => store.get(`${username}|${serverUrl}`) ?? null,
-  saveUserSettings: async (username: string, serverUrl: string, settings: Record<string, unknown>) => {
-    store.set(`${username}|${serverUrl}`, settings);
-  },
   updateUserSettings: async (username: string, serverUrl: string, change: (stored: Record<string, unknown> | null) => Record<string, unknown>) => {
     store.set(`${username}|${serverUrl}`, change(store.get(`${username}|${serverUrl}`) ?? null));
   },
@@ -51,12 +49,7 @@ const SAME_ORIGIN = { 'sec-fetch-site': 'same-origin', 'content-type': 'applicat
 async function signIn(context: { username: string; accountName?: string }) {
   jar.clear();
   const { setStalwartAuthContextInStore } = await import('@/lib/stalwart/auth-context');
-  const cookieStore = {
-    get: (n: string) => (jar.has(n) ? { name: n, value: jar.get(n)! } : undefined),
-    set: (n: string, v: string) => { jar.set(n, v); },
-    delete: (n: string) => { jar.delete(n); },
-  };
-  setStalwartAuthContextInStore(cookieStore as never, 0, { serverUrl: SERVER, authHeader: 'Bearer t', ...context });
+  setStalwartAuthContextInStore(cookieJar(jar) as never, 0, { serverUrl: SERVER, authHeader: 'Bearer t', ...context });
 }
 
 beforeEach(() => {
@@ -167,5 +160,93 @@ describe('settings route keys on the account the credential belongs to', () => {
       headers: { 'x-settings-username': 'alice@example.org', 'x-settings-server': `${SERVER}//` },
     }));
     expect(await read.json()).toEqual({ settings: { n: 7 } });
+  });
+});
+
+// Every push carries the pushing tab's whole template list. The route used to
+// store it as is, so a tab or device that had not loaded since another one
+// added a template wiped that template for everyone. Templates are now merged
+// into the stored blob.
+const USER = 'alice@example.org';
+const KEY = `${USER}|${SERVER}`;
+
+function template(id: string, updatedAt = '2026-10-01T00:00:00.000Z') {
+  return { id, name: id, subject: '', body: '', isHTML: false, category: '', isFavorite: false, createdAt: updatedAt, updatedAt };
+}
+
+async function push(settings: Record<string, unknown>) {
+  const { POST } = await import('@/app/api/settings/route');
+  const res = await POST(new NextRequest('https://webmail.example/api/settings', {
+    method: 'POST',
+    headers: { 'sec-fetch-site': 'same-origin', 'content-type': 'application/json' },
+    body: JSON.stringify({ username: USER, serverUrl: SERVER, settings }),
+  }));
+  expect(res.status).toBe(200);
+  return store.get(KEY)!;
+}
+
+function ids(saved: Record<string, unknown>) {
+  return (saved.templates as { id: string }[]).map((t) => t.id).sort();
+}
+
+describe('settings route merging into the stored blob', () => {
+  beforeEach(() => signIn({ username: USER }));
+
+  describe('settings route merges templates into the stored blob', () => {
+    it('still removes a template the pushing client deleted', async () => {
+      store.set(KEY, { templates: [template('a'), template('b')], deletedTemplateIds: {} });
+
+      const saved = await push({ templates: [template('a')], deletedTemplateIds: { b: new Date().toISOString() } });
+
+      expect(ids(saved)).toEqual(['a']);
+      expect(Object.keys(saved.deletedTemplateIds as object)).toEqual(['b']);
+    });
+
+    it('takes the newer edit of the same template', async () => {
+      store.set(KEY, { templates: [{ ...template('a', '2026-10-02T00:00:00.000Z'), name: 'newer' }], deletedTemplateIds: {} });
+
+      const saved = await push({ templates: [{ ...template('a'), name: 'older' }], deletedTemplateIds: {} });
+
+      expect((saved.templates as { name: string }[])[0].name).toBe('newer');
+    });
+
+    it('keeps stored templates when a push carries none', async () => {
+      store.set(KEY, { templates: [template('a')], deletedTemplateIds: {} });
+
+      const saved = await push({ theme: 'dark' });
+
+      expect(ids(saved)).toEqual(['a']);
+    });
+  });
+
+  describe('settings route keeps the setting changed last (per-setting stamps)', () => {
+    it('keeps a setting another device changed after the pushing one', async () => {
+      store.set(KEY, {
+        theme: 'dark', density: 'compact', explicitSettings: ['density'],
+        settingsModifiedAt: { theme: 1_000, density: 3_000 },
+      });
+
+      // A tab that has been open since before the density change pushes its theme.
+      const saved = await push({
+        theme: 'light', density: 'regular', explicitSettings: [],
+        settingsModifiedAt: { theme: 2_000, density: 500 },
+      });
+
+      expect(saved.theme).toBe('light');
+      expect(saved.density).toBe('compact');
+      expect(saved.explicitSettings).toEqual(['density']);
+      expect(saved.settingsModifiedAt).toEqual({ theme: 2_000, density: 3_000 });
+    });
+
+    it('takes a push without stamps as before', async () => {
+      store.set(KEY, { theme: 'dark', density: 'compact', settingsModifiedAt: { theme: 1_000, density: 3_000 } });
+
+      const saved = await push({ theme: 'light', density: 'compact' });
+
+      expect(saved.theme).toBe('light');
+      expect(saved.density).toBe('compact');
+      // The changed setting's time is no longer known.
+      expect(saved.settingsModifiedAt).toEqual({ density: 3_000 });
+    });
   });
 });

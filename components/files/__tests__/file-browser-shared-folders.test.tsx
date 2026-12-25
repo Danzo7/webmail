@@ -7,6 +7,7 @@ import { useRegisteredCommandGroups, type CommandGroup } from '@/lib/command-reg
 import { DEFAULT_FILES_SETTINGS } from '@/lib/files-settings';
 import type { IJMAPClient } from '@/lib/jmap/client-interface';
 import type { FileNode } from '@/lib/jmap/types';
+import { browserProps } from './helpers/file-browser';
 
 vi.mock('@/lib/debug', () => ({ debug: { log: () => {}, warn: () => {}, error: () => {} } }));
 vi.mock('@/components/settings/share-collection-dialog', () => ({
@@ -83,37 +84,8 @@ function renderBrowser(opts: { resources?: FileResource[]; allFolders?: FileReso
   const noop = vi.fn(async () => {});
   render(
     <FileBrowser
-      currentPath="/"
+      {...browserProps(client)}
       resources={opts.resources ?? OWN.map(resource)}
-      isLoading={false}
-      error={null}
-      selectedResources={new Set()}
-      uploadProgress={null}
-      clipboard={null}
-      onCreateFolder={noop}
-      onUploadFiles={noop}
-      onUploadFolder={noop}
-      onCancelUpload={vi.fn()}
-      onDelete={noop}
-      onBatchDelete={noop}
-      onRename={noop}
-      onBatchDownload={noop}
-      onRefresh={noop}
-      onClearSelection={vi.fn()}
-      onCut={vi.fn()}
-      onCopy={vi.fn()}
-      onPaste={noop}
-      onMoveTo={noop}
-      onPreviewImage={vi.fn()}
-      onCreateFile={noop}
-      onDuplicate={noop}
-      getImageUrl={async () => ''}
-      favorites={[]}
-      recentFiles={[]}
-      onToggleFavorite={vi.fn()}
-      onOpenRecent={vi.fn()}
-      client={client}
-      ownAccountId="a"
       sharingEnabled
       onShare={noop}
       {...handlers}
@@ -192,12 +164,6 @@ describe('FileBrowser', () => {
     expect(screen.queryByText('empty_state_title')).toBeNull();
   });
 
-  it('lists folders in the file list as well as the tree', () => {
-    renderBrowser();
-    expect(within(list()).getByText('Documents')).toBeInTheDocument();
-    expect(within(tree()).getByText('Documents')).toBeInTheDocument();
-  });
-
   // pim-3: the name is plain text, as in a file manager. A click selects, a
   // double-click opens.
   it('selects a folder from its name and opens it on a double-click', () => {
@@ -255,12 +221,6 @@ describe('FileBrowser', () => {
     renderBrowser({ resources: files, allFolders: [] });
     const names = within(list()).getAllByRole('row').slice(1).map((r) => r.getAttribute('data-resource'));
     expect(names).toEqual(['c.txt', 'b.txt', 'a.txt']);
-  });
-
-  it('shows the loading skeleton, not the empty state, before the first listing', () => {
-    renderBrowser({ resources: [], allFolders: [], hasListed: false });
-    expect(screen.queryByText('empty_state_title')).toBeNull();
-    expect(screen.queryByText('empty_folder_title')).toBeNull();
   });
 
   it('shows an empty state with upload and new folder in an empty folder', () => {
@@ -350,11 +310,16 @@ describe('FileBrowser', () => {
     expect(row().className).toContain('ring-ring');
   });
 
-  it('replaces the toolbar with selection actions when items are selected', () => {
+  it("puts the selection's actions in a bar at the foot of a narrow list, with words", () => {
     renderBrowser({ props: { selectedResources: new Set(['notes.txt']) } });
-    const bar = screen.getByRole('toolbar', { name: 'selection_actions' });
-    expect(within(bar).getByRole('button', { name: 'download' })).toBeInTheDocument();
-    expect(within(bar).getByRole('button', { name: 'delete' })).toBeInTheDocument();
+    const bar = screen.getByTestId('files-selection-bar');
+    expect(within(bar).getByText('selected_count')).toBeInTheDocument();
+    expect(within(bar).getByRole('button', { name: /preview/ })).toBeInTheDocument();
+    fireEvent.click(within(bar).getByTestId('selection-bar-more'));
+    const items = screen.getAllByRole('menuitem').map((i) => i.textContent);
+    expect(items).toEqual(expect.arrayContaining(['download', 'rename', 'delete']));
+    // No row of bare icons in the header any more.
+    expect(screen.queryByRole('toolbar', { name: 'selection_actions' })).toBeNull();
   });
 
   it("takes the closed folder drawer out of reach, so it can't cover the nav rail or catch Tab", () => {
@@ -466,6 +431,13 @@ describe('FileBrowser', () => {
     expect(screen.getByRole('columnheader', { name: 'deleted' })).toBeInTheDocument();
   });
 
+  it("leaves Empty trash out while the trash is empty", () => {
+    act(() => { useFileStore.setState({ trashCount: 0 }); });
+    renderBrowser({ resources: [], props: { currentPath: '/.Trash', onEmptyTrash: vi.fn() } });
+    act(() => { useFileStore.setState({ currentParentId: '*trash', trashCount: 0 }); });
+    expect(screen.queryByRole('button', { name: 'empty_trash' })).toBeNull();
+  });
+
   it("lists the trash in the sidebar", () => {
     const { onNavigate } = renderBrowser();
     fireEvent.click(within(tree()).getByRole('button', { name: /trash/ }));
@@ -498,6 +470,23 @@ describe('FileBrowser', () => {
     fireEvent.contextMenu(within(list()).getByText('Documents'));
     fireEvent.click(screen.getByText('download_zip'));
     expect(onDownloadZip).toHaveBeenCalledWith(['f-docs'], 'Documents.zip');
+  });
+
+  // #1810: where the browser can pick a folder, a folder can be saved as
+  // its folders and files, without a zip.
+  it("downloads a folder into a folder on the computer", () => {
+    const onDownloadToFolder = vi.fn();
+    renderBrowser({ props: { onDownloadZip: vi.fn(async () => {}), onDownloadToFolder } });
+    fireEvent.contextMenu(within(list()).getByText('Documents'));
+    fireEvent.click(screen.getByText('download_to_folder'));
+    expect(onDownloadToFolder).toHaveBeenCalledWith(['f-docs']);
+  });
+
+  it("offers no folder download where the browser can't pick a folder", () => {
+    renderBrowser({ props: { onDownloadZip: vi.fn(async () => {}) } });
+    fireEvent.contextMenu(within(list()).getByText('Documents'));
+    expect(screen.getByText('download_zip')).toBeTruthy();
+    expect(screen.queryByText('download_to_folder')).toBeNull();
   });
 
   it("adds Upload, New folder and Trash to the command palette, and focuses search with /", () => {

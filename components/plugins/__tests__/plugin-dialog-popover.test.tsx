@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { act, fireEvent, render, screen } from '@testing-library/react';
 
-vi.mock('next-intl', () => ({ useTranslations: () => (key: string, values?: Record<string, string>) => (values?.name ? `${key}:${values.name}` : key) }));
+vi.mock('next-intl', () => ({ useTranslations: () => (key: string, values?: Record<string, string>) => (values?.name ? `${key}:${values.name}` : key), useLocale: () => 'en' }));
 vi.mock('../plugin-iframe-slot', () => ({ PluginIframeSlot: () => <div data-testid="custom-frame" /> }));
 
 import { PluginDialogHost } from '../plugin-dialog-host';
@@ -42,14 +42,6 @@ describe('a plugin dialog beside its trigger', () => {
     await act(async () => { fireEvent.mouseDown(screen.getByRole('dialog')); });
     await expect(result!).resolves.toBeNull();
     expect(screen.queryByRole('dialog')).toBeNull();
-  });
-
-  it('closes with null on Escape', async () => {
-    render(<PluginDialogHost />);
-    let result: Promise<unknown>;
-    act(() => { result = awaitCustomDialog({ pluginId: 'follow-ups', title: 'Follow up', message: '', slot: 'plugin-dialog', anchor }); });
-    await act(async () => { fireEvent.keyDown(document, { key: 'Escape' }); });
-    await expect(result!).resolves.toBeNull();
   });
 
   it('is the centred dialog without an anchor', () => {

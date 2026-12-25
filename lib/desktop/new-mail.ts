@@ -14,6 +14,8 @@ import type { Email, Mailbox } from '@/lib/jmap/types';
 import { isMailboxMuted } from '@/lib/notification-mutes';
 import { subscribePushStateChanges } from '@/lib/push-events';
 import { useSettingsStore } from '@/stores/settings-store';
+import { NOTE_KEYWORD } from '@/lib/team-mailboxes/hidden-folders';
+import { mapFor } from '@/lib/map-for';
 
 export interface NewMail {
   client: IJMAPClient;
@@ -37,6 +39,9 @@ function mailboxIdsOf(email: Email): string[] {
 /** The folder a new message counts for, or null if it stays silent. */
 export function notifyingMailbox(email: Email, accountId: string, ownAccountId: string, mailboxes: readonly Mailbox[], now = Date.now()): Mailbox | null {
   if (email.keywords?.$seen || email.keywords?.$draft) return null;
+  // A team note is never new mail (its folder is hidden too; this holds even
+  // before the folder list knows it).
+  if (email.keywords?.[NOTE_KEYWORD]) return null;
   const received = email.receivedAt ? new Date(email.receivedAt).getTime() : now;
   if (now - received > NEWEST_AGE_MS) return null;
   const { notificationMutes, pushNotifyInboxOnly } = useSettingsStore.getState();
@@ -60,15 +65,6 @@ export function startNewMailWatch(onMail: (mail: NewMail[]) => void): NewMailWat
   const seen: string[] = [];
   let queue: Promise<void> = Promise.resolve();
   let stopped = false;
-
-  const baselinesOf = (client: IJMAPClient) => {
-    let map = baselines.get(client);
-    if (!map) {
-      map = new Map();
-      baselines.set(client, map);
-    }
-    return map;
-  };
 
   const enqueue = (run: () => Promise<void>) => {
     const next = queue.then(run, run).catch((error) => {
@@ -94,9 +90,9 @@ export function startNewMailWatch(onMail: (mail: NewMail[]) => void): NewMailWat
   };
 
   const check = async (client: IJMAPClient, accountId: string, pushed: string) => {
-    const map = baselinesOf(client);
+    const map = mapFor(baselines, client);
     const since = map.get(accountId);
-    if (!since || !client.getEmailChanges) {
+    if (!since || !client.hasClientFeature('emailChanges')) {
       map.set(accountId, pushed);
       return;
     }
@@ -114,8 +110,9 @@ export function startNewMailWatch(onMail: (mail: NewMail[]) => void): NewMailWat
       state = delta.newState;
       if (!delta.hasMoreChanges) break;
     }
-    map.set(accountId, state);
+    // Told first: when the messages can't be read, the next check asks for them again.
     await report(client, accountId, created);
+    map.set(accountId, state);
   };
 
   const stopPush = subscribePushStateChanges((change, client) => {
@@ -131,7 +128,7 @@ export function startNewMailWatch(onMail: (mail: NewMail[]) => void): NewMailWat
     },
     seed(client) {
       void enqueue(async () => {
-        const map = baselinesOf(client);
+        const map = mapFor(baselines, client);
         const own = client.getAccountId();
         const mailboxes = await client.getAllMailboxes();
         const inboxes = mailboxes.filter((mailbox) => mailbox.role === 'inbox');
